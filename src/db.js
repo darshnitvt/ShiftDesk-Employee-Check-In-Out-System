@@ -29,6 +29,15 @@ if (process.argv.includes('--reset')) {
 }
 
 export const db = new DatabaseSync(DB_FILE);
+
+// Sign-in accounts. `username` is what people sign in with; `email` is contact only.
+const USERS_COLUMNS = `(
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, username TEXT UNIQUE, email TEXT NOT NULL DEFAULT '', password_hash TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('superadmin','manager','employee')), property_id INTEGER REFERENCES properties(id),
+  active INTEGER NOT NULL DEFAULT 1, must_change_password INTEGER NOT NULL DEFAULT 0, last_login TEXT, created_at TEXT NOT NULL,
+  default_password INTEGER NOT NULL DEFAULT 0, totp_secret TEXT, totp_pending TEXT, totp_enabled INTEGER NOT NULL DEFAULT 0,
+  totp_last_step INTEGER NOT NULL DEFAULT 0, totp_enabled_at TEXT
+)`;
 db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
 
 db.exec(`
@@ -38,11 +47,7 @@ CREATE TABLE IF NOT EXISTS properties (
   address TEXT NOT NULL DEFAULT '', city TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '',
   timezone TEXT NOT NULL DEFAULT 'America/New_York', active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('superadmin','manager')), property_id INTEGER REFERENCES properties(id),
-  active INTEGER NOT NULL DEFAULT 1, must_change_password INTEGER NOT NULL DEFAULT 0, last_login TEXT, created_at TEXT NOT NULL
-);
+CREATE TABLE IF NOT EXISTS users ${USERS_COLUMNS};
 CREATE TABLE IF NOT EXISTS staff (
   id INTEGER PRIMARY KEY, property_id INTEGER NOT NULL REFERENCES properties(id), user_id INTEGER UNIQUE REFERENCES users(id),
   name TEXT NOT NULL, position TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '',
@@ -66,6 +71,39 @@ CREATE TABLE IF NOT EXISTS announcements (
   id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', property_id INTEGER REFERENCES properties(id),
   priority TEXT NOT NULL DEFAULT 'normal', active INTEGER NOT NULL DEFAULT 1, created_by INTEGER REFERENCES users(id), created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS departments (
+  id INTEGER PRIMARY KEY, property_id INTEGER NOT NULL REFERENCES properties(id), name TEXT NOT NULL, created_at TEXT NOT NULL,
+  UNIQUE (property_id, name)
+);
+CREATE TABLE IF NOT EXISTS leave_requests (
+  id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id), property_id INTEGER NOT NULL REFERENCES properties(id),
+  type TEXT NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','cancelled')),
+  decided_by INTEGER REFERENCES users(id), decided_at TEXT, decision_note TEXT NOT NULL DEFAULT '',
+  created_by INTEGER REFERENCES users(id), created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_leave_staff ON leave_requests(staff_id, start_date);
+CREATE TABLE IF NOT EXISTS break_requests (
+  id INTEGER PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id), property_id INTEGER NOT NULL REFERENCES properties(id),
+  reason_type TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','declined','cancelled','expired')),
+  decided_by INTEGER REFERENCES users(id), decided_at TEXT, decision_note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS plans (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, price_monthly REAL NOT NULL, max_staff INTEGER, description TEXT NOT NULL DEFAULT '',
+  active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id INTEGER PRIMARY KEY, property_id INTEGER NOT NULL UNIQUE REFERENCES properties(id), plan_id INTEGER NOT NULL REFERENCES plans(id),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('trial','active','past_due','cancelled')),
+  started_on TEXT NOT NULL, renews_on TEXT, notes TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS invoices (
+  id INTEGER PRIMARY KEY, number TEXT NOT NULL UNIQUE, property_id INTEGER NOT NULL REFERENCES properties(id), plan_name TEXT NOT NULL,
+  period_start TEXT NOT NULL, period_end TEXT NOT NULL, amount REAL NOT NULL,
+  status TEXT NOT NULL DEFAULT 'due' CHECK (status IN ('due','paid','void')),
+  issued_on TEXT NOT NULL, due_on TEXT NOT NULL, paid_on TEXT, method TEXT NOT NULL DEFAULT '', reference TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+);
 `);
 
 // ---------- migrations: add columns to databases created by older versions ----------
@@ -80,6 +118,34 @@ addColumn('staff', 'address', "TEXT NOT NULL DEFAULT ''");
 addColumn('staff', 'notes', "TEXT NOT NULL DEFAULT ''");
 addColumn('staff', 'work_days', "TEXT NOT NULL DEFAULT '0,1,2,3,4,5,6'");
 addColumn('users', 'default_password', 'INTEGER NOT NULL DEFAULT 0');
+// 2-step verification (authenticator app, RFC 6238)
+addColumn('users', 'totp_secret', 'TEXT');
+addColumn('users', 'totp_pending', 'TEXT');
+addColumn('users', 'totp_enabled', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('users', 'totp_last_step', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('users', 'totp_enabled_at', 'TEXT');
+addColumn('staff', 'department_id', 'INTEGER REFERENCES departments(id)');
+addColumn('announcements', 'targets', "TEXT NOT NULL DEFAULT ''"); // comma-separated property ids; '' with property_id NULL = everyone
+
+// v3: usernames + the employee role. SQLite cannot change a CHECK constraint, so the users table is
+// rebuilt once (the documented 12-step procedure). Every existing column and row is copied across.
+if (!/'employee'/.test(db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get().sql)) {
+  const cols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
+  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  const dest = path.join(BACKUP_DIR, `shiftdesk-before-upgrade-${stamp()}.db`);
+  db.exec(`VACUUM INTO '${dest.replace(/'/g, "''")}'`);
+  console.log(`Upgrading the database (usernames and employee accounts). Backup saved first: ${dest}`);
+  db.exec('PRAGMA foreign_keys = OFF');
+  db.exec('BEGIN');
+  try {
+    db.exec(`CREATE TABLE users_v3 ${USERS_COLUMNS}`);
+    db.exec(`INSERT INTO users_v3 (${cols.join(',')}) SELECT ${cols.join(',')} FROM users`);
+    db.exec('DROP TABLE users');
+    db.exec('ALTER TABLE users_v3 RENAME TO users');
+    if (db.prepare('PRAGMA foreign_key_check').all().length) throw new Error('Foreign key check failed while upgrading the users table');
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; } finally { db.exec('PRAGMA foreign_keys = ON'); }
+}
 
 // ---------- passwords (scrypt, per-user salt, constant-time compare) ----------
 export function hashPassword(pw) {
@@ -98,7 +164,31 @@ export const DUMMY_HASH = hashPassword('placeholder-password-for-timing');
 
 // ---------- settings ----------
 export const BREAK_REASONS = ['Lunch', 'Short break', 'Emergency', 'Personal', 'Other'];
+export const LEAVE_TYPES = ['Vacation', 'Sick', 'Personal', 'Bereavement', 'Unpaid', 'Other'];
+
+/** What managers and employees may do. The owner (super admin) can always do everything. */
+export const PERMISSIONS = {
+  manager: [
+    ['staff_manage', 'Add and edit staff', 'Create staff records and edit their details, contacts and positions'],
+    ['shifts_manage', 'Manage shifts', 'Change shift times and working days on the weekly roster'],
+    ['attendance_correct', 'Correct attendance entries', 'Fix wrong check-in, break and check-out times (always written to the audit log)'],
+    ['leave_approve', 'Approve leave', 'Approve or reject leave applications and record leave for staff'],
+    ['breaks_approve', 'Approve break requests', 'Approve or decline break requests sent by employees'],
+    ['departments_manage', 'Manage departments', 'Create, rename and remove departments at their property'],
+    ['employee_accounts', 'Give employees sign-in access', 'Create employee accounts, reset their passwords and turn access off'],
+    ['reports_view', 'View reports', 'See hours and punctuality reports and export them'],
+  ],
+  employee: [
+    ['self_clock', 'Check themselves in and out', 'Employees record their own check-in, end of break and check-out'],
+    ['break_request', 'Request breaks', 'Employees ask for a break; a manager approves it'],
+    ['leave_apply', 'Apply for leave', 'Employees send leave applications to their manager'],
+    ['history_view', 'See their own attendance history', 'Employees see their own hours, late arrivals and past shifts'],
+  ],
+};
+const defaultPermissions = () => Object.fromEntries(Object.entries(PERMISSIONS).map(([role, list]) => [role, Object.fromEntries(list.map(([k]) => [k, true]))]));
+
 const DEFAULTS = {
+  platform_name: 'ShiftDesk',
   company_name: 'Horizon Hospitality Group',
   timezone: 'America/New_York',
   grace_minutes: 10,
@@ -106,13 +196,21 @@ const DEFAULTS = {
   no_show_minutes: 30,
   missing_checkout_minutes: 30,
   break_limits: { Lunch: 30, 'Short break': 15, Emergency: 30, Personal: 20, Other: 15 },
+  require_2fa_managers: false,
+  require_2fa_admins: false,
+  session_hours: 8,
+  permissions: defaultPermissions(),
 };
 export function getSettings() {
   const raw = Object.fromEntries(db.prepare('SELECT key, value FROM settings').all().map((r) => [r.key, r.value]));
   const s = structuredClone(DEFAULTS);
   for (const [k, v] of Object.entries(raw)) {
     if (k === 'break_limits') { try { Object.assign(s.break_limits, JSON.parse(v)); } catch { /* keep defaults */ } }
+    else if (k === 'permissions') {
+      try { const p = JSON.parse(v); for (const role of Object.keys(s.permissions)) for (const key of Object.keys(s.permissions[role])) if (typeof p?.[role]?.[key] === 'boolean') s.permissions[role][key] = p[role][key]; } catch { /* keep defaults */ }
+    }
     else if (typeof DEFAULTS[k] === 'number') s[k] = Number(v);
+    else if (typeof DEFAULTS[k] === 'boolean') s[k] = v === 'true' || v === '1';
     else if (k in DEFAULTS) s[k] = v;
   }
   return s;
@@ -120,6 +218,31 @@ export function getSettings() {
 export function saveSettings(values) {
   const up = db.prepare('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
   for (const [k, v] of Object.entries(values)) up.run(k, typeof v === 'object' ? JSON.stringify(v) : String(v));
+}
+
+// ---------- usernames ----------
+// Owner:    <firstname>_admin@shiftdesk
+// Manager:  <firstname>_manager_<propertyname>@shiftdesk
+// Employee: <firstname>_employee_<propertyname>@shiftdesk
+// A number is added after the first name when two people would get the same username.
+const slug = (v, max) => String(v ?? '').normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, max);
+export function makeUsername(name, role, propertyName, excludeId = 0) {
+  const first = slug(String(name).trim().split(/\s+/)[0], 20) || 'user';
+  const prop = slug(propertyName, 32) || 'property';
+  const build = (n) => (role === 'superadmin' ? `${first}${n}_admin@shiftdesk` : `${first}${n}_${role === 'manager' ? 'manager' : 'employee'}_${prop}@shiftdesk`);
+  const taken = db.prepare('SELECT 1 FROM users WHERE username=? AND id<>?');
+  for (let i = 1; ; i++) { const u = build(i === 1 ? '' : i); if (!taken.get(u, excludeId)) return u; }
+}
+/** Re-derives a user's username from their current name, role and property. Returns it. */
+export function syncUsername(userId) {
+  const u = db.prepare('SELECT u.id, u.name, u.role, u.username, p.name AS property_name FROM users u LEFT JOIN properties p ON p.id=u.property_id WHERE u.id=?').get(userId);
+  if (!u) return null;
+  const want = makeUsername(u.name, u.role, u.property_name, u.id);
+  // keep the current one when it already fits the pattern (e.g. "olivia2_...")
+  const base = want.replace(/^([a-z0-9]+?)\d*_/, '$1_');
+  if (u.username && u.username.replace(/^([a-z0-9]+?)\d*_/, '$1_') === base) return u.username;
+  db.prepare('UPDATE users SET username=? WHERE id=?').run(want, u.id);
+  return want;
 }
 
 export function audit(userId, action, details = '', ip = '') {
@@ -263,7 +386,70 @@ function seed() {
 
   db.prepare('INSERT INTO announcements (title, body, property_id, priority, created_by, created_at) VALUES (?,?,?,?,?,?)')
     .run('Holiday rota due Friday', 'Please submit your property\'s holiday-season staffing plan by Friday. Overtime over the holidays must be pre-approved.', null, 'normal', 1, nowIso);
+
+  // Two employees per property get their own sign-in so the employee portal can be used straight away.
+  const employeeHash = hashPassword('Employee@123');
+  const insEmp = db.prepare("INSERT INTO users (name,email,password_hash,role,property_id,default_password,created_at) VALUES (?,?,?,'employee',?,1,?)");
+  for (const p of db.prepare('SELECT id FROM properties').all()) {
+    for (const st of db.prepare('SELECT id, name, email FROM staff WHERE property_id=? AND user_id IS NULL ORDER BY id LIMIT 2').all(p.id)) {
+      const uid = Number(insEmp.run(st.name, st.email, employeeHash, p.id, nowIso).lastInsertRowid);
+      db.prepare('UPDATE staff SET user_id=? WHERE id=?').run(uid, st.id);
+    }
+  }
   audit(null, 'system.initialized', 'Initial properties, accounts and attendance history created');
+}
+
+// ---------- one-time upgrades for existing databases (also run after a fresh install) ----------
+const DEFAULT_DEPARTMENTS = ['Front Office', 'Housekeeping', 'Maintenance', 'Food & Beverage', 'Security', 'Management'];
+const DEPARTMENT_OF = { 'Front Desk Agent': 'Front Office', 'Night Auditor': 'Front Office', Concierge: 'Front Office', Bellhop: 'Front Office',
+  'Guest Services Agent': 'Front Office', Valet: 'Front Office', Housekeeper: 'Housekeeping', 'Housekeeping Supervisor': 'Housekeeping',
+  'Laundry Attendant': 'Housekeeping', 'Maintenance Technician': 'Maintenance', 'Breakfast Attendant': 'Food & Beverage',
+  'Security Officer': 'Security', 'Property Manager': 'Management' };
+export function createDefaultDepartments(propertyId) {
+  const now = new Date().toISOString();
+  const ins = db.prepare('INSERT OR IGNORE INTO departments (property_id, name, created_at) VALUES (?,?,?)');
+  for (const d of DEFAULT_DEPARTMENTS) ins.run(propertyId, d, now);
+  const ids = new Map(db.prepare('SELECT id, name FROM departments WHERE property_id=?').all(propertyId).map((d) => [d.name, d.id]));
+  for (const st of db.prepare('SELECT id, position FROM staff WHERE property_id=? AND department_id IS NULL').all(propertyId)) {
+    const dep = ids.get(DEPARTMENT_OF[st.position]);
+    if (dep) db.prepare('UPDATE staff SET department_id=? WHERE id=?').run(dep, st.id);
+  }
+}
+
+const PLANS = [['Starter', 49, 15, 'Up to 15 staff, attendance and alerts'], ['Professional', 99, 50, 'Up to 50 staff, leave, shifts and reports'],
+  ['Enterprise', 199, null, 'Unlimited staff, priority support']];
+const firstOfNextMonth = (ymd) => { const [y, m] = ymd.split('-').map(Number); return new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 10); };
+/** New properties start on a 30-day trial of the Professional plan. */
+export function createSubscription(propertyId, status = 'trial') {
+  const plan = db.prepare("SELECT id FROM plans WHERE name='Professional'").get() || db.prepare('SELECT id FROM plans ORDER BY price_monthly LIMIT 1').get();
+  if (!plan) return;
+  const today = new Date().toISOString().slice(0, 10);
+  db.prepare('INSERT OR IGNORE INTO subscriptions (property_id, plan_id, status, started_on, renews_on, updated_at) VALUES (?,?,?,?,?,?)')
+    .run(propertyId, plan.id, status, today, status === 'trial' ? addDays(today, 30) : firstOfNextMonth(today), new Date().toISOString());
+}
+
+function upgrade(flag, fn) {
+  if (db.prepare('SELECT 1 FROM settings WHERE key=?').get(flag)) return;
+  tx(() => { fn(); db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)').run(flag, new Date().toISOString()); });
+}
+function runUpgrades() {
+  upgrade('upgrade_usernames', () => {
+    for (const u of db.prepare('SELECT id FROM users WHERE username IS NULL ORDER BY id').all()) syncUsername(u.id);
+  });
+  upgrade('upgrade_departments', () => { for (const p of db.prepare('SELECT id FROM properties').all()) createDefaultDepartments(p.id); });
+  upgrade('upgrade_billing', () => {
+    const ins = db.prepare('INSERT OR IGNORE INTO plans (name, price_monthly, max_staff, description) VALUES (?,?,?,?)');
+    for (const pl of PLANS) ins.run(...pl);
+    const plan = new Map(db.prepare('SELECT id, name FROM plans').all().map((x) => [x.name, x.id]));
+    for (const p of db.prepare('SELECT p.id, p.created_at, (SELECT COUNT(*) FROM staff s WHERE s.property_id=p.id AND s.active=1) AS n FROM properties p').all()) {
+      const name = p.n > 50 ? 'Enterprise' : p.n > 15 ? 'Professional' : 'Starter';
+      const today = new Date().toISOString().slice(0, 10);
+      db.prepare('INSERT OR IGNORE INTO subscriptions (property_id, plan_id, status, started_on, renews_on, updated_at) VALUES (?,?,?,?,?,?)')
+        .run(p.id, plan.get(name), 'active', String(p.created_at).slice(0, 10), firstOfNextMonth(today), new Date().toISOString());
+    }
+  });
+  // usernames for any account created without one
+  for (const u of db.prepare('SELECT id FROM users WHERE username IS NULL').all()) syncUsername(u.id);
 }
 
 export let FRESH_INSTALL = false;
@@ -271,3 +457,5 @@ if (!db.prepare('SELECT 1 FROM users LIMIT 1').get()) {
   tx(seed);
   FRESH_INSTALL = true;
 }
+runUpgrades();
+
