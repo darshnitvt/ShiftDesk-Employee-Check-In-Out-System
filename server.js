@@ -52,6 +52,21 @@ function statusOf(lastType) {
   return 'off';
 }
 const ALLOWED = { off: ['in'], on_duty: ['break_start', 'out'], on_break: ['break_end', 'out'] };
+const PHONE = /^\+?[\d\s().-]{7,25}$/;
+const phoneOk = (p) => PHONE.test(p) && (p.match(/\d/g) || []).length >= 7;
+
+/**
+ * The scheduled shift (named by the local date it starts on) that a moment belongs to:
+ * today's or yesterday's, whichever start is nearer. Overnight shifts therefore count
+ * as the day they began, so a night auditor's 07:00 check-out belongs to the previous day.
+ */
+function shiftDateOf(s, ms, tz) {
+  const d = localParts(new Date(ms), tz).date;
+  return [addDays(d, -1), d].map((x) => shiftInstance(s, x, tz))
+    .reduce((a, b) => (Math.abs(a.start - ms) <= Math.abs(b.start - ms) ? a : b)).date;
+}
+/** True when this person has already checked in and out for their current shift. */
+const shiftDone = (s, lastInAt, status, tz) => status === 'off' && !!lastInAt && shiftDateOf(s, Date.parse(lastInAt), tz) === shiftDateOf(s, Date.now(), tz);
 
 function publicUser(u) {
   const p = u.property_id ? db.prepare('SELECT name, timezone, city, type FROM properties WHERE id=?').get(u.property_id) : null;
@@ -246,6 +261,8 @@ route('PUT', '/api/me', ANY, ({ user, body, ip }) => {
   const email = str(body.email, 120).toLowerCase();
   if (email && !EMAIL.test(email)) fail(400, 'Enter a valid email address');
   const phone = str(body.phone, 40);
+  if (user.role === 'manager' && !phone) fail(400, 'Enter your contact number');
+  if (phone && !phoneOk(phone)) fail(400, 'Enter a valid contact number, e.g. (305) 555-0123');
   const username = tx(() => {
     db.prepare('UPDATE users SET name=?, email=? WHERE id=?').run(name, email, user.id);
     db.prepare('UPDATE staff SET name=?, email=?, phone=? WHERE user_id=?').run(name, email, phone, user.id);
@@ -455,7 +472,7 @@ function staffBoard(pids, includeInactive) {
     LEFT JOIN events li ON li.id=(SELECT id FROM events WHERE staff_id=s.id AND type='in' ORDER BY at DESC, id DESC LIMIT 1)
     WHERE s.property_id IN ${inList(pids)} ${includeInactive ? '' : 'AND s.active=1'}
     ORDER BY p.name, (u.role='manager') DESC, s.name`).all(...pids);
-  for (const r of rows) r.status = statusOf(r.last_type);
+  for (const r of rows) { r.status = statusOf(r.last_type); r.shift_done = shiftDone(r, r.in_at, r.status, r.timezone); }
   const shifts = currentShifts(rows);
   for (const r of rows) r.shift = shifts.get(r.id) || null;
   return rows;
@@ -652,6 +669,11 @@ function recordPunch(s, type, { reason = null, note = '', by, ip, label = 'punch
   const last = db.prepare('SELECT type, at FROM events WHERE staff_id=? ORDER BY at DESC, id DESC LIMIT 1').get(s.id);
   const status = statusOf(last?.type);
   if (!ALLOWED[status].includes(type)) fail(409, 'That action is not available right now - the board may be out of date. Refresh and try again.');
+  // One check-in per shift: once someone has checked in and out, they wait for their next shift.
+  if (type === 'in') {
+    const lastIn = db.prepare("SELECT at FROM events WHERE staff_id=? AND type='in' ORDER BY at DESC, id DESC LIMIT 1").get(s.id);
+    if (shiftDone(s, lastIn?.at, status, s.timezone)) fail(409, `${s.name} has already checked in and out today. The shift is complete; they can check in again at their next shift.`);
+  }
   const now = new Date();
   const at = new Date(Math.max(now.getTime(), last ? Date.parse(last.at) + 1000 : 0)); // server clock only
   const { grace_minutes } = getSettings();
@@ -715,10 +737,11 @@ route('GET', '/api/me/today', EMPLOYEE, ({ user }) => {
 });
 
 route('POST', '/api/me/punch', EMPLOYEE, ({ user, body, ip }) => {
-  needPerm(user, 'self_clock', 'self check-in');
+  // Employees never check themselves in or out: a manager records both. They may only end a break early.
+  if (body.type === 'in' || body.type === 'out') fail(403, 'Your manager records your check-in and check-out.');
+  if (body.type !== 'break_end') fail(400, 'Ask for a break with "Request break" - your manager approves it');
+  needPerm(user, 'self_clock', 'ending your own break');
   const s = ownStaff(user);
-  if (!['in', 'out', 'break_end'].includes(body.type)) fail(400, 'Ask for a break with "Request break" - your manager approves it');
-  if (body.type === 'in' && leaveOn(s.id, todayIn(s.timezone))) fail(400, 'You are on approved leave today. Ask your manager if you need to work.');
   return recordPunch(s, body.type, { note: str(body.note, 300), by: user.id, ip, label: 'self' });
 });
 
@@ -1349,7 +1372,7 @@ const ROLE_INFO = [
   { key: 'manager', name: 'Hotel Manager', scope: 'Controls all daily operations within their assigned hotel',
     does: ['Attendance: check-ins, breaks and check-outs', 'Shifts and the weekly roster', 'Break requests and leave applications', 'Departments and staff records'] },
   { key: 'employee', name: 'Employee', scope: 'Uses the system for their own attendance',
-    does: ['Checks in and out', 'Sees their shifts', 'Requests breaks', 'Applies for leave'] },
+    does: ['Sees their check-ins and check-outs (recorded by their manager)', 'Sees their shifts', 'Requests breaks', 'Applies for leave'] },
 ];
 route('GET', '/api/roles', ADMIN, () => {
   const st = getSettings();

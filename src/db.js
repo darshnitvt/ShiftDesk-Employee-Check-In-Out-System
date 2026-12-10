@@ -179,7 +179,7 @@ export const PERMISSIONS = {
     ['reports_view', 'View reports', 'See hours and punctuality reports and export them'],
   ],
   employee: [
-    ['self_clock', 'Check themselves in and out', 'Employees record their own check-in, end of break and check-out'],
+    ['self_clock', 'End their own break', 'Employees can end a break early themselves. Check-in and check-out are always recorded by a manager'],
     ['break_request', 'Request breaks', 'Employees ask for a break; a manager approves it'],
     ['leave_apply', 'Apply for leave', 'Employees send leave applications to their manager'],
     ['history_view', 'See their own attendance history', 'Employees see their own hours, late arrivals and past shifts'],

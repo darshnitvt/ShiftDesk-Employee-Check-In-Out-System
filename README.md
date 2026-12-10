@@ -6,7 +6,7 @@ ShiftDesk tracks attendance across a group of hotels and motels. It has three ro
 |---|---|
 | **Super Admin** (owner) | Controls the platform and the registered properties: properties, managers, all employees, reports, announcements, audit logs, roles & permissions, platform settings, billing and system health. |
 | **Hotel Manager** | Runs daily operations at their own hotel: attendance, shifts, breaks, leave, departments and staff. |
-| **Employee** | Uses ShiftDesk for themselves: checking in and out, their shifts, break requests and leave applications. |
+| **Employee** | Uses ShiftDesk for themselves: their attendance, shifts, break requests and leave applications. A manager records their check-in and check-out. |
 
 ## Getting started
 
@@ -91,17 +91,19 @@ Hourly rates and pay figures are visible **only to the Super Admin**.
 - **Dashboard** with live alerts: breaks ending or overdue, no-shows, missed check-outs, approaching overtime,
   and waiting break requests and leave applications.
 - **Time clock**: check staff in and out and record breaks. Every punch uses the server clock.
+- **One check-in per shift**: once someone has checked in and out, their shift is complete and they cannot check in again until their next scheduled shift. Overnight shifts count as the day they started.
 - **Breaks**: approve or decline employees' break requests. A request that isn't answered within 60 minutes expires.
 - **Shifts**: the weekly roster by department; change anyone's shift times and working days.
 - **Leave**: approve or reject leave applications, or record leave directly. Approved leave shows on the roster and
   stops absence alerts for those days.
 - **Departments**: create, rename and remove departments and see who is working in each.
+- **My Profile**: managers must add a contact number.
 - **Staff profiles**: role and department at the property, sign-in access, contact details, schedule, leave, hours,
   on-time rate, chart and full attendance history.
 - **Attendance logs** with corrections that need a reason (the original time is kept), and **reports**.
 
 ### Employee portal
-- **My day**: check in, end a break and check out; request a break; today's shift and hours this week.
+- **My day**: today's status, request a break (and end it early), today's shift and hours this week. Employees cannot check themselves in or out; their manager records both.
 - **My shifts**, **My leave** (apply and cancel) and **My attendance** history.
 
 **Everyone:** light and dark themes, a notification bell, US time zones (each property shows its own local time),

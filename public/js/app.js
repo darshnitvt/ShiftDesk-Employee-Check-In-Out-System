@@ -480,12 +480,17 @@ function renderShell(active) {
   pollNotifications(); every(30000, pollNotifications);
 }
 
+/** Shown instead of "Check in" once today's shift has been checked in and out. */
+const shiftDoneNote = () => `<span class="pill brand shift-done">${icon('check', 'pill-ic')}Shift completed today</span><span class="hint">Next check-in at the next scheduled shift</span>`;
+
 function myProfileModal(done = () => router()) {
+  const needPhone = S.me.role === 'manager';
   openModal({
     title: 'Edit my profile', sub: 'Your username is created from your first name and role, so it changes if your first name changes.',
     body: `<div class="field"><label for="mp-name">Full name</label><input class="input" id="mp-name" name="name" value="${esc(S.me.name)}" maxlength="80" required autocomplete="name"></div>
-      <div class="field"><label for="mp-email">Email (for contact, optional)</label><input class="input" id="mp-email" name="email" type="email" value="${esc(S.me.email)}" maxlength="120" autocomplete="email"></div>
-      ${S.me.staff_id ? `<div class="field"><label for="mp-phone">Phone</label><input class="input" id="mp-phone" name="phone" type="tel" value="${esc(S.me.phone)}" maxlength="40" autocomplete="tel"></div>` : ''}`,
+      ${S.me.staff_id ? `<div class="field"><label for="mp-phone">Contact number${needPhone ? '' : ' (optional)'}</label><input class="input" id="mp-phone" name="phone" type="tel" value="${esc(S.me.phone)}" maxlength="25" autocomplete="tel" inputmode="tel" placeholder="(305) 555-0123" ${needPhone ? 'required' : ''}>
+        <p class="hint">${needPhone ? 'The owner and your staff use this number to reach you.' : 'Your manager uses this number to reach you.'}</p></div>` : ''}
+      <div class="field"><label for="mp-email">Email (for contact, optional)</label><input class="input" id="mp-email" name="email" type="email" value="${esc(S.me.email)}" maxlength="120" autocomplete="email"></div>`,
     submit: 'Save profile',
     onSubmit: async (f, close) => {
       const d = await api('PUT', '/api/me', { name: val(f, 'name'), email: val(f, 'email'), phone: val(f, 'phone') });
@@ -869,7 +874,7 @@ async function viewClock(el) {
   const load = async () => { board = await api('GET', `/api/staff${qs({ property_id: pid })}`); fetchedAt = new Date(); draw(); };
   const actionsFor = (s, big = false) => {
     const b = (type, text) => `<button class="btn ${EVENT[type].btn} ${big ? 'btn-lg' : ''}" data-punch="${type}" data-id="${s.id}">${icon(EVENT[type].icon)}${text}</button>`;
-    if (s.status === 'off') return b('in', 'Check in');
+    if (s.status === 'off') return s.shift_done ? shiftDoneNote() : b('in', 'Check in');
     if (s.status === 'on_duty') return b('break_start', 'Break') + b('out', 'Check out');
     return b('break_end', 'End break') + b('out', 'Check out');
   };
@@ -1082,7 +1087,7 @@ async function viewProfile(el, id) {
     const actionsFor = () => {
       if (!canPunch) return '';
       const b = (type, text) => `<button class="btn ${EVENT[type].btn}" data-punch="${type}">${icon(EVENT[type].icon)}${text}</button>`;
-      return s.status === 'off' ? b('in', 'Check in') : s.status === 'on_duty' ? b('break_start', 'Break') + b('out', 'Check out') : b('break_end', 'End break') + b('out', 'Check out');
+      return s.status === 'off' ? (s.shift_done ? shiftDoneNote() : b('in', 'Check in')) : s.status === 'on_duty' ? b('break_start', 'Break') + b('out', 'Check out') : b('break_end', 'End break') + b('out', 'Check out');
     };
     const live = s.status === 'on_break' ? (() => { const b = breakInfo(s); return `${esc(s.last_reason || 'Break')} since ${esc(fTime(s.last_at, tz))} ${pill(b.cls, b.text)}`; })()
       : s.status === 'on_duty' ? `Checked in at ${esc(fTime(s.in_at, tz))} · worked ${esc(fDur(s.shift?.workedMs || 0))}`
@@ -1768,7 +1773,8 @@ async function viewMyProfile(el) {
           <dl class="dl">
             ${row('key', 'Username (for signing in)', `<code class="mono-sm">${esc(me.username)}</code> <button class="btn btn-xs btn-ghost" data-copy="${esc(me.username)}">${icon('copy')}Copy</button>`)}
             ${row('mail', 'Email', me.email ? esc(me.email) : '<span class="faint">Not provided</span>')}
-            ${me.staff_id ? row('phone', 'Phone', me.phone ? esc(me.phone) : '<span class="faint">Not provided</span>') : ''}
+            ${me.staff_id ? row('phone', 'Contact number', me.phone ? `<a href="tel:${esc(me.phone.replace(/[^\d+]/g, ''))}">${esc(me.phone)}</a>`
+    : me.role === 'manager' ? '<span class="faint">Not added yet</span> <button class="btn btn-xs btn-primary" id="mp-add-phone">Add contact number</button>' : '<span class="faint">Not provided</span>') : ''}
             ${isAdmin() ? row('shield', 'Access', 'Full control of the platform and every registered property')
     : row('building', 'Property', `${esc(me.property_name)}<br><span class="faint">${esc(me.property_city || '')} · ${esc(tzShort(me.timezone))}</span>`)}
             ${me.position ? row('id', `Role at ${esc(me.property_name)}`, `${esc(me.position)}${me.department ? `<br><span class="faint">${esc(me.department)} department</span>` : ''}`) : ''}
@@ -1786,6 +1792,7 @@ async function viewMyProfile(el) {
     </div>`;
   bindTwoFactorRow(el);
   $('#mp-edit').onclick = () => myProfileModal();
+  $('#mp-add-phone')?.addEventListener('click', () => { myProfileModal(); setTimeout(() => $('#mp-phone')?.focus(), 50); });
   $('#mp-pw').onclick = () => changePasswordModal(false);
   $$('[data-copy]', el).forEach((b) => b.addEventListener('click', async () => { try { await navigator.clipboard.writeText(b.dataset.copy); toast('Username copied'); } catch { toast('Select the username and copy it', 'error'); } }));
 }
@@ -1827,15 +1834,15 @@ async function viewEmployeeHome(el) {
   const btn = (type, text, cls) => `<button class="btn btn-lg ${cls}" data-self="${type}">${icon(EVENT[type].icon)}${text}</button>`;
   let actions = '';
   if (d.onLeaveToday && s.status === 'off') actions = `<div class="banner info">${icon('plane')}<span>You're on approved <b>${esc(d.onLeaveToday.type.toLowerCase())} leave</b> today. Enjoy your time off.</span></div>`;
-  else if (s.status === 'off') actions = can('self_clock') ? btn('in', 'Check in', 'btn-in') : '<p class="hint">Your manager records your check-in.</p>';
+  else if (s.status === 'off') actions = s.shift_done ? shiftDoneNote() : `<p class="hint">${icon('lock')} Your manager records your check-in.</p>`;
   else if (s.status === 'on_duty') {
     actions = (pendingReq ? `<div class="req-wait">${icon('timer')}<span class="grow"><b>Break requested</b> · ${esc(pendingReq.reason_type)} · sent ${esc(timeAgo(pendingReq.created_at))}<br><span class="faint">Waiting for your manager to approve</span></span><button class="btn btn-sm" id="eh-cancel">Cancel request</button></div>`
       : can('break_request') ? `<button class="btn btn-lg btn-break" id="eh-break">${icon('coffee')}Request a break</button>` : '')
-      + (can('self_clock') ? btn('out', 'Check out', 'btn-out') : '');
+      + `<p class="hint">${icon('lock')} Your manager records your check-out.</p>`;
   } else {
     const b = breakInfo(s);
     actions = `<div class="note ${b.cls === 'late' ? 'danger' : ''}"><div class="row"><b>${esc(s.last_reason || 'Break')}</b><span class="grow faint">since ${esc(fTime(s.last_at, tz))} · ${b.limit} min allowed</span>${pill(b.cls, b.text)}</div></div>`
-      + (can('self_clock') ? btn('break_end', 'End break', 'btn-primary') + btn('out', 'Check out', 'btn-out') : '');
+      + (can('self_clock') ? btn('break_end', 'End break', 'btn-primary') : '');
   }
   const last = d.breakRequest && !pendingReq && d.breakRequest.status === 'declined'
     ? `<div class="banner warn">${icon('coffee')}<span>Your break request was declined${d.breakRequest.decision_note ? `: “${esc(d.breakRequest.decision_note)}”` : ''}.</span></div>` : '';

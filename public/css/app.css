@@ -1116,3 +1116,7 @@ a.dd-item { color: var(--text); }
 .nav a svg { flex-shrink: 0; }
 .nav a span { white-space: normal; line-height: 1.25; min-width: 0; }
 #st-table .cell-person .n, #st-table .cell-person .s { white-space: nowrap; }
+
+/* "Shift completed today" shown in place of the Check in button */
+.actions .shift-done { align-self: center; }
+.actions .shift-done + .hint, .actions > .hint { align-self: center; flex-basis: 100%; }
