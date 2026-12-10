@@ -61,6 +61,21 @@ export function shiftInstance(s, dateStr, tz) {
   return { date: dateStr, start, end: start + shiftMinutes(s) * 60000 };
 }
 
+/** The parts of a person's day: the main shift, plus the second part of a split shift when there is one. */
+export const segmentsOf = (s) => [{ shift_start: s.shift_start, shift_end: s.shift_end }]
+  .concat(s.split_start && s.split_end ? [{ shift_start: s.split_start, shift_end: s.split_end }] : []);
+/** Scheduled minutes in one working day (both parts of a split shift). */
+export const scheduledMinutes = (s) => segmentsOf(s).reduce((a, x) => a + shiftMinutes(x), 0);
+/** Every scheduled part that begins on dateStr, as start/end instants; `part` is 0 or 1. */
+export const shiftInstances = (s, dateStr, tz) => segmentsOf(s).map((seg, part) => ({ ...shiftInstance(seg, dateStr, tz), part }));
+/** Late minutes measured against the nearest part of the person's shift (split shifts have two starts). */
+export function lateForShift(date, s, tz, grace) {
+  const lp = localParts(date, tz);
+  const dist = (start) => { let d = lp.h * 60 + lp.min - toMin(start); if (d > 720) d -= 1440; if (d < -720) d += 1440; return Math.abs(d); };
+  const seg = segmentsOf(s).reduce((a, b) => (dist(a.shift_start) <= dist(b.shift_start) ? a : b));
+  return lateMinutes(date, seg.shift_start, tz, grace);
+}
+
 /** Minutes late versus the scheduled shift start (0 if within the grace period). */
 export function lateMinutes(date, shiftStart, tz, grace) {
   const lp = localParts(date, tz);
@@ -81,8 +96,10 @@ const MAX_OPEN_SHIFT_MS = 16 * 3600 * 1000;
 export function buildShifts(events, now = Date.now()) {
   const cur = new Map();
   const shifts = [];
+  // every break with its reason and length, so reports can tell paid breaks from deducted ones
+  const endBreak = (s, t) => { const b = s.breakList[s.breakList.length - 1]; if (b && b.end == null) { b.end = t; b.ms = t - b.start; } };
   const close = (s, t) => {
-    if (s.breakStart != null) { s.breakMs += t - s.breakStart; s.breakStart = null; }
+    if (s.breakStart != null) { s.breakMs += t - s.breakStart; s.breakStart = null; endBreak(s, t); }
     s.end = t; s.open = false;
     s.workedMs = Math.max(0, s.end - s.start - s.breakMs);
   };
@@ -93,20 +110,24 @@ export function buildShifts(events, now = Date.now()) {
       if (s) close(s, t);
       s = { staff_id: e.staff_id, property_id: e.property_id, date: e.local_date, start: t, end: null,
         open: true, breakMs: 0, breakStart: null, breaks: 0, late: e.late_minutes || 0, workedMs: 0,
-        inNote: e.note || '', outNote: '', reasons: [] };
+        inNote: e.note || '', outNote: '', reasons: [], breakList: [], outAt: null };
       cur.set(e.staff_id, s); shifts.push(s);
       continue;
     }
     if (!s) continue;
     if (e.type === 'break_start') {
-      if (s.breakStart == null) { s.breakStart = t; s.breaks++; }
+      if (s.breakStart == null) {
+        s.breakStart = t; s.breaks++;
+        s.breakList.push({ id: e.id, reason: e.reason_type || 'Other', note: e.note || '', start: t, end: null, ms: 0 });
+      }
       if (e.reason_type) s.reasons.push(e.note ? `${e.reason_type}: ${e.note}` : e.reason_type);
     }
-    else if (e.type === 'break_end') { if (s.breakStart != null) { s.breakMs += t - s.breakStart; s.breakStart = null; } }
-    else if (e.type === 'out') { s.outNote = e.note || ''; close(s, t); cur.delete(e.staff_id); }
+    else if (e.type === 'break_end') { if (s.breakStart != null) { s.breakMs += t - s.breakStart; s.breakStart = null; endBreak(s, t); } }
+    else if (e.type === 'out') { s.outNote = e.note || ''; s.outAt = t; close(s, t); cur.delete(e.staff_id); }
   }
   for (const s of cur.values()) {
     const openBreak = s.breakStart != null ? now - s.breakStart : 0;
+    const b = s.breakList[s.breakList.length - 1]; if (b && b.end == null) b.ms = now - b.start;
     s.liveBreakMs = s.breakMs + openBreak;
     s.workedMs = Math.max(0, now - s.start - s.breakMs - openBreak);
     if (now - s.start > MAX_OPEN_SHIFT_MS) { s.stale = true; s.workedMs = Math.min(s.workedMs, MAX_OPEN_SHIFT_MS); }

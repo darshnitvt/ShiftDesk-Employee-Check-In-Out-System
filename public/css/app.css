@@ -972,6 +972,7 @@ a.dd-item { color: var(--text); }
 .role-chip { display: inline-flex; align-self: flex-start; align-items: center; height: 20px; padding: 0 8px; border-radius: 999px; font-size: 10.5px; font-weight: 700;
   letter-spacing: .06em; text-transform: uppercase; background: var(--brand-soft); color: var(--brand-ink); margin-top: 2px; }
 .role-chip.superadmin { background: var(--accent-soft); color: var(--accent); }
+.role-chip.owner { background: var(--brand-soft); color: var(--brand); }
 .nav-logout { display: flex; width: 100%; align-items: center; gap: 11px; padding: 9px 10px; border: 0; border-radius: 9px; background: none; color: var(--text-2);
   font: inherit; font-weight: 500; cursor: pointer; }
 .nav-logout:hover { background: color-mix(in srgb, var(--critical) 9%, transparent); color: var(--critical-ink); }
@@ -1071,6 +1072,7 @@ a.dd-item { color: var(--text); }
 .role-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 20px; }
 .role-card { padding: 20px; display: flex; flex-direction: column; gap: 10px; border-top: 3px solid var(--brand); }
 .role-card.superadmin { border-top-color: var(--accent); }
+.role-card.owner { border-top-color: var(--brand); }
 .role-card.employee { border-top-color: var(--border-strong); }
 .rc-head { display: flex; gap: 12px; align-items: center; }
 .rc-head h3 { margin: 0; }
@@ -1120,3 +1122,74 @@ a.dd-item { color: var(--text); }
 /* "Shift completed today" shown in place of the Check in button */
 .actions .shift-done { align-self: center; }
 .actions .shift-done + .hint, .actions > .hint { align-self: center; flex-basis: 100%; }
+
+/* ---------- owners (super admin) ---------- */
+.owner-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; margin-bottom: 24px; }
+.owner-card { display: flex; flex-direction: column; gap: 14px; padding: 18px; color: inherit; text-decoration: none; transition: border-color .15s, box-shadow .15s, transform .15s; }
+.owner-card:hover { border-color: var(--brand); box-shadow: var(--shadow); transform: translateY(-1px); }
+.owner-card:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.owner-card.is-off { opacity: .7; }
+.oc-head { display: flex; align-items: center; gap: 12px; }
+.oc-name { font-weight: 700; font-size: 15px; }
+.oc-company { color: var(--text-2); font-size: 13px; }
+.oc-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 10px 0; border-block: 1px solid var(--border); }
+.oc-stats .k { display: block; font-size: 11.5px; color: var(--text-2); }
+.oc-stats .v { font-weight: 700; font-size: 17px; }
+.oc-hotels { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip-sm { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; background: var(--surface-2); font-size: 12px; font-weight: 500; }
+.chip-sm svg { width: 13px; height: 13px; color: var(--text-2); }
+.oc-foot { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-2); }
+.oc-foot svg { width: 16px; height: 16px; color: var(--brand); }
+.owner-detail { margin-bottom: 8px; }
+
+/* ---------- SRS v1.2 additions: photos, exports, job titles, split shifts, recovery codes ---------- */
+img.avatar { object-fit: cover; background: var(--surface-2); padding: 0; }
+.photo-row { display: flex; align-items: center; gap: 16px; margin-bottom: 14px; }
+.photo-row .grow { display: flex; flex-direction: column; gap: 4px; }
+.photo-row .row { gap: 8px; margin-top: 4px; }
+.export-group { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.card-head .export-group { margin-left: auto; }
+#print-root { display: none; }
+.pill.xs { font-size: 11px; height: auto; padding: 1px 7px; gap: 4px; }
+.pill.xs .pill-ic { width: 11px; height: 11px; }
+.staff-table td { vertical-align: middle; }
+.staff-table .s .pill { margin-top: 3px; }
+.rs-time.split { display: block; color: var(--text-2); font-size: 11.5px; margin-top: 2px; }
+.desig { display: flex; flex-direction: column; gap: 8px; padding: 12px 18px 16px; border-top: 1px solid var(--border); }
+.desig .k { font-size: 12px; font-weight: 600; color: var(--text-2); text-transform: uppercase; letter-spacing: .04em; }
+.desig .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip.static { cursor: default; height: 30px; padding: 0 10px; background: var(--surface-2); color: var(--text); }
+.chip.static:hover { background: var(--surface-2); }
+.chip.add { height: 30px; padding: 0 10px; border-style: dashed; }
+.chip-x { display: inline-grid; place-items: center; width: 18px; height: 18px; margin-right: -4px; border: 0; border-radius: 50%; background: transparent; color: var(--text-2); cursor: pointer; padding: 0; }
+.chip-x:hover { background: var(--surface-3); color: var(--bad, #c0392b); }
+.chip-x svg { width: 12px; height: 12px; }
+.recovery-codes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; margin: 4px 0 14px; padding: 14px 18px 14px 36px; border: 1px dashed var(--border-strong); border-radius: 10px; background: var(--surface-2); }
+.recovery-codes code { font-size: 15px; letter-spacing: .06em; font-weight: 600; }
+
+@media print {
+  body.printing > *:not(#print-root) { display: none !important; }
+  html:has(body.printing), body.printing { background: #fff !important; color: #000 !important; color-scheme: light; }
+  body.printing #print-root { display: block; color: #000; background: #fff; font: 11px/1.4 Manrope, system-ui, sans-serif; }
+  #print-root * { color: #000 !important; background: transparent; }
+  #print-root th { background: #eee !important; }
+  #print-root .print-sub, #print-root .print-foot { color: #444 !important; }
+  #print-root h1 { font-size: 18px; margin: 0 0 2px; }
+  #print-root .print-sub { color: #444; margin: 0 0 12px; }
+  #print-root table { width: calc(100% - 4px); margin-left: 1px; border-collapse: collapse; }
+  #print-root th, #print-root td { border: 1px solid #bbb; padding: 4px 6px; text-align: left; vertical-align: top; }
+  #print-root th { background: #eee; font-weight: 700; }
+  #print-root tr { page-break-inside: avoid; }
+  #print-root .print-foot { margin-top: 10px; color: #666; font-size: 10px; }
+  @page { margin: 12mm; }
+  @page wide { size: landscape; margin: 10mm; }
+  #print-root.wide { page: wide; }
+}
+.staff-table td:nth-child(5) { white-space: nowrap; }
+.staff-table td:nth-child(6) { max-width: 200px; white-space: normal; }
+.staff-table td:nth-child(6) .s a { overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .page-actions .export-group { flex: 1 1 100%; display: flex; }
+  .page-actions .export-group .btn { flex: 1 1 0; }
+  .page-actions > .btn { flex: 1 1 100%; }
+}

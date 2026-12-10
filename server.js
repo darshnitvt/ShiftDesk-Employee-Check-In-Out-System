@@ -5,9 +5,13 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { db, DATA_DIR, BACKUP_DIR, hashPassword, verifyPassword, DUMMY_HASH, getSettings, saveSettings, audit, tx, BREAK_REASONS, LEAVE_TYPES, PERMISSIONS,
-  FRESH_INSTALL, syncUsername, createDefaultDepartments, createSubscription } from './src/db.js';
-import { generateSecret, verifyTotp, otpauthUri } from './src/totp.js';
-import { localParts, zonedToUtc, addDays, toMin, isValidTz, todayIn, lateMinutes, buildShifts, worksOn, shiftInstance, weekdayOf } from './src/time.js';
+  FRESH_INSTALL, syncUsername, createDefaultDepartments, getRules, saveRules, createOwnerSubscription, encryptSecret, decryptSecret,
+  REVIEW_BREAKS, EMPLOYMENT_STATUSES, WORKING_STATUSES } from './src/db.js';
+import { generateSecret, verifyTotp as verifyTotpPlain, otpauthUri } from './src/totp.js';
+import { localParts, zonedToUtc, addDays, toMin, isValidTz, todayIn, lateMinutes, buildShifts, worksOn, shiftInstance, weekdayOf,
+  shiftInstances, lateForShift, scheduledMinutes, segmentsOf } from './src/time.js';
+/** 2-step secrets are stored encrypted; they are decrypted only to check a code. */
+const verifyTotp = (stored, code, lastStep) => { const s = decryptSecret(stored); return s ? verifyTotpPlain(s, code, lastStep) : null; };
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(ROOT, 'public');
@@ -20,6 +24,17 @@ function recordError(where, err) {
   stats.errors.length = Math.min(stats.errors.length, 50);
 }
 const SECURE_COOKIE = process.env.NODE_ENV === 'production';
+// Behind nginx/Caddy every request comes from the proxy's address. With TRUST_PROXY=1 the visitor's real address is taken
+// from the last X-Forwarded-For entry (the one the proxy itself added, so a visitor cannot fake it). Off by default:
+// without a proxy that header could be typed by anyone.
+const TRUST_PROXY = ['1', 'true', 'yes'].includes(String(process.env.TRUST_PROXY || '').toLowerCase());
+function clientIp(req) {
+  const direct = req?.socket?.remoteAddress || '';
+  if (!TRUST_PROXY) return direct;
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean);
+  const ip = fwd[fwd.length - 1] || String(req.headers['x-real-ip'] || '').trim();
+  return /^[0-9a-fA-F:.]{2,45}$/.test(ip) ? ip : direct;
+}
 
 // ------------------------------------------------------------------ helpers
 class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
@@ -32,14 +47,25 @@ const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const EMAIL = /^[^\s@]{1,64}@[^\s@]+\.[^\s@]{2,}$/;
 const WORK_DAYS = /^[0-6](,[0-6]){0,6}$/;
 const PROPERTY_TYPES = ['Hotel', 'Motel', 'Resort', 'Inn', 'Lodge', 'Suites', 'Other'];
-const NOTE_REQUIRED = ['Emergency', 'Other'];
+// Only "Other" needs a written reason up front; emergency and medical breaks start straight away and the manager reviews them afterwards.
+const NOTE_REQUIRED = ['Other'];
 const inList = (arr) => (arr.length ? `(${arr.map(() => '?').join(',')})` : '(NULL)');
 const passwordOk = (p) => typeof p === 'string' && p.length >= 8 && p.length <= 128 && /[A-Za-z]/.test(p) && /\d/.test(p);
 const PASSWORD_RULE = 'Password must be at least 8 characters and include a letter and a number';
 const asBool = (v) => (v === true || v === 1 || v === '1' ? 1 : 0);
 const isAdminUser = (u) => u.role === 'superadmin';
-/** Permission check for managers and employees; the owner can always do everything. */
-const can = (u, perm) => isAdminUser(u) || !!getSettings().permissions?.[u.role]?.[perm];
+const isOwnerUser = (u) => u.role === 'owner';
+/** Super admins and owners look after several properties at once; managers and employees have one. */
+const multiProp = (u) => isAdminUser(u) || isOwnerUser(u);
+/** Pay (hourly rates, labor cost, earnings) is switched off for everyone: no payroll for now (decided 2026-12-10).
+ *  Saved rates stay in the database untouched. To bring pay back for super admins and owners: `const seesPay = multiProp;` */
+const seesPay = () => false;
+/** Each owner sets the attendance rules and permissions for their own hotels; the platform settings are the defaults. */
+const ownerOfProperty = (pid) => db.prepare('SELECT owner_id FROM properties WHERE id=?').get(pid)?.owner_id ?? null;
+const rulesForProperty = (pid) => getRules(ownerOfProperty(pid));
+const rulesForUser = (u) => (isAdminUser(u) ? getSettings() : isOwnerUser(u) ? getRules(u.id) : rulesForProperty(u.property_id));
+/** Permission check for managers and employees (set by their owner); super admins and owners can always do everything. */
+const can = (u, perm) => multiProp(u) || !!rulesForUser(u).permissions?.[u.role]?.[perm];
 const needPerm = (u, perm, what) => { if (!can(u, perm)) fail(403, `The owner has turned off ${what} for your role`); };
 const round1 = (n) => Math.round(n * 10) / 10;
 const money = (n) => Math.round(n * 100) / 100;
@@ -62,9 +88,14 @@ const phoneOk = (p) => PHONE.test(p) && (p.match(/\d/g) || []).length >= 7;
  */
 function shiftDateOf(s, ms, tz) {
   const d = localParts(new Date(ms), tz).date;
-  return [addDays(d, -1), d].map((x) => shiftInstance(s, x, tz))
-    .reduce((a, b) => (Math.abs(a.start - ms) <= Math.abs(b.start - ms) ? a : b)).date;
+  // a split shift has two parts a day; each part is checked in and out on its own
+  const inst = [addDays(d, -1), d].flatMap((x) => shiftInstances(s, x, tz))
+    .reduce((a, b) => (Math.abs(a.start - ms) <= Math.abs(b.start - ms) ? a : b));
+  return `${inst.date}#${inst.part}`;
 }
+/** The scheduled shift part (of today or yesterday) nearest to a moment. */
+const nearestInstance = (s, ms, tz) => { const d = localParts(new Date(ms), tz).date; return [addDays(d, -1), d].flatMap((x) => shiftInstances(s, x, tz))
+  .reduce((a, b) => (Math.abs(a.start - ms) <= Math.abs(b.start - ms) ? a : b)); };
 /** True when this person has already checked in and out for their current shift. */
 const shiftDone = (s, lastInAt, status, tz) => status === 'off' && !!lastInAt && shiftDateOf(s, Date.parse(lastInAt), tz) === shiftDateOf(s, Date.now(), tz);
 
@@ -74,39 +105,65 @@ function publicUser(u) {
   const fresh = db.prepare('SELECT username FROM users WHERE id=?').get(u.id);
   return { id: u.id, name: u.name, username: fresh?.username ?? u.username, email: u.email, role: u.role, property_id: u.property_id,
     property_name: p?.name ?? null, property_city: p?.city ?? null, property_type: p?.type ?? null, timezone: p?.timezone ?? getSettings().timezone,
-    staff_id: s?.id ?? null, position: s?.position ?? null, department: s?.department ?? null, phone: s?.phone ?? '',
-    permissions: isAdminUser(u) ? null : getSettings().permissions?.[u.role] ?? {},
+    staff_id: s?.id ?? null, position: s?.position ?? null, department: s?.department ?? null, phone: s ? s.phone : (u.phone || ''),
+    company: u.company || '', address: u.address || '',
+    permissions: multiProp(u) ? null : rulesForUser(u).permissions?.[u.role] ?? {},
+    owner_name: u.property_id ? db.prepare('SELECT o.name, o.company FROM properties p JOIN users o ON o.id=p.owner_id WHERE p.id=?').get(u.property_id)?.name ?? null : null,
     must_change_password: !!u.must_change_password, default_password: !!u.default_password,
-    two_factor: !!u.totp_enabled, two_factor_since: u.totp_enabled ? u.totp_enabled_at : null, must_setup_2fa: mustSetup2fa(u) };
+    two_factor: !!u.totp_enabled, two_factor_since: u.totp_enabled ? u.totp_enabled_at : null, must_setup_2fa: mustSetup2fa(u),
+    recovery_codes_left: u.totp_enabled ? db.prepare('SELECT COUNT(*) AS c FROM recovery_codes WHERE user_id=? AND used_at IS NULL').get(u.id).c : 0 };
 }
 /** The owner can require 2-step verification for every manager, and for every super admin. */
 function mustSetup2fa(u) {
   if (u.totp_enabled) return false;
   const st = getSettings();
-  return (u.role === 'manager' && st.require_2fa_managers) || (u.role === 'superadmin' && st.require_2fa_admins);
+  return (u.role === 'manager' && st.require_2fa_managers) || (u.role === 'owner' && st.require_2fa_owners) || (u.role === 'superadmin' && st.require_2fa_admins);
 }
 
+/** The properties a person can see: all (super admin), the ones they own (owner), or their own (manager, employee). */
 function scopeIds(user) {
   if (isAdminUser(user)) return db.prepare('SELECT id FROM properties').all().map((r) => r.id);
+  if (isOwnerUser(user)) return db.prepare('SELECT id FROM properties WHERE owner_id=? ORDER BY name').all(user.id).map((r) => r.id);
   return user.property_id ? [user.property_id] : [];
 }
 function assertProperty(user, pid) {
-  if (!db.prepare('SELECT 1 FROM properties WHERE id=?').get(pid)) fail(404, 'Property not found');
-  if (!isAdminUser(user) && user.property_id !== pid) fail(403, 'You do not have access to this property');
+  const p = db.prepare('SELECT owner_id FROM properties WHERE id=?').get(pid);
+  if (!p) fail(404, 'Property not found');
+  if (isAdminUser(user)) return;
+  if (isOwnerUser(user) ? p.owner_id !== user.id : user.property_id !== pid) fail(403, 'You do not have access to this property');
+}
+/** SQL (and its arguments) that limits audit entries to the level below a user:
+ *  super admin -> what owners did; owner -> what the managers and employees at their hotels did; manager -> their own actions. */
+function auditScope(user, col = 'a.user_id') {
+  if (isAdminUser(user)) return { sql: `${col} IN (SELECT id FROM users WHERE role='owner')`, args: [] };
+  if (isOwnerUser(user)) return { sql: `${col} IN (SELECT id FROM users WHERE property_id IN (SELECT id FROM properties WHERE owner_id=?))`, args: [user.id] };
+  return { sql: `${col}=?`, args: [user.id] };
 }
 function propsFromQuery(user, q) {
   const pid = q.get('property_id');
   if (pid) { const id = Number(pid); assertProperty(user, id); return [id]; }
   return scopeIds(user);
 }
-function staffInScope(user, id) {
+/**
+ * A staff member the user may see. Someone shared from another of the owner's hotels (staff_assignments) is visible to the
+ * manager of the hotel they are assigned to: that manager can record their attendance (opts.work) but not edit their record.
+ * With opts.work the row's property_id / timezone / department / position are those of the hotel where they work today.
+ */
+function staffInScope(user, id, opts = {}) {
   const s = db.prepare('SELECT s.*, p.timezone, p.name AS property_name FROM staff s JOIN properties p ON p.id=s.property_id WHERE s.id=?').get(id);
   if (!s) fail(404, 'Staff member not found');
+  if (user.role === 'manager' && s.property_id !== user.property_id) {
+    const a = db.prepare('SELECT a.*, p.timezone, p.name AS property_name FROM staff_assignments a JOIN properties p ON p.id=a.property_id WHERE a.staff_id=? AND a.property_id=? AND a.active=1')
+      .get(s.id, user.property_id);
+    if (!a || !(opts.work || opts.read)) fail(403, a ? `${s.name} belongs to ${s.property_name}. Only their own hotel's manager can change their record.` : 'You do not have access to this property');
+    return { ...s, home_property_id: s.property_id, home_property_name: s.property_name, assigned: true,
+      property_id: a.property_id, timezone: a.timezone, property_name: a.property_name, department_id: a.department_id, position: a.position || s.position };
+  }
   assertProperty(user, s.property_id);
   return s;
 }
-/** Pay data is visible to the owner (super admin) only. */
-function stripPay(user, row) { if (!isAdminUser(user)) delete row.hourly_rate; return row; }
+/** Pay data is visible to super admins and owners only. */
+function stripPay(user, row) { if (!seesPay(user)) delete row.hourly_rate; return row; }
 
 // --------------------------------------------------------- login rate limit
 const attempts = new Map();
@@ -123,20 +180,25 @@ function registerFail(key) {
 
 // --------------------------------------------------------------- sessions
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
-function createSession(res, userId) {
+function createSession(res, userId, req) {
   const token = crypto.randomBytes(32).toString('base64url');
   db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now());
-  const ttl = sessionTtlMs();
-  db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?,?,?,?)')
-    .run(sha256(token), userId, Date.now() + ttl, new Date().toISOString());
+  const ttl = sessionTtlMs(); const now = new Date().toISOString();
+  db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at, created_at, ip, user_agent, last_seen) VALUES (?,?,?,?,?,?,?)')
+    .run(sha256(token), userId, Date.now() + ttl, now, req ? clientIp(req) : '', String(req?.headers?.['user-agent'] || '').slice(0, 300), now);
   res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${ttl / 1000}${SECURE_COOKIE ? '; Secure' : ''}`);
 }
 function readSession(req) {
   const m = /(?:^|;\s*)sid=([A-Za-z0-9_-]{20,})/.exec(req.headers.cookie || '');
   if (!m) return null;
-  // accounts at a deactivated property are signed out as well
-  return db.prepare(`SELECT u.*, s.token_hash FROM sessions s JOIN users u ON u.id=s.user_id LEFT JOIN properties p ON p.id=u.property_id
-    WHERE s.token_hash=? AND s.expires_at > ? AND u.active=1 AND (u.property_id IS NULL OR p.active=1)`).get(sha256(m[1]), Date.now()) || null;
+  // accounts at a deactivated property, or at a property whose owner is disabled, are signed out as well.
+  // Employees no longer sign in.
+  const u = db.prepare(`SELECT u.*, s.token_hash, s.last_seen AS session_seen FROM sessions s JOIN users u ON u.id=s.user_id LEFT JOIN properties p ON p.id=u.property_id
+    LEFT JOIN users o ON o.id=p.owner_id
+    WHERE s.token_hash=? AND s.expires_at > ? AND u.active=1 AND u.role<>'employee' AND (u.property_id IS NULL OR (p.active=1 AND (p.owner_id IS NULL OR o.active=1)))`).get(sha256(m[1]), Date.now()) || null;
+  // "last active" for the session list, written at most once a minute
+  if (u && (!u.session_seen || Date.now() - Date.parse(u.session_seen) > 60000)) db.prepare('UPDATE sessions SET last_seen=? WHERE token_hash=?').run(new Date().toISOString(), u.token_hash);
+  return u;
 }
 
 // ------------------------------------------------------------------ router
@@ -147,12 +209,17 @@ function route(method, pattern, roles, handler) {
   routes.push({ method, re, keys, roles, handler });
 }
 const ANY = 'any';
+// The super admin runs the platform and its owners. Everything inside a hotel (managers, employees, attendance,
+// shifts, breaks, leave) belongs to that hotel's owner and manager, so those routes never include the super admin.
 const ADMIN = ['superadmin'];
-const MGMT = ['superadmin', 'manager'];   // daily operations: owner and property managers
-const EMPLOYEE = ['employee'];
+const OWNER = ['owner'];
+const MULTI = ['superadmin', 'owner'];            // properties, accounts, announcements, audit, analytics
+const MGMT = ['owner', 'manager'];                // read access inside hotels: owners (their hotels) and managers (their hotel)
+const MANAGER = ['manager'];                      // day-to-day hotel operations are run by the hotel's manager
+// Employees do not sign in (removed 2026-12-10): the manager records everything for them.
 
 // ================================================================== AUTH
-route('POST', '/api/auth/login', null, ({ body, ip, res }) => {
+route('POST', '/api/auth/login', null, ({ body, ip, res, req }) => {
   const username = str(body.username, 120).toLowerCase();
   const password = typeof body.password === 'string' ? body.password.slice(0, 200) : '';
   if (!username || !password) fail(400, 'Username and password are required');
@@ -160,7 +227,7 @@ route('POST', '/api/auth/login', null, ({ body, ip, res }) => {
   checkLock(key);
   const user = db.prepare('SELECT * FROM users WHERE username=?').get(username);
   const ok = verifyPassword(password, user?.password_hash ?? DUMMY_HASH);
-  if (!user || !ok || !user.active) {
+  if (!user || !ok || !user.active || user.role === 'employee') {
     registerFail(key);
     audit(user?.id, 'auth.login_failed', username, ip);
     fail(401, 'Invalid username or password');
@@ -168,6 +235,10 @@ route('POST', '/api/auth/login', null, ({ body, ip, res }) => {
   if (user.property_id && !db.prepare('SELECT active FROM properties WHERE id=?').get(user.property_id)?.active) {
     audit(user.id, 'auth.login_blocked', 'property deactivated', ip);
     fail(403, 'This property has been deactivated. Contact the owner.');
+  }
+  if (user.property_id && db.prepare('SELECT 1 FROM properties p JOIN users o ON o.id=p.owner_id WHERE p.id=? AND o.active=0').get(user.property_id)) {
+    audit(user.id, 'auth.login_blocked', 'owner account disabled', ip);
+    fail(403, "This property's owner account is disabled. Contact ShiftDesk support.");
   }
   if (user.totp_enabled) {
     // Password is right; a session is only created once the authenticator code checks out.
@@ -178,47 +249,101 @@ route('POST', '/api/auth/login', null, ({ body, ip, res }) => {
     return { two_factor: true, ticket };
   }
   attempts.delete(key);
-  return finishLogin(res, user, ip, '');
+  return finishLogin(res, user, ip, '', req);
 });
 
-function finishLogin(res, user, ip, how) {
-  createSession(res, user.id);
+function finishLogin(res, user, ip, how, req) {
+  createSession(res, user.id, req);
   db.prepare('UPDATE users SET last_login=? WHERE id=?').run(new Date().toISOString(), user.id);
   audit(user.id, 'auth.login', how, ip);
-  return { user: publicUser(user), settings: getSettings() };
+  return { user: publicUser(user), settings: rulesForUser(user) };
 }
 
 // ------------------------------------------------- 2-step verification (TOTP)
 const pending2fa = new Map(); // sha256(ticket) -> { userId, key, exp, tries }
 /** All a manager can reach while the owner requires 2-step verification and it is not set up yet. */
 const SETUP_2FA_ALLOWED = new Set(['GET /api/me', 'GET /api/meta', 'POST /api/me/2fa/setup', 'POST /api/me/2fa/enable', 'POST /api/me/password', 'POST /api/auth/logout', 'GET /api/notifications']);
+const PASSWORD_CHANGE_ALLOWED = new Set(['GET /api/me', 'GET /api/meta', 'POST /api/me/password', 'POST /api/auth/logout', 'POST /api/me/2fa/setup', 'POST /api/me/2fa/enable']);
 const MAX_CODE_TRIES = 5;
 
-route('POST', '/api/auth/2fa', null, ({ body, ip, res }) => {
+route('POST', '/api/auth/2fa', null, ({ body, ip, res, req }) => {
   const h = sha256(String(body.ticket ?? ''));
   const t = pending2fa.get(h);
   if (!t || t.exp < Date.now()) { pending2fa.delete(h); fail(401, 'Your sign-in timed out. Enter your username and password again.'); }
   checkLock(t.key);
   const user = db.prepare('SELECT * FROM users WHERE id=?').get(t.userId);
   if (!user?.active || !user.totp_enabled) { pending2fa.delete(h); fail(401, 'Please sign in again.'); }
-  const step = verifyTotp(user.totp_secret, body.code, user.totp_last_step);
+  // a 6-digit code from the app, or one of the one-time recovery codes (e.g. a lost phone)
+  const recovery = useRecoveryCode(user.id, body.code);
+  const step = recovery ? user.totp_last_step : verifyTotp(user.totp_secret, body.code, user.totp_last_step);
   if (step == null) {
     t.tries++;
     registerFail(t.key);
     audit(user.id, 'auth.2fa_failed', `attempt ${t.tries}`, ip);
     if (t.tries >= MAX_CODE_TRIES) { pending2fa.delete(h); fail(401, 'Too many wrong codes. Enter your username and password again.'); }
-    fail(401, 'That code is not right. Enter the current 6-digit code from your authenticator app.');
+    fail(401, 'That code is not right. Enter the current 6-digit code from your authenticator app, or an unused recovery code.');
   }
   pending2fa.delete(h);
   attempts.delete(t.key);
   db.prepare('UPDATE users SET totp_last_step=? WHERE id=?').run(step, user.id);
-  return finishLogin(res, user, ip, '2-step verified');
+  if (recovery) audit(user.id, 'user.recovery_code_used', `${recovery} left`, ip);
+  return finishLogin(res, user, ip, recovery ? 'recovery code' : '2-step verified', req);
+});
+
+// ---------- recovery codes: 10 one-time codes shown once when 2-step verification is turned on
+const RECOVERY_RE = /^[A-Z0-9]{4}-?[A-Z0-9]{4}$/;
+const normCode = (c) => String(c ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+function newRecoveryCodes(userId) {
+  const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const codes = Array.from({ length: 10 }, () => { const b = crypto.randomBytes(8); const s = [...b].map((x) => abc[x % abc.length]).join(''); return `${s.slice(0, 4)}-${s.slice(4)}`; });
+  db.prepare('DELETE FROM recovery_codes WHERE user_id=?').run(userId);
+  const ins = db.prepare('INSERT INTO recovery_codes (user_id, code_hash, created_at) VALUES (?,?,?)');
+  for (const c of codes) ins.run(userId, sha256(`${userId}:${normCode(c)}`), new Date().toISOString());
+  return codes;
+}
+/** Uses up a recovery code. Returns how many are left (as a string), or null when the code is not a valid unused one. */
+function useRecoveryCode(userId, code) {
+  if (!RECOVERY_RE.test(String(code ?? '').trim().toUpperCase())) return null;
+  const r = db.prepare('UPDATE recovery_codes SET used_at=? WHERE user_id=? AND code_hash=? AND used_at IS NULL').run(new Date().toISOString(), userId, sha256(`${userId}:${normCode(code)}`));
+  if (!r.changes) return null;
+  return String(db.prepare('SELECT COUNT(*) AS c FROM recovery_codes WHERE user_id=? AND used_at IS NULL').get(userId).c);
+}
+const clearTwoFactor = (id) => {
+  db.prepare('UPDATE users SET totp_secret=NULL, totp_pending=NULL, totp_enabled=0, totp_last_step=0, totp_enabled_at=NULL WHERE id=?').run(id);
+  db.prepare('DELETE FROM recovery_codes WHERE user_id=?').run(id);
+};
+
+route('POST', '/api/me/2fa/recovery-codes', ANY, ({ user, body, ip }) => {
+  if (!user.totp_enabled) fail(400, 'Turn on 2-step verification first');
+  if (!verifyPassword(String(body.password ?? ''), user.password_hash)) fail(400, 'Your password is incorrect');
+  const step = verifyTotp(user.totp_secret, body.code, user.totp_last_step);
+  if (step == null) fail(400, 'That code is not right. Enter the current 6-digit code from your authenticator app.');
+  db.prepare('UPDATE users SET totp_last_step=? WHERE id=?').run(step, user.id);
+  const codes = newRecoveryCodes(user.id);
+  audit(user.id, 'user.recovery_codes_created', '10 new codes; the old ones no longer work', ip);
+  return { codes };
+});
+
+// ---------- where you are signed in
+route('GET', '/api/me/sessions', ANY, ({ user }) => db.prepare('SELECT rowid AS id, token_hash, ip, user_agent, created_at, last_seen FROM sessions WHERE user_id=? AND expires_at > ? ORDER BY COALESCE(last_seen, created_at) DESC')
+  .all(user.id, Date.now()).map(({ token_hash, ...r }) => ({ ...r, current: token_hash === user.token_hash })));
+route('POST', '/api/me/sessions/:id/revoke', ANY, ({ user, params, ip }) => {
+  const s = db.prepare('SELECT rowid AS id, token_hash FROM sessions WHERE rowid=? AND user_id=?').get(params.id, user.id) || fail(404, 'That session has already ended');
+  if (s.token_hash === user.token_hash) fail(400, 'This is the device you are using now. Use Sign out instead.');
+  db.prepare('DELETE FROM sessions WHERE rowid=?').run(s.id);
+  audit(user.id, 'auth.session_revoked', `session #${s.id}`, ip);
+  return { ok: true };
+});
+route('POST', '/api/me/sessions/revoke-others', ANY, ({ user, ip }) => {
+  const r = db.prepare('DELETE FROM sessions WHERE user_id=? AND token_hash<>?').run(user.id, user.token_hash);
+  audit(user.id, 'auth.sessions_revoked', `${r.changes} other device(s) signed out`, ip);
+  return { ok: true, signed_out: r.changes };
 });
 
 route('POST', '/api/me/2fa/setup', ANY, ({ user }) => {
   if (user.totp_enabled) fail(400, '2-step verification is already on');
   const secret = generateSecret();
-  db.prepare('UPDATE users SET totp_pending=? WHERE id=?').run(secret, user.id);
+  db.prepare('UPDATE users SET totp_pending=? WHERE id=?').run(encryptSecret(secret), user.id);
   const issuer = 'ShiftDesk';
   const account = db.prepare('SELECT username FROM users WHERE id=?').get(user.id).username;
   return { secret, account, issuer, uri: otpauthUri(secret, account, issuer) };
@@ -232,17 +357,18 @@ route('POST', '/api/me/2fa/enable', ANY, ({ user, body, ip }) => {
   const now = new Date().toISOString();
   db.prepare('UPDATE users SET totp_secret=totp_pending, totp_pending=NULL, totp_enabled=1, totp_last_step=?, totp_enabled_at=? WHERE id=?').run(step, now, user.id);
   db.prepare('DELETE FROM sessions WHERE user_id=? AND token_hash<>?').run(user.id, user.token_hash); // sign out other devices
+  const codes = newRecoveryCodes(user.id);
   audit(user.id, 'user.2fa_enabled', '', ip);
-  return { user: publicUser({ ...user, totp_enabled: 1, totp_enabled_at: now }) };
+  return { user: publicUser({ ...user, totp_enabled: 1, totp_enabled_at: now }), recovery_codes: codes };
 });
 
 route('POST', '/api/me/2fa/disable', ANY, ({ user, body, ip }) => {
   if (!user.totp_enabled) fail(400, '2-step verification is already off');
-  if (mustSetup2fa({ ...user, totp_enabled: 0 })) fail(403, `2-step verification is required for every ${user.role === 'manager' ? 'manager' : 'super admin'}, so it cannot be turned off.`);
+  if (mustSetup2fa({ ...user, totp_enabled: 0 })) fail(403, `2-step verification is required for every ${user.role === 'superadmin' ? 'super admin' : user.role}, so it cannot be turned off.`);
   if (!verifyPassword(String(body.password ?? ''), user.password_hash)) fail(400, 'Your password is incorrect');
   const step = verifyTotp(user.totp_secret, body.code, user.totp_last_step);
   if (step == null) fail(400, 'That code is not right. Enter the current 6-digit code from your authenticator app.');
-  db.prepare('UPDATE users SET totp_secret=NULL, totp_pending=NULL, totp_enabled=0, totp_last_step=0, totp_enabled_at=NULL WHERE id=?').run(user.id);
+  clearTwoFactor(user.id);
   audit(user.id, 'user.2fa_disabled', 'self', ip);
   return { user: publicUser({ ...user, totp_enabled: 0 }) };
 });
@@ -254,7 +380,7 @@ route('POST', '/api/auth/logout', ANY, ({ user, res, ip }) => {
   return { ok: true };
 });
 
-route('GET', '/api/me', ANY, ({ user }) => ({ user: publicUser(user), settings: getSettings() }));
+route('GET', '/api/me', ANY, ({ user }) => ({ user: publicUser(user), settings: rulesForUser(user) }));
 
 route('PUT', '/api/me', ANY, ({ user, body, ip }) => {
   const name = need(str(body.name, 80), 'Name');
@@ -264,12 +390,12 @@ route('PUT', '/api/me', ANY, ({ user, body, ip }) => {
   if (user.role === 'manager' && !phone) fail(400, 'Enter your contact number');
   if (phone && !phoneOk(phone)) fail(400, 'Enter a valid contact number, e.g. (305) 555-0123');
   const username = tx(() => {
-    db.prepare('UPDATE users SET name=?, email=? WHERE id=?').run(name, email, user.id);
+    db.prepare('UPDATE users SET name=?, email=?, phone=? WHERE id=?').run(name, email, phone, user.id);
     db.prepare('UPDATE staff SET name=?, email=?, phone=? WHERE user_id=?').run(name, email, phone, user.id);
     return syncUsername(user.id);
   });
   audit(user.id, 'user.profile_updated', `${name} <${email}>${username !== user.username ? ` username -> ${username}` : ''}`, ip);
-  return { user: publicUser({ ...user, name, email, username }), username_changed: username !== user.username };
+  return { user: publicUser({ ...user, name, email, phone, username }), username_changed: username !== user.username };
 });
 
 /** Your own recent sign-ins and security events, newest first. */
@@ -286,18 +412,15 @@ route('POST', '/api/me/password', ANY, ({ user, body, ip }) => {
 });
 
 // ============================================================== SETTINGS
-route('GET', '/api/settings', ANY, () => getSettings());
+route('GET', '/api/settings', ANY, ({ user }) => rulesForUser(user));
+/** Platform settings (super admin): branding, regional default and security policies. Attendance rules belong to each owner. */
 route('PUT', '/api/settings', ADMIN, ({ user, body, ip }) => {
   const int = (v, label, min, max) => { const n = Number(v); if (!Number.isInteger(n) || n < min || n > max) fail(400, `${label} must be ${min}-${max}`); return n; };
   const v = {
     platform_name: need(str(body.platform_name, 40), 'Platform name'),
     company_name: need(str(body.company_name, 80), 'Company name'),
     timezone: isValidTz(str(body.timezone, 60)) ? str(body.timezone, 60) : fail(400, 'Invalid time zone'),
-    grace_minutes: int(body.grace_minutes, 'Grace period', 0, 120),
-    overtime_hours: int(body.overtime_hours, 'Overtime threshold', 4, 16),
-    no_show_minutes: int(body.no_show_minutes, 'No-show alert', 5, 240),
-    missing_checkout_minutes: int(body.missing_checkout_minutes, 'Missing check-out alert', 5, 480),
-    break_limits: Object.fromEntries(BREAK_REASONS.map((r) => [r, int(body.break_limits?.[r], `${r} limit`, 5, 120)])),
+    require_2fa_owners: body.require_2fa_owners === true,
     require_2fa_managers: body.require_2fa_managers === true,
     require_2fa_admins: body.require_2fa_admins === true,
     session_hours: int(body.session_hours, 'Session length', 1, 24),
@@ -307,17 +430,53 @@ route('PUT', '/api/settings', ADMIN, ({ user, body, ip }) => {
   audit(user.id, 'settings.updated', JSON.stringify(v).slice(0, 400), ip);
   return getSettings();
 });
+/** An owner's own settings: attendance rules, break allowances and what their managers and employees may do. */
+route('GET', '/api/owner/settings', OWNER, ({ user }) => {
+  const r = getRules(user.id);
+  return { rules: r, permissions: Object.fromEntries(Object.entries(PERMISSIONS).map(([role, list]) => [role, list.map(([key, label, description]) => ({ key, label, description, on: !!r.permissions[role][key] }))])) };
+});
+route('PUT', '/api/owner/settings', OWNER, ({ user, body, ip }) => {
+  const int = (v, label, min, max) => { const n = Number(v); if (!Number.isInteger(n) || n < min || n > max) fail(400, `${label} must be ${min}-${max}`); return n; };
+  const cur = getRules(user.id);
+  const permissions = structuredClone(cur.permissions);
+  for (const role of Object.keys(PERMISSIONS)) for (const [key] of PERMISSIONS[role]) if (typeof body.permissions?.[role]?.[key] === 'boolean') permissions[role][key] = body.permissions[role][key];
+  const v = {
+    grace_minutes: int(body.grace_minutes, 'Grace period', 0, 120),
+    overtime_hours: int(body.overtime_hours, 'Overtime threshold', 4, 16),
+    no_show_minutes: int(body.no_show_minutes, 'No-show alert', 5, 240),
+    missing_checkout_minutes: int(body.missing_checkout_minutes, 'Missing check-out alert', 5, 480),
+    break_limits: Object.fromEntries(BREAK_REASONS.map((r) => [r, int(body.break_limits?.[r], `${r} limit`, 5, 120)])),
+    paid_breaks: Array.isArray(body.paid_breaks) ? BREAK_REASONS.filter((r) => body.paid_breaks.includes(r)) : cur.paid_breaks,
+    permissions,
+  };
+  saveRules(user.id, v);
+  audit(user.id, 'settings.owner_updated', `grace ${v.grace_minutes} min, overtime ${v.overtime_hours} h`, ip);
+  return { settings: getRules(user.id) };
+});
 
 // ============================================================ PROPERTIES
 route('GET', '/api/properties', ANY, ({ user }) => {
   const ids = scopeIds(user);
-  return db.prepare(`SELECT p.*,
+  const rows = db.prepare(`SELECT p.*,
       (SELECT COUNT(*) FROM staff s WHERE s.property_id=p.id AND s.active=1) AS staff_count,
-      (SELECT COUNT(*) FROM users u WHERE u.property_id=p.id AND u.role='employee' AND u.active=1) AS employee_accounts,
       (SELECT group_concat(u.name, ', ') FROM users u WHERE u.property_id=p.id AND u.role='manager' AND u.active=1) AS managers,
-      pl.name AS plan_name, sub.status AS subscription_status
-    FROM properties p LEFT JOIN subscriptions sub ON sub.property_id=p.id LEFT JOIN plans pl ON pl.id=sub.plan_id
+      o.name AS owner_name, o.company AS owner_company, o.active AS owner_active
+    FROM properties p LEFT JOIN users o ON o.id=p.owner_id
     WHERE p.id IN ${inList(ids)} ORDER BY p.name`).all(...ids);
+  // the super admin sees the hotel itself, not the people who work there
+  if (isAdminUser(user)) for (const r of rows) { delete r.managers; delete r.staff_count; }
+  return rows;
+});
+/** A manager whose owner allows it (property_edit) keeps the hotel's front-desk phone and address up to date. */
+route('PUT', '/api/properties/:id/details', MANAGER, ({ user, body, params, ip }) => {
+  if (params.id !== user.property_id) fail(403, 'You can only edit your own hotel');
+  needPerm(user, 'property_edit', 'editing hotel details');
+  const phone = str(body.phone, 40); const address = str(body.address, 160); const city = str(body.city, 80);
+  if (phone && !phoneOk(phone)) fail(400, 'Enter a valid phone number, e.g. (305) 555-0100');
+  if (!address) fail(400, 'Address is required');
+  db.prepare('UPDATE properties SET phone=?, address=?, city=? WHERE id=?').run(phone, address, city || db.prepare('SELECT city FROM properties WHERE id=?').get(params.id).city, params.id);
+  audit(user.id, 'property.details_updated', `#${params.id} phone ${phone || '-'}, ${address}`, ip, params.id);
+  return { ok: true };
 });
 function propertyInput(body) {
   const v = {
@@ -329,34 +488,44 @@ function propertyInput(body) {
   if (!isValidTz(v.timezone)) fail(400, 'Invalid time zone');
   return v;
 }
-route('POST', '/api/properties', ADMIN, ({ user, body, ip }) => {
+/** Owner of a new or edited property: an owner always registers properties for themselves; the super admin chooses (or leaves it empty). */
+function ownerFor(user, body, current = null) {
+  if (isOwnerUser(user)) return user.id;
+  if (body.owner_id === undefined) return current;
+  if (body.owner_id === '' || body.owner_id === null) return null;
+  const o = db.prepare("SELECT id FROM users WHERE id=? AND role='owner'").get(Number(body.owner_id));
+  return o ? o.id : fail(400, 'Choose an owner from the list');
+}
+route('POST', '/api/properties', MULTI, ({ user, body, ip }) => {
   const v = propertyInput(body);
+  const ownerId = ownerFor(user, body);
   const id = tx(() => {
-    const pid = Number(db.prepare('INSERT INTO properties (name,type,address,city,phone,timezone,created_at) VALUES (?,?,?,?,?,?,?)')
-      .run(v.name, v.type, v.address, v.city, v.phone, v.timezone, new Date().toISOString()).lastInsertRowid);
+    const pid = Number(db.prepare('INSERT INTO properties (name,type,address,city,phone,timezone,owner_id,created_at) VALUES (?,?,?,?,?,?,?,?)')
+      .run(v.name, v.type, v.address, v.city, v.phone, v.timezone, ownerId, new Date().toISOString()).lastInsertRowid);
     createDefaultDepartments(pid);
-    createSubscription(pid, 'trial');
     return pid;
   });
-  audit(user.id, 'property.created', `#${id} ${v.name}`, ip);
+  audit(user.id, 'property.created', `#${id} ${v.name}`, ip, id);
   return { id };
 });
-route('PUT', '/api/properties/:id', ADMIN, ({ user, body, params, ip }) => {
+route('PUT', '/api/properties/:id', MULTI, ({ user, body, params, ip }) => {
   assertProperty(user, params.id);
   const v = propertyInput(body);
-  const before = db.prepare('SELECT name, active FROM properties WHERE id=?').get(params.id);
+  const before = db.prepare('SELECT name, active, owner_id FROM properties WHERE id=?').get(params.id);
   const active = body.active === undefined ? before.active : asBool(body.active);
+  const ownerId = ownerFor(user, body, before.owner_id);
   tx(() => {
-    db.prepare('UPDATE properties SET name=?,type=?,address=?,city=?,phone=?,timezone=?,active=? WHERE id=?')
-      .run(v.name, v.type, v.address, v.city, v.phone, v.timezone, active, params.id);
+    db.prepare('UPDATE properties SET name=?,type=?,address=?,city=?,phone=?,timezone=?,active=?,owner_id=? WHERE id=?')
+      .run(v.name, v.type, v.address, v.city, v.phone, v.timezone, active, ownerId, params.id);
+    if (!active) db.prepare('DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE property_id=?)').run(params.id);
     // usernames contain the property name
     if (before.name !== v.name) for (const u of db.prepare('SELECT id FROM users WHERE property_id=?').all(params.id)) syncUsername(u.id);
   });
-  audit(user.id, 'property.updated', `#${params.id} ${v.name}${before.active !== active ? (active ? ' (activated)' : ' (deactivated)') : ''}`, ip);
+  audit(user.id, 'property.updated', `#${params.id} ${v.name}${before.active !== active ? (active ? ' (activated)' : ' (deactivated)') : ''}${before.owner_id !== ownerId ? ` owner -> ${ownerId ? `#${ownerId}` : 'none'}` : ''}`, ip, params.id);
   return { ok: true };
 });
 /** Activate / deactivate a property. Deactivating signs out its managers and employees and blocks their sign-in. */
-route('POST', '/api/properties/:id/active', ADMIN, ({ user, body, params, ip }) => {
+route('POST', '/api/properties/:id/active', MULTI, ({ user, body, params, ip }) => {
   assertProperty(user, params.id);
   const p = db.prepare('SELECT name FROM properties WHERE id=?').get(params.id);
   const active = asBool(body.active);
@@ -364,34 +533,48 @@ route('POST', '/api/properties/:id/active', ADMIN, ({ user, body, params, ip }) 
     db.prepare('UPDATE properties SET active=? WHERE id=?').run(active, params.id);
     if (!active) db.prepare('DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE property_id=?)').run(params.id);
   });
-  audit(user.id, active ? 'property.activated' : 'property.deactivated', `#${params.id} ${p.name}`, ip);
+  audit(user.id, active ? 'property.activated' : 'property.deactivated', `#${params.id} ${p.name}`, ip, params.id);
   return { ok: true };
 });
 
 // ================================================================= USERS
-/** Owner and manager accounts (employee accounts are managed from their staff profile). */
-route('GET', '/api/users', ADMIN, () => db.prepare(`SELECT u.id,u.name,u.username,u.email,u.role,u.property_id,u.active,u.last_login,u.created_at,u.default_password,
+/** The super admin sees other super admin accounts (owners have their own page); an owner sees the managers of their own properties.
+ *  Employee accounts are managed from their staff profile. */
+route('GET', '/api/users', MULTI, ({ user }) => {
+  const ids = scopeIds(user);
+  return db.prepare(`SELECT u.id,u.name,u.username,u.email,u.role,u.property_id,u.active,u.last_login,u.created_at,u.default_password,
     u.totp_enabled, u.totp_enabled_at,
-    p.name AS property_name, p.city AS property_city, p.active AS property_active,
+    p.name AS property_name, p.city AS property_city, p.active AS property_active, o.name AS owner_name, o.company AS owner_company,
     (SELECT COUNT(*) FROM events e WHERE e.recorded_by=u.id AND e.at >= ?) AS punches_24h
-    FROM users u LEFT JOIN properties p ON p.id=u.property_id WHERE u.role IN ('superadmin','manager')
-    ORDER BY (u.role='superadmin') DESC, p.name, u.name`).all(new Date(Date.now() - 864e5).toISOString()));
+    FROM users u LEFT JOIN properties p ON p.id=u.property_id LEFT JOIN users o ON o.id=p.owner_id
+    WHERE ${isAdminUser(user) ? "u.role='superadmin'" : `u.role='manager' AND u.property_id IN ${inList(ids)}`}
+    ORDER BY (u.role='superadmin') DESC, p.name, u.name`).all(new Date(Date.now() - 864e5).toISOString(), ...(isAdminUser(user) ? [] : ids));
+});
 
-function userInput(body) {
+/** A super admin manages super admin and owner accounts; an owner only the managers at their own properties. */
+function accountInScope(user, id) {
+  const target = db.prepare('SELECT * FROM users WHERE id=?').get(id) || fail(404, 'User not found');
+  if (isAdminUser(user)) { if (!['superadmin', 'owner'].includes(target.role)) fail(404, 'User not found'); return target; }
+  if (target.role !== 'manager' || !scopeIds(user).includes(target.property_id)) fail(404, 'User not found');
+  return target;
+}
+function userInput(body, user) {
   const v = {
     name: need(str(body.name, 80), 'Name'),
     email: str(body.email, 120).toLowerCase(),
-    role: ['superadmin', 'manager'].includes(body.role) ? body.role : fail(400, 'Invalid role'),
+    role: (isAdminUser(user) ? ['superadmin'] : ['manager']).includes(body.role) ? body.role : fail(400, 'Invalid role'),
     property_id: body.property_id ? Number(body.property_id) : null,
   };
   if (v.email && !EMAIL.test(v.email)) fail(400, 'Enter a valid email address');
   if (v.role === 'manager') {
     if (!v.property_id || !db.prepare('SELECT 1 FROM properties WHERE id=?').get(v.property_id)) fail(400, 'Managers must be assigned to a property');
+    assertProperty(user, v.property_id);
   } else v.property_id = null;
   return v;
 }
-route('POST', '/api/users', ADMIN, ({ user, body, ip }) => {
-  const v = userInput(body);
+const managementDept = (pid) => db.prepare("SELECT id FROM departments WHERE property_id=? AND name='Management'").get(pid)?.id ?? null;
+route('POST', '/api/users', MULTI, ({ user, body, ip }) => {
+  const v = userInput(body, user);
   if (!passwordOk(body.password)) fail(400, PASSWORD_RULE);
   const shiftStart = HHMM.test(body.shift_start) ? body.shift_start : '09:00';
   const shiftEnd = HHMM.test(body.shift_end) ? body.shift_end : '17:00';
@@ -400,29 +583,30 @@ route('POST', '/api/users', ADMIN, ({ user, body, ip }) => {
     const uid = Number(db.prepare('INSERT INTO users (name,email,password_hash,role,property_id,must_change_password,created_at) VALUES (?,?,?,?,?,?,?)')
       .run(v.name, v.email, hashPassword(body.password), v.role, v.property_id, asBool(body.must_change_password), now).lastInsertRowid);
     if (v.role === 'manager') {
-      const dep = db.prepare("SELECT id FROM departments WHERE property_id=? AND name='Management'").get(v.property_id);
       db.prepare('INSERT INTO staff (property_id,user_id,name,position,email,phone,shift_start,shift_end,work_days,hire_date,department_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
-        .run(v.property_id, uid, v.name, 'Property Manager', v.email, str(body.phone, 40), shiftStart, shiftEnd, '1,2,3,4,5', now.slice(0, 10), dep?.id ?? null, now);
+        .run(v.property_id, uid, v.name, 'Property Manager', v.email, str(body.phone, 40), shiftStart, shiftEnd, '1,2,3,4,5', now.slice(0, 10), managementDept(v.property_id), now);
     }
     return uid;
   });
   const username = syncUsername(id);
-  audit(user.id, 'user.created', `#${id} ${username} (${v.role})`, ip);
+  audit(user.id, 'user.created', `#${id} ${username} (${v.role})`, ip, v.property_id);
   return { id, username };
 });
-route('PUT', '/api/users/:id', ADMIN, ({ user, body, params, ip }) => {
-  const target = db.prepare('SELECT * FROM users WHERE id=?').get(params.id) || fail(404, 'User not found');
-  const v = userInput(body);
+route('PUT', '/api/users/:id', MULTI, ({ user, body, params, ip }) => {
+  const target = accountInScope(user, params.id);
+  if (target.role === 'owner') fail(400, 'Owner accounts are managed from the Owners page');
+  const v = userInput(body, user);
   const active = body.active === undefined ? target.active : asBool(body.active);
   if (target.id === user.id && (v.role !== 'superadmin' || !active)) fail(400, 'You cannot demote or deactivate your own account');
-  if (target.role === 'employee') fail(400, "Employee accounts are managed from the employee's profile");
   const username = tx(() => {
     db.prepare('UPDATE users SET name=?,email=?,role=?,property_id=?,active=? WHERE id=?').run(v.name, v.email, v.role, v.property_id, active, target.id);
-    const linked = db.prepare('SELECT id FROM staff WHERE user_id=?').get(target.id);
+    const linked = db.prepare('SELECT id, property_id FROM staff WHERE user_id=?').get(target.id);
     if (v.role === 'manager') {
-      if (linked) db.prepare('UPDATE staff SET name=?, email=?, property_id=?, active=? WHERE id=?').run(v.name, v.email, v.property_id, active, linked.id);
-      else db.prepare('INSERT INTO staff (property_id,user_id,name,position,email,work_days,created_at) VALUES (?,?,?,?,?,?,?)')
-        .run(v.property_id, target.id, v.name, 'Property Manager', v.email, '1,2,3,4,5', new Date().toISOString());
+      // a manager who moves to another property joins that property's Management department
+      if (linked) db.prepare('UPDATE staff SET name=?, email=?, property_id=?, active=?, department_id=CASE WHEN property_id=? THEN department_id ELSE ? END WHERE id=?')
+        .run(v.name, v.email, v.property_id, active, v.property_id, managementDept(v.property_id), linked.id);
+      else db.prepare('INSERT INTO staff (property_id,user_id,name,position,email,work_days,department_id,created_at) VALUES (?,?,?,?,?,?,?,?)')
+        .run(v.property_id, target.id, v.name, 'Property Manager', v.email, '1,2,3,4,5', managementDept(v.property_id), new Date().toISOString());
     } else if (linked) db.prepare('UPDATE staff SET active=0 WHERE id=?').run(linked.id);
     if (!active) db.prepare('DELETE FROM sessions WHERE user_id=?').run(target.id);
     return syncUsername(target.id);
@@ -430,28 +614,106 @@ route('PUT', '/api/users/:id', ADMIN, ({ user, body, params, ip }) => {
   audit(user.id, 'user.updated', `#${target.id} ${username} role=${v.role} active=${active}`, ip);
   return { ok: true, username };
 });
-route('POST', '/api/users/:id/reset-password', ADMIN, ({ user, body, params, ip }) => {
-  const target = db.prepare('SELECT * FROM users WHERE id=?').get(params.id) || fail(404, 'User not found');
+route('POST', '/api/users/:id/reset-password', MULTI, ({ user, body, params, ip }) => {
+  const target = accountInScope(user, params.id);
   if (!passwordOk(body.password)) fail(400, PASSWORD_RULE);
   db.prepare('UPDATE users SET password_hash=?, must_change_password=1, default_password=0 WHERE id=?').run(hashPassword(body.password), target.id);
   db.prepare('DELETE FROM sessions WHERE user_id=?').run(target.id);
   audit(user.id, 'user.password_reset', `#${target.id} ${target.username}`, ip);
   return { ok: true };
 });
-/** For a manager who lost or replaced their phone: turns 2-step off so they can set it up again. */
-route('POST', '/api/users/:id/reset-2fa', ADMIN, ({ user, params, ip }) => {
-  const target = db.prepare('SELECT * FROM users WHERE id=?').get(params.id) || fail(404, 'User not found');
+/** For someone who lost or replaced their phone: turns 2-step off so they can set it up again. */
+route('POST', '/api/users/:id/reset-2fa', MULTI, ({ user, params, ip }) => {
+  const target = accountInScope(user, params.id);
   if (!target.totp_enabled) fail(400, '2-step verification is not on for this account');
-  db.prepare('UPDATE users SET totp_secret=NULL, totp_pending=NULL, totp_enabled=0, totp_last_step=0, totp_enabled_at=NULL WHERE id=?').run(target.id);
+  clearTwoFactor(target.id);
   db.prepare('DELETE FROM sessions WHERE user_id=?').run(target.id);
   audit(user.id, 'user.2fa_reset', `#${target.id} ${target.username}`, ip);
   return { ok: true };
 });
 
+// ================================================================ OWNERS (super admin)
+// The super admin sees each owner and the hotels they own - never the managers or employees inside those hotels.
+const OWNER_COLS = `u.id, u.name, u.username, u.email, u.company, u.phone, u.address, u.notes, u.active, u.last_login, u.created_at,
+  u.default_password, u.must_change_password, u.totp_enabled, u.totp_enabled_at`;
+const ownerHotels = (ownerId) => db.prepare(`SELECT p.id, p.name, p.type, p.address, p.city, p.phone, p.timezone, p.active, p.created_at, p.owner_id
+  FROM properties p WHERE ${ownerId == null ? 'p.owner_id IS NOT NULL' : 'p.owner_id=?'} ORDER BY p.name`).all(...(ownerId == null ? [] : [ownerId]));
+/** An owner's subscription: plan price is per hotel per month, so the monthly amount is price x active hotels. */
+function ownerSubscription(ownerId) {
+  const sub = db.prepare(`SELECT s.*, pl.name AS plan_name, pl.price_monthly AS price_per_hotel, pl.max_staff FROM owner_subscriptions s JOIN plans pl ON pl.id=s.plan_id WHERE s.owner_id=?`).get(ownerId);
+  const hotels = db.prepare('SELECT COUNT(*) AS c FROM properties WHERE owner_id=? AND active=1').get(ownerId).c;
+  if (!sub) return { status: null, hotels, monthly: 0 };
+  return { ...sub, hotels, monthly: money(sub.price_per_hotel * hotels), billed: ['active', 'past_due'].includes(sub.status) };
+}
+const invoiceRows = (where, args) => db.prepare(`SELECT i.*, u.name AS owner_name, u.company FROM owner_invoices i JOIN users u ON u.id=i.owner_id
+  WHERE ${where} ORDER BY i.issued_on DESC, i.id DESC LIMIT 500`).all(...args)
+  .map((i) => ({ ...i, overdue: i.status === 'due' && i.due_on < new Date().toISOString().slice(0, 10) }));
+route('GET', '/api/owners', ADMIN, () => {
+  const owners = db.prepare(`SELECT ${OWNER_COLS} FROM users u WHERE u.role='owner' ORDER BY u.company, u.name`).all();
+  const hotels = ownerHotels(null);
+  return owners.map((o) => {
+    const mine = hotels.filter((p) => p.owner_id === o.id);
+    const sub = ownerSubscription(o.id);
+    return { ...o, properties: mine.map(({ id, name, city, type, active }) => ({ id, name, city, type, active })),
+      active_properties: mine.filter((p) => p.active).length, plan_name: sub.plan_name ?? null, subscription_status: sub.status, monthly: sub.billed ? sub.monthly : 0 };
+  });
+});
+/** One owner: their details, their hotels, their subscription and invoices, and what they did recently. */
+route('GET', '/api/owners/:id', ADMIN, ({ params }) => {
+  const o = db.prepare(`SELECT ${OWNER_COLS} FROM users u WHERE u.id=? AND u.role='owner'`).get(params.id) || fail(404, 'Owner not found');
+  return { owner: o, hotels: ownerHotels(o.id), subscription: ownerSubscription(o.id), invoices: invoiceRows('i.owner_id=?', [o.id]).slice(0, 12),
+    activity: db.prepare(`SELECT action, details, at FROM audit WHERE user_id=? AND action NOT IN ('auth.logout','auth.password_ok_2fa_pending') ORDER BY id DESC LIMIT 10`).all(o.id) };
+});
+function ownerInput(body) {
+  const v = {
+    name: need(str(body.name, 80), 'Owner name'), company: need(str(body.company, 120), 'Company / business name'),
+    email: str(body.email, 120).toLowerCase(), phone: str(body.phone, 40), address: str(body.address, 200), notes: str(body.notes, 1000),
+    property_ids: [...new Set((Array.isArray(body.property_ids) ? body.property_ids : []).map(Number).filter(Boolean))],
+  };
+  if (v.email && !EMAIL.test(v.email)) fail(400, 'Enter a valid email address');
+  if (v.phone && !phoneOk(v.phone)) fail(400, 'Enter a valid contact number, e.g. (305) 555-0123');
+  for (const pid of v.property_ids) if (!db.prepare('SELECT 1 FROM properties WHERE id=?').get(pid)) fail(400, 'One of the chosen properties no longer exists');
+  return v;
+}
+/** Gives an owner exactly the chosen properties (properties they no longer own become unassigned). */
+function setOwnerProperties(ownerId, ids) {
+  db.prepare(`UPDATE properties SET owner_id=NULL WHERE owner_id=? AND id NOT IN ${inList(ids)}`).run(ownerId, ...ids);
+  if (ids.length) db.prepare(`UPDATE properties SET owner_id=? WHERE id IN ${inList(ids)}`).run(ownerId, ...ids);
+}
+route('POST', '/api/owners', ADMIN, ({ user, body, ip }) => {
+  const v = ownerInput(body);
+  if (!passwordOk(body.password)) fail(400, PASSWORD_RULE);
+  const id = tx(() => {
+    const uid = Number(db.prepare(`INSERT INTO users (name,email,password_hash,role,company,phone,address,notes,must_change_password,created_at)
+      VALUES (?,?,?,'owner',?,?,?,?,1,?)`).run(v.name, v.email, hashPassword(body.password), v.company, v.phone, v.address, v.notes, new Date().toISOString()).lastInsertRowid);
+    setOwnerProperties(uid, v.property_ids);
+    createOwnerSubscription(uid);
+    return uid;
+  });
+  const username = syncUsername(id);
+  audit(user.id, 'owner.created', `#${id} ${username} (${v.company}) with ${v.property_ids.length} propert${v.property_ids.length === 1 ? 'y' : 'ies'}`, ip);
+  return { id, username };
+});
+route('PUT', '/api/owners/:id', ADMIN, ({ user, body, params, ip }) => {
+  const o = db.prepare("SELECT * FROM users WHERE id=? AND role='owner'").get(params.id) || fail(404, 'Owner not found');
+  const v = ownerInput(body);
+  const active = body.active === undefined ? o.active : asBool(body.active);
+  const username = tx(() => {
+    db.prepare('UPDATE users SET name=?, email=?, company=?, phone=?, address=?, notes=?, active=? WHERE id=?')
+      .run(v.name, v.email, v.company, v.phone, v.address, v.notes, active, o.id);
+    if (body.property_ids !== undefined) setOwnerProperties(o.id, v.property_ids);
+    // disabling an owner signs out the owner and everyone at their properties
+    if (!active) db.prepare('DELETE FROM sessions WHERE user_id=? OR user_id IN (SELECT id FROM users WHERE property_id IN (SELECT id FROM properties WHERE owner_id=?))').run(o.id, o.id);
+    return syncUsername(o.id);
+  });
+  audit(user.id, o.active !== active ? (active ? 'owner.enabled' : 'owner.disabled') : 'owner.updated', `#${o.id} ${username} (${v.company})`, ip);
+  return { ok: true, username };
+});
+
 // ================================================================= STAFF
 function currentShifts(rows) {
   const map = new Map();
-  const q = db.prepare('SELECT staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events WHERE staff_id=? AND at>=? ORDER BY at, id');
+  const q = db.prepare('SELECT id, staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events WHERE staff_id=? AND at>=? ORDER BY at, id');
   for (const r of rows.filter((x) => x.status !== 'off' && x.in_at)) {
     const [s] = buildShifts(q.all(r.id, r.in_at));
     if (s) map.set(r.id, { workedMs: s.workedMs, breakMs: s.liveBreakMs ?? s.breakMs, breaks: s.breaks, stale: !!s.stale });
@@ -459,26 +721,61 @@ function currentShifts(rows) {
   return map;
 }
 
-function staffBoard(pids, includeInactive) {
-  const rows = db.prepare(`SELECT s.id, s.property_id, s.user_id, s.name, s.position, s.phone, s.email, s.shift_start, s.shift_end, s.work_days,
-      s.hourly_rate, s.hire_date, s.active, s.department_id, d.name AS department, p.name AS property_name, p.timezone,
+const BOARD_COLS = `s.id, s.property_id, s.user_id, s.name, s.position, s.phone, s.email, s.shift_start, s.shift_end, s.split_start, s.split_end, s.work_days,
+      s.hourly_rate, s.hire_date, s.active, s.employment_status, s.department_id, (s.photo IS NOT NULL) AS has_photo, s.photo_at,
+      d.name AS department, p.name AS property_name, p.timezone,
       u.role AS account_role, u.username, u.active AS account_active, u.last_login AS account_last_login, u.totp_enabled AS account_2fa,
       le.type AS last_type, le.at AS last_at, le.reason_type AS last_reason, le.note AS last_note,
-      li.at AS in_at, li.late_minutes AS in_late, li.local_date AS in_date
-    FROM staff s JOIN properties p ON p.id=s.property_id
-    LEFT JOIN departments d ON d.id=s.department_id
-    LEFT JOIN users u ON u.id=s.user_id
+      li.at AS in_at, li.late_minutes AS in_late, li.local_date AS in_date, li.property_id AS in_property_id, ip.name AS in_property_name`;
+const BOARD_JOINS = `LEFT JOIN users u ON u.id=s.user_id
     LEFT JOIN events le ON le.id=(SELECT id FROM events WHERE staff_id=s.id ORDER BY at DESC, id DESC LIMIT 1)
     LEFT JOIN events li ON li.id=(SELECT id FROM events WHERE staff_id=s.id AND type='in' ORDER BY at DESC, id DESC LIMIT 1)
+    LEFT JOIN properties ip ON ip.id=li.property_id`;
+/**
+ * Everyone working at these hotels with their live status. With withAssigned, people shared from another hotel of the
+ * same owner are added too (assigned_from = their home hotel). Someone checked in at another hotel shows busy_elsewhere.
+ */
+function staffBoard(pids, includeInactive, withAssigned = false) {
+  const rows = db.prepare(`SELECT ${BOARD_COLS}
+    FROM staff s JOIN properties p ON p.id=s.property_id
+    LEFT JOIN departments d ON d.id=s.department_id
+    ${BOARD_JOINS}
     WHERE s.property_id IN ${inList(pids)} ${includeInactive ? '' : 'AND s.active=1'}
     ORDER BY p.name, (u.role='manager') DESC, s.name`).all(...pids);
-  for (const r of rows) { r.status = statusOf(r.last_type); r.shift_done = shiftDone(r, r.in_at, r.status, r.timezone); }
+  if (withAssigned) {
+    const extra = db.prepare(`SELECT ${BOARD_COLS.replace('s.property_id,', 'a.property_id, s.property_id AS home_property_id,').replace('s.position,', "COALESCE(NULLIF(a.position,''), s.position) AS position,")
+        .replace('s.department_id,', 'a.department_id,').replace('p.name AS property_name, p.timezone', 'p.name AS property_name, p.timezone, hp.name AS assigned_from, a.id AS assignment_id')}
+      FROM staff_assignments a JOIN staff s ON s.id=a.staff_id JOIN properties p ON p.id=a.property_id JOIN properties hp ON hp.id=s.property_id
+      LEFT JOIN departments d ON d.id=a.department_id
+      ${BOARD_JOINS}
+      WHERE a.property_id IN ${inList(pids)} AND a.active=1 AND s.active=1 AND s.property_id NOT IN ${inList(pids)}
+      ORDER BY s.name`).all(...pids, ...pids);
+    rows.push(...extra);
+  }
+  for (const r of rows) {
+    r.status = statusOf(r.last_type); r.shift_done = shiftDone(r, r.in_at, r.status, r.timezone);
+    r.has_photo = !!r.has_photo;
+    // working right now at a different hotel: this hotel cannot record their breaks or check-out
+    if (r.status !== 'off' && r.in_property_id && r.in_property_id !== r.property_id) { r.busy_elsewhere = r.in_property_name; }
+  }
   const shifts = currentShifts(rows);
   for (const r of rows) r.shift = shifts.get(r.id) || null;
   return rows;
 }
 
-route('GET', '/api/staff', MGMT, ({ user, query }) => staffBoard(propsFromQuery(user, query), query.get('include_inactive') === '1').map((r) => stripPay(user, r)));
+route('GET', '/api/staff', MGMT, ({ user, query }) => {
+  const pids = propsFromQuery(user, query);
+  // an owner sees who works at their hotels (name, role, department, hotel) - not each employee's details
+  if (isOwnerUser(user)) {
+    const assigned = db.prepare(`SELECT a.id, a.staff_id, a.property_id, a.position, p.name AS property_name, d.name AS department FROM staff_assignments a
+      JOIN properties p ON p.id=a.property_id LEFT JOIN departments d ON d.id=a.department_id WHERE a.active=1 AND a.property_id IN ${inList(pids)}`).all(...pids);
+    return staffBoard(pids, query.get('include_inactive') === '1').filter((r) => r.account_role !== 'manager').map((r) => ({ id: r.id, name: r.name, position: r.position, department: r.department,
+      property_id: r.property_id, property_name: r.property_name, active: r.active, employment_status: r.employment_status, status: r.status,
+      busy_elsewhere: r.busy_elsewhere || null, assignments: assigned.filter((a) => a.staff_id === r.id) }));
+  }
+  const rows = staffBoard(pids, query.get('include_inactive') === '1', true);
+  return rows.map((r) => stripPay(user, r));
+});
 
 /** Approved leave covering a date (YYYY-MM-DD) for one person, or null. */
 const leaveOn = (staffId, date) => db.prepare(`SELECT id, type FROM leave_requests WHERE staff_id=? AND status='approved' AND start_date<=? AND end_date>=? LIMIT 1`).get(staffId, date, date) || null;
@@ -501,8 +798,8 @@ function staffProfile(user, s, daysParam) {
   const tz = s.timezone;
   const today = todayIn(tz);
   const from = addDays(today, -(days - 1));
-  const live = staffBoard([s.property_id], true).find((r) => r.id === s.id);
-  const evs = db.prepare(`SELECT staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events
+  const live = staffBoard([s.property_id], true, true).find((r) => r.id === s.id);
+  const evs = db.prepare(`SELECT id, staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events
     WHERE staff_id=? AND local_date>=? AND local_date<=? ORDER BY at, id`).all(s.id, from, addDays(today, 1));
   const shifts = buildShifts(evs).filter((x) => x.date >= from && x.date <= today);
   const leave = leaveMap([s.id], from, today);
@@ -529,37 +826,92 @@ function staffProfile(user, s, daysParam) {
     absences: absentDates.length, leaveDays: leaveDates.length,
     scheduledDays: chart.filter((c) => c.scheduled && c.date <= today).length,
   };
-  if (isAdminUser(user)) stats.earnings = money((workedMs / 3600000) * (s.hourly_rate || 0));
 
+  const propName = new Map(db.prepare('SELECT id, name FROM properties').all().map((p) => [p.id, p.name]));
   const history = [
     ...shifts.map((x) => ({ date: x.date, start: new Date(x.start).toISOString(), end: x.end ? new Date(x.end).toISOString() : null,
       open: x.open, stale: !!x.stale, workedMs: x.workedMs, breakMs: x.liveBreakMs ?? x.breakMs, breaks: x.breaks, late: x.late,
-      inNote: x.inNote, outNote: x.outNote, reasons: x.reasons })),
+      inNote: x.inNote, outNote: x.outNote, reasons: x.reasons, property_name: x.property_id !== s.property_id ? propName.get(x.property_id) : null })),
     ...absentDates.map((d) => ({ date: d, absent: true })),
     ...leaveDates.map((c) => ({ date: c.date, leave: c.leave })),
   ].sort((a, b) => (a.date === b.date ? (b.start || '').localeCompare(a.start || '') : b.date.localeCompare(a.date)));
 
-  const todayEvents = db.prepare(`SELECT e.id, e.type, e.reason_type, e.note, e.at, e.late_minutes, u.name AS recorded_by_name
+  const todayEvents = db.prepare(`SELECT e.id, e.type, e.reason_type, e.note, e.at, e.late_minutes, u.name AS recorded_by_name,
+      (SELECT status FROM correction_requests c WHERE c.event_id=e.id ORDER BY c.id DESC LIMIT 1) AS correction_status
     FROM events e LEFT JOIN users u ON u.id=e.recorded_by WHERE e.staff_id=? AND e.local_date=? ORDER BY e.at, e.id`).all(s.id, today);
   const lifetime = db.prepare("SELECT MIN(local_date) AS first_shift, COUNT(*) AS shifts FROM events WHERE staff_id=? AND type='in'").get(s.id);
   const upcomingLeave = db.prepare(`SELECT id, type, start_date, end_date, status, reason FROM leave_requests WHERE staff_id=? AND end_date>=? AND status IN ('approved','pending') ORDER BY start_date`).all(s.id, today);
-
-  const profile = { ...s, ...live, emergency_name: s.emergency_name, emergency_phone: s.emergency_phone, address: s.address, notes: s.notes, created_at: s.created_at };
-  return { staff: stripPay(user, profile), days, from, to: today, stats, chart, history, today: todayEvents, lifetime, upcomingLeave };
+  const assignments = db.prepare(`SELECT a.id, a.property_id, a.position, p.name AS property_name, d.name AS department FROM staff_assignments a
+    JOIN properties p ON p.id=a.property_id LEFT JOIN departments d ON d.id=a.department_id WHERE a.staff_id=? AND a.active=1 ORDER BY p.name`).all(s.id);
+  const { photo, ...plain } = s;
+  const profile = { ...plain, ...live, emergency_name: s.emergency_name, emergency_phone: s.emergency_phone, address: s.address, notes: s.notes, created_at: s.created_at,
+    assigned: !!s.assigned, home_property_name: s.home_property_name || null };
+  return { staff: stripPay(user, profile), days, from, to: today, stats, chart, history, today: todayEvents, lifetime, upcomingLeave, assignments };
 }
-route('GET', '/api/staff/:id', MGMT, ({ user, params, query }) => staffProfile(user, staffInScope(user, params.id), query.get('days')));
+route('GET', '/api/staff/:id', MGMT, ({ user, params, query }) => {
+  const s = staffInScope(user, params.id, { read: true });
+  if (isOwnerUser(user) && !db.prepare("SELECT 1 FROM users WHERE id=? AND role='manager'").get(s.user_id)) fail(403, "Employees' details are kept by their manager");
+  return staffProfile(user, s, query.get('days'));
+});
 
+/** Staff photo (SRS 3.1), small JPEG or PNG kept in the database. */
+route('GET', '/api/staff/:id/photo', MGMT, ({ user, params, res }) => {
+  const s = staffInScope(user, params.id, { read: true });
+  const row = db.prepare('SELECT photo FROM staff WHERE id=?').get(s.id);
+  if (!row?.photo) fail(404, 'No photo');
+  const buf = Buffer.from(row.photo);
+  res.writeHead(200, { 'Content-Type': buf[0] === 0x89 ? 'image/png' : 'image/jpeg', 'Cache-Control': 'private, max-age=86400', 'Content-Length': buf.length });
+  res.end(buf);
+});
+route('PUT', '/api/staff/:id/photo', MANAGER, ({ user, body, params, ip }) => {
+  needPerm(user, 'staff_manage', 'editing staff');
+  const s = staffInScope(user, params.id);
+  if (body.data === null) {
+    db.prepare('UPDATE staff SET photo=NULL, photo_at=NULL WHERE id=?').run(s.id);
+    audit(user.id, 'staff.photo_removed', `#${s.id} ${s.name}`, ip);
+    return { ok: true };
+  }
+  const m = /^data:image\/(jpeg|png);base64,([A-Za-z0-9+/=]+)$/.exec(String(body.data || ''));
+  if (!m) fail(400, 'Choose a JPEG or PNG picture');
+  const buf = Buffer.from(m[2], 'base64');
+  const isJpeg = buf[0] === 0xff && buf[1] === 0xd8; const isPng = buf[0] === 0x89 && buf[1] === 0x50;
+  if (!isJpeg && !isPng) fail(400, 'That file is not a JPEG or PNG picture');
+  if (buf.length > 250_000) fail(400, 'The picture is too large (max 250 KB)');
+  const at = new Date().toISOString();
+  db.prepare('UPDATE staff SET photo=?, photo_at=? WHERE id=?').run(buf, at, s.id);
+  audit(user.id, 'staff.photo_updated', `#${s.id} ${s.name}`, ip);
+  return { ok: true, photo_at: at };
+});
+
+/** Main shift times plus the optional second part of a split shift. */
+function shiftTimes(body) {
+  const v = {
+    shift_start: HHMM.test(body.shift_start) ? body.shift_start : fail(400, 'Shift start must be HH:MM'),
+    shift_end: HHMM.test(body.shift_end) ? body.shift_end : fail(400, 'Shift end must be HH:MM'),
+    split_start: null, split_end: null,
+  };
+  if (body.split_start || body.split_end) {
+    if (!HHMM.test(body.split_start || '') || !HHMM.test(body.split_end || '')) fail(400, 'Enter both times for the second part of the split shift');
+    const [a, b, c, d] = [v.shift_start, v.shift_end, body.split_start, body.split_end].map(toMin);
+    if (b <= a) fail(400, 'A split shift cannot start with an overnight part. Use one overnight shift instead.');
+    if (c < b) fail(400, 'The second part of a split shift must start after the first part ends');
+    if (d <= c) fail(400, 'The second part of a split shift must end after it starts');
+    v.split_start = body.split_start; v.split_end = body.split_end;
+  }
+  return v;
+}
 function staffInput(body, isAdmin, pid) {
   const v = {
     name: need(str(body.name, 80), 'Name'), position: str(body.position, 60), phone: str(body.phone, 40),
     email: str(body.email, 120).toLowerCase(),
-    shift_start: HHMM.test(body.shift_start) ? body.shift_start : fail(400, 'Shift start must be HH:MM'),
-    shift_end: HHMM.test(body.shift_end) ? body.shift_end : fail(400, 'Shift end must be HH:MM'),
+    ...shiftTimes(body),
     work_days: WORK_DAYS.test(String(body.work_days || '')) ? String(body.work_days) : fail(400, 'Choose at least one working day'),
     hire_date: body.hire_date ? (DATE.test(body.hire_date) ? body.hire_date : fail(400, 'Invalid hire date')) : null,
     emergency_name: str(body.emergency_name, 100), emergency_phone: str(body.emergency_phone, 40),
     address: str(body.address, 160), notes: str(body.notes, 1000),
     department_id: body.department_id ? Number(body.department_id) : null,
+    employment_status: body.employment_status === undefined ? undefined
+      : EMPLOYMENT_STATUSES.includes(body.employment_status) ? body.employment_status : fail(400, 'Choose an employment status'),
   };
   if (v.email && !EMAIL.test(v.email)) fail(400, 'Enter a valid email address');
   if (v.department_id && !db.prepare('SELECT 1 FROM departments WHERE id=? AND property_id=?').get(v.department_id, pid)) fail(400, 'Choose a department at this property');
@@ -570,129 +922,82 @@ function staffInput(body, isAdmin, pid) {
   }
   return v;
 }
-route('POST', '/api/staff', MGMT, ({ user, body, ip }) => {
+route('POST', '/api/staff', MANAGER, ({ user, body, ip }) => {
   needPerm(user, 'staff_manage', 'adding staff');
-  const pid = isAdminUser(user) ? Number(body.property_id) : user.property_id;
+  const pid = multiProp(user) ? Number(body.property_id) : user.property_id;
   assertProperty(user, pid);
-  const v = staffInput(body, isAdminUser(user), pid);
-  const id = Number(db.prepare(`INSERT INTO staff (property_id,name,position,phone,email,shift_start,shift_end,work_days,hire_date,emergency_name,emergency_phone,address,notes,hourly_rate,department_id,created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(pid, v.name, v.position, v.phone, v.email, v.shift_start, v.shift_end, v.work_days, v.hire_date,
-    v.emergency_name, v.emergency_phone, v.address, v.notes, v.hourly_rate ?? 0, v.department_id, new Date().toISOString()).lastInsertRowid);
-  audit(user.id, 'staff.created', `#${id} ${v.name}`, ip);
+  const v = staffInput(body, seesPay(user), pid);
+  const status = v.employment_status || 'Active';
+  const id = Number(db.prepare(`INSERT INTO staff (property_id,name,position,phone,email,shift_start,shift_end,split_start,split_end,work_days,hire_date,emergency_name,emergency_phone,address,notes,hourly_rate,department_id,employment_status,active,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(pid, v.name, v.position, v.phone, v.email, v.shift_start, v.shift_end, v.split_start, v.split_end, v.work_days, v.hire_date,
+    v.emergency_name, v.emergency_phone, v.address, v.notes, v.hourly_rate ?? 0, v.department_id, status, WORKING_STATUSES.includes(status) ? 1 : 0, new Date().toISOString()).lastInsertRowid);
+  audit(user.id, 'staff.created', `#${id} ${v.name} (${status})`, ip);
   return { id };
 });
-route('PUT', '/api/staff/:id', MGMT, ({ user, body, params, ip }) => {
+route('PUT', '/api/staff/:id', MANAGER, ({ user, body, params, ip }) => {
   needPerm(user, 'staff_manage', 'editing staff');
   const s = staffInScope(user, params.id);
-  let pid = s.property_id;
-  if (isAdminUser(user) && body.property_id && Number(body.property_id) !== pid) {
-    if (s.user_id) fail(400, 'This person has a sign-in account at their property. Turn their access off before moving them.');
-    pid = Number(body.property_id); assertProperty(user, pid);
-  }
-  const v = staffInput(body, isAdminUser(user), pid);
-  if (pid !== s.property_id) v.department_id = null;
+  const pid = s.property_id;
+  const v = staffInput(body, seesPay(user), pid);
   const account = s.user_id ? db.prepare('SELECT id, role FROM users WHERE id=?').get(s.user_id) : null;
-  let active = body.active === undefined ? s.active : asBool(body.active);
-  if (account?.role === 'manager') { active = s.active; v.name = s.name; v.email = s.email; }
+  // employment status decides whether the person can be checked in (older clients may still send "active")
+  let status = v.employment_status ?? (body.active === undefined ? s.employment_status : asBool(body.active) ? (WORKING_STATUSES.includes(s.employment_status) ? s.employment_status : 'Active') : 'Inactive');
+  if (account?.role === 'manager') { status = s.employment_status; v.name = s.name; v.email = s.email; }
+  const active = account?.role === 'manager' ? s.active : WORKING_STATUSES.includes(status) ? 1 : 0;
   if (!active && statusOf(db.prepare('SELECT type FROM events WHERE staff_id=? ORDER BY at DESC, id DESC LIMIT 1').get(s.id)?.type) !== 'off') {
-    fail(400, 'Check this person out before deactivating them');
+    fail(400, `Check this person out before marking them ${status.toLowerCase()}`);
   }
-  tx(() => {
-    db.prepare(`UPDATE staff SET property_id=?,name=?,position=?,phone=?,email=?,shift_start=?,shift_end=?,work_days=?,hire_date=?,
-      emergency_name=?,emergency_phone=?,address=?,notes=?,hourly_rate=?,department_id=?,active=? WHERE id=?`)
-      .run(pid, v.name, v.position, v.phone, v.email, v.shift_start, v.shift_end, v.work_days, v.hire_date, v.emergency_name, v.emergency_phone,
-        v.address, v.notes, v.hourly_rate ?? s.hourly_rate, v.department_id, active, s.id);
-    if (account?.role === 'employee') {
-      db.prepare('UPDATE users SET name=?, email=?, active=CASE WHEN ? THEN active ELSE 0 END WHERE id=?').run(v.name, v.email, active, account.id);
-      if (!active) db.prepare('DELETE FROM sessions WHERE user_id=?').run(account.id);
-      syncUsername(account.id);
-    }
-  });
-  audit(user.id, 'staff.updated', `#${s.id} ${v.name} active=${active}`, ip);
+  db.prepare(`UPDATE staff SET name=?,position=?,phone=?,email=?,shift_start=?,shift_end=?,split_start=?,split_end=?,work_days=?,hire_date=?,
+    emergency_name=?,emergency_phone=?,address=?,notes=?,hourly_rate=?,department_id=?,employment_status=?,active=? WHERE id=?`)
+    .run(v.name, v.position, v.phone, v.email, v.shift_start, v.shift_end, v.split_start, v.split_end, v.work_days, v.hire_date, v.emergency_name, v.emergency_phone,
+      v.address, v.notes, v.hourly_rate ?? s.hourly_rate, v.department_id, status, active, s.id);
+  audit(user.id, 'staff.updated', `#${s.id} ${v.name} ${status}`, ip);
   return { ok: true };
 });
 /** Shift times and working days only - used from the weekly roster. */
-route('PUT', '/api/staff/:id/schedule', MGMT, ({ user, body, params, ip }) => {
+route('PUT', '/api/staff/:id/schedule', MANAGER, ({ user, body, params, ip }) => {
   needPerm(user, 'shifts_manage', 'changing shifts');
   const s = staffInScope(user, params.id);
-  if (!HHMM.test(body.shift_start) || !HHMM.test(body.shift_end)) fail(400, 'Shift times must be HH:MM');
+  const t = shiftTimes(body);
   if (!WORK_DAYS.test(String(body.work_days || ''))) fail(400, 'Choose at least one working day');
-  db.prepare('UPDATE staff SET shift_start=?, shift_end=?, work_days=? WHERE id=?').run(body.shift_start, body.shift_end, String(body.work_days), s.id);
-  audit(user.id, 'shift.updated', `${s.name}: ${body.shift_start}-${body.shift_end} days ${body.work_days}`, ip);
-  return { ok: true };
-});
-
-// ------------------------------------------------- employee sign-in accounts
-route('POST', '/api/staff/:id/account', MGMT, ({ user, body, params, ip }) => {
-  needPerm(user, 'employee_accounts', 'creating employee accounts');
-  const s = staffInScope(user, params.id);
-  if (s.user_id) fail(400, 'This person already has a sign-in account');
-  if (!s.active) fail(400, 'Activate this person before giving them access');
-  if (!passwordOk(body.password)) fail(400, PASSWORD_RULE);
-  const { id, username } = tx(() => {
-    const uid = Number(db.prepare("INSERT INTO users (name,email,password_hash,role,property_id,must_change_password,created_at) VALUES (?,?,?,'employee',?,1,?)")
-      .run(s.name, s.email || '', hashPassword(body.password), s.property_id, new Date().toISOString()).lastInsertRowid);
-    db.prepare('UPDATE staff SET user_id=? WHERE id=?').run(uid, s.id);
-    return { id: uid, username: syncUsername(uid) };
-  });
-  audit(user.id, 'user.created', `#${id} ${username} (employee)`, ip);
-  return { id, username };
-});
-route('PUT', '/api/staff/:id/account', MGMT, ({ user, body, params, ip }) => {
-  needPerm(user, 'employee_accounts', 'managing employee accounts');
-  const s = staffInScope(user, params.id);
-  const acc = s.user_id ? db.prepare('SELECT * FROM users WHERE id=?').get(s.user_id) : null;
-  if (!acc || acc.role !== 'employee') fail(400, 'This person has no employee account');
-  if (body.password !== undefined) {
-    if (!passwordOk(body.password)) fail(400, PASSWORD_RULE);
-    db.prepare('UPDATE users SET password_hash=?, must_change_password=1, default_password=0 WHERE id=?').run(hashPassword(body.password), acc.id);
-    db.prepare('DELETE FROM sessions WHERE user_id=?').run(acc.id);
-    audit(user.id, 'user.password_reset', `#${acc.id} ${acc.username}`, ip);
-  }
-  if (body.active !== undefined) {
-    const active = asBool(body.active);
-    db.prepare('UPDATE users SET active=? WHERE id=?').run(active, acc.id);
-    if (!active) db.prepare('DELETE FROM sessions WHERE user_id=?').run(acc.id);
-    audit(user.id, active ? 'user.access_on' : 'user.access_off', `#${acc.id} ${acc.username}`, ip);
-  }
-  if (body.reset_2fa) {
-    db.prepare('UPDATE users SET totp_secret=NULL, totp_pending=NULL, totp_enabled=0, totp_last_step=0, totp_enabled_at=NULL WHERE id=?').run(acc.id);
-    db.prepare('DELETE FROM sessions WHERE user_id=?').run(acc.id);
-    audit(user.id, 'user.2fa_reset', `#${acc.id} ${acc.username}`, ip);
-  }
+  db.prepare('UPDATE staff SET shift_start=?, shift_end=?, split_start=?, split_end=?, work_days=? WHERE id=?').run(t.shift_start, t.shift_end, t.split_start, t.split_end, String(body.work_days), s.id);
+  audit(user.id, 'shift.updated', `${s.name}: ${t.shift_start}-${t.shift_end}${t.split_start ? ` + ${t.split_start}-${t.split_end}` : ''} days ${body.work_days}`, ip);
   return { ok: true };
 });
 
 // ------------------------------------------------------------- punching
-/** Records one attendance action for a person, using the server clock. */
+/** Records one attendance action for a person, using the server clock. s.property_id is the hotel where they are working. */
 function recordPunch(s, type, { reason = null, note = '', by, ip, label = 'punch' }) {
   const last = db.prepare('SELECT type, at FROM events WHERE staff_id=? ORDER BY at DESC, id DESC LIMIT 1').get(s.id);
   const status = statusOf(last?.type);
+  const lastIn = db.prepare("SELECT at, property_id FROM events WHERE staff_id=? AND type='in' ORDER BY at DESC, id DESC LIMIT 1").get(s.id);
+  // someone shared between hotels is checked out by the hotel where they checked in
+  if (status !== 'off' && lastIn && lastIn.property_id !== s.property_id) {
+    const where = db.prepare('SELECT name FROM properties WHERE id=?').get(lastIn.property_id)?.name;
+    fail(409, `${s.name} is checked in at ${where}. Only that hotel's manager can record their break or check-out.`);
+  }
   if (!ALLOWED[status].includes(type)) fail(409, 'That action is not available right now - the board may be out of date. Refresh and try again.');
-  // One check-in per shift: once someone has checked in and out, they wait for their next shift.
-  if (type === 'in') {
-    const lastIn = db.prepare("SELECT at FROM events WHERE staff_id=? AND type='in' ORDER BY at DESC, id DESC LIMIT 1").get(s.id);
-    if (shiftDone(s, lastIn?.at, status, s.timezone)) fail(409, `${s.name} has already checked in and out today. The shift is complete; they can check in again at their next shift.`);
+  // One check-in per shift: once someone has checked in and out, they wait for their next shift (or the next part of a split shift).
+  if (type === 'in' && shiftDone(s, lastIn?.at, status, s.timezone)) {
+    fail(409, `${s.name} has already checked in and out for this shift. They can check in again at their next shift${s.split_start ? ' or the second part of their split shift' : ''}.`);
   }
   const now = new Date();
   const at = new Date(Math.max(now.getTime(), last ? Date.parse(last.at) + 1000 : 0)); // server clock only
-  const { grace_minutes } = getSettings();
+  const { grace_minutes } = rulesForProperty(s.property_id);
   const local = localParts(at, s.timezone).date;
-  const late = type === 'in' ? lateMinutes(at, s.shift_start, s.timezone, grace_minutes) : 0;
+  const late = type === 'in' ? lateForShift(at, s, s.timezone, grace_minutes) : 0;
   const ins = db.prepare('INSERT INTO events (staff_id,property_id,type,reason_type,note,at,local_date,late_minutes,recorded_by) VALUES (?,?,?,?,?,?,?,?,?)');
   tx(() => {
     if (type === 'out' && status === 'on_break') ins.run(s.id, s.property_id, 'break_end', null, 'Auto-ended at check-out', at.toISOString(), local, 0, by);
     ins.run(s.id, s.property_id, type, reason, note, at.toISOString(), local, late, by);
-    // a check-out or check-in closes any break request still waiting
-    if (type === 'out' || type === 'in') db.prepare("UPDATE break_requests SET status='expired', decided_at=? WHERE staff_id=? AND status='pending'").run(at.toISOString(), s.id);
   });
-  audit(by, `${label}.${type}`, `${s.name}${reason ? ` (${reason})` : ''}${note ? `: ${note}` : ''}`, ip);
+  audit(by, `${label}.${type}`, `${s.name}${reason ? ` (${reason})` : ''}${note ? `: ${note}` : ''}`, ip, s.property_id);
   return { ok: true, at: at.toISOString(), late_minutes: late };
 }
 
-route('POST', '/api/staff/:id/punch', MGMT, ({ user, body, params, ip }) => {
-  const s = staffInScope(user, params.id);
-  if (!s.active) fail(400, 'This staff member is inactive');
+route('POST', '/api/staff/:id/punch', MANAGER, ({ user, body, params, ip }) => {
+  const s = staffInScope(user, params.id, { work: true });
+  if (!s.active) fail(400, `${s.name} is marked ${String(s.employment_status || 'inactive').toLowerCase()} and cannot be checked in`);
   const type = body.type;
   let reason = null;
   const note = str(body.note, 300);
@@ -703,112 +1008,45 @@ route('POST', '/api/staff/:id/punch', MGMT, ({ user, body, params, ip }) => {
   return recordPunch(s, type, { reason, note, by: user.id, ip });
 });
 
-// ======================================================= EMPLOYEE (self service)
-const BREAK_REQUEST_EXPIRY_MIN = 60;
-function ownStaff(user) {
-  const s = db.prepare('SELECT s.*, p.timezone, p.name AS property_name FROM staff s JOIN properties p ON p.id=s.property_id WHERE s.user_id=?').get(user.id);
-  if (!s) fail(404, 'Your account is not linked to a staff record. Ask your manager.');
-  if (!s.active) fail(403, 'Your staff record is inactive. Ask your manager.');
-  return s;
-}
-function expireBreakRequests() {
-  db.prepare("UPDATE break_requests SET status='expired', decided_at=? WHERE status='pending' AND created_at < ?")
-    .run(new Date().toISOString(), new Date(Date.now() - BREAK_REQUEST_EXPIRY_MIN * 60000).toISOString());
-}
-
-/** Everything the employee home screen needs. */
-route('GET', '/api/me/today', EMPLOYEE, ({ user }) => {
-  const s = ownStaff(user);
-  expireBreakRequests();
-  const tz = s.timezone; const today = todayIn(tz);
-  const live = staffBoard([s.property_id], true).find((r) => r.id === s.id);
-  const events = db.prepare('SELECT id, type, reason_type, note, at, late_minutes FROM events WHERE staff_id=? AND local_date=? ORDER BY at, id').all(s.id, today);
-  const weekFrom = addDays(today, -((weekdayOf(today) + 6) % 7)); // Monday
-  const weekMs = buildShifts(db.prepare(`SELECT staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events
-    WHERE staff_id=? AND local_date>=? AND local_date<=? ORDER BY at, id`).all(s.id, weekFrom, addDays(today, 1))).filter((x) => x.date >= weekFrom && x.date <= today)
-    .reduce((a, x) => a + x.workedMs, 0);
-  const breakRequest = db.prepare(`SELECT id, reason_type, note, status, created_at, decided_at, decision_note FROM break_requests
-    WHERE staff_id=? AND created_at >= ? ORDER BY id DESC LIMIT 1`).get(s.id, new Date(Date.now() - 12 * 3600000).toISOString()) || null;
-  const leave = db.prepare(`SELECT id, type, start_date, end_date, status FROM leave_requests WHERE staff_id=? AND end_date>=? AND status IN ('approved','pending') ORDER BY start_date LIMIT 5`).all(s.id, today);
-  const next = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => addDays(today, i)).find((d) => worksOn(s, d) && !leaveOn(s.id, d) && (d !== today || !events.some((e) => e.type === 'out')));
-  return { staff: stripPay(user, live), today, events, weekHours: round1(weekMs / 3600000), breakRequest, leave,
-    onLeaveToday: leaveOn(s.id, today), worksToday: worksOn(s, today), nextShift: next ? { date: next, start: s.shift_start, end: s.shift_end } : null,
-    announcements: announcementsFor({ role: 'manager', property_id: s.property_id }).slice(0, 3) };
-});
-
-route('POST', '/api/me/punch', EMPLOYEE, ({ user, body, ip }) => {
-  // Employees never check themselves in or out: a manager records both. They may only end a break early.
-  if (body.type === 'in' || body.type === 'out') fail(403, 'Your manager records your check-in and check-out.');
-  if (body.type !== 'break_end') fail(400, 'Ask for a break with "Request break" - your manager approves it');
-  needPerm(user, 'self_clock', 'ending your own break');
-  const s = ownStaff(user);
-  return recordPunch(s, body.type, { note: str(body.note, 300), by: user.id, ip, label: 'self' });
-});
-
-route('GET', '/api/me/history', EMPLOYEE, ({ user, query }) => {
-  needPerm(user, 'history_view', 'attendance history');
-  return staffProfile(user, ownStaff(user), query.get('days'));
-});
-
-route('GET', '/api/me/schedule', EMPLOYEE, ({ user, query }) => {
-  const s = ownStaff(user);
-  return rosterFor([s.property_id], query.get('week'), s.id);
-});
-
-// ------------------------------------------------------------ break requests
-route('POST', '/api/me/break-request', EMPLOYEE, ({ user, body, ip }) => {
-  needPerm(user, 'break_request', 'break requests');
-  const s = ownStaff(user);
-  expireBreakRequests();
-  const status = statusOf(db.prepare('SELECT type FROM events WHERE staff_id=? ORDER BY at DESC, id DESC LIMIT 1').get(s.id)?.type);
-  if (status !== 'on_duty') fail(400, status === 'on_break' ? 'You are already on a break' : 'Check in before asking for a break');
-  if (db.prepare("SELECT 1 FROM break_requests WHERE staff_id=? AND status='pending'").get(s.id)) fail(409, 'You already have a break request waiting for your manager');
-  const reason = BREAK_REASONS.includes(body.reason_type) ? body.reason_type : fail(400, 'Choose a reason for the break');
-  const note = str(body.note, 300);
-  if (NOTE_REQUIRED.includes(reason) && !note) fail(400, `Please describe the ${reason.toLowerCase()} reason`);
-  const id = Number(db.prepare('INSERT INTO break_requests (staff_id, property_id, reason_type, note, created_at) VALUES (?,?,?,?,?)')
-    .run(s.id, s.property_id, reason, note, new Date().toISOString()).lastInsertRowid);
-  audit(user.id, 'break.requested', `${s.name} (${reason})${note ? `: ${note}` : ''}`, ip);
-  return { id };
-});
-route('POST', '/api/me/break-request/cancel', EMPLOYEE, ({ user, ip }) => {
-  const s = ownStaff(user);
-  const r = db.prepare("UPDATE break_requests SET status='cancelled', decided_at=? WHERE staff_id=? AND status='pending'").run(new Date().toISOString(), s.id);
-  if (!r.changes) fail(400, 'There is no break request waiting');
-  audit(user.id, 'break.request_cancelled', s.name, ip);
-  return { ok: true };
-});
-
-route('GET', '/api/break-requests', MGMT, ({ user, query }) => {
-  expireBreakRequests();
+// ================================================================== BREAKS
+/** Today's breaks at the manager's hotel: running and finished, with allowance, overage and paid/deducted (SRS 4.2). */
+route('GET', '/api/breaks', MANAGER, ({ user, query }) => {
   const pids = propsFromQuery(user, query);
-  return db.prepare(`SELECT b.*, s.name AS staff_name, s.position, p.name AS property_name, p.timezone, u.name AS decided_by_name
-    FROM break_requests b JOIN staff s ON s.id=b.staff_id JOIN properties p ON p.id=b.property_id LEFT JOIN users u ON u.id=b.decided_by
-    WHERE b.property_id IN ${inList(pids)} AND (b.status='pending' OR b.created_at >= ?) ORDER BY (b.status='pending') DESC, b.id DESC LIMIT 100`)
-    .all(...pids, new Date(Date.now() - 24 * 3600000).toISOString());
+  const p = db.prepare('SELECT id, timezone, owner_id FROM properties WHERE id=?').get(pids[0]);
+  const rules = getRules(p.owner_id);
+  const today = todayIn(p.timezone);
+  const from = DATE.test(query.get('from') || '') ? query.get('from') : today;
+  const to = DATE.test(query.get('to') || '') ? query.get('to') : today;
+  const evs = db.prepare(`SELECT id, staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events
+    WHERE property_id IN ${inList(pids)} AND local_date>=? AND local_date<=? ORDER BY at, id`).all(...pids, addDays(from, -1), addDays(to, 1));
+  const names = new Map(db.prepare(`SELECT id, name, position FROM staff WHERE id IN (SELECT DISTINCT staff_id FROM events WHERE property_id IN ${inList(pids)} AND local_date>=?)`).all(...pids, addDays(from, -1)).map((s) => [s.id, s]));
+  const reviews = new Map(db.prepare(`SELECT r.event_id, r.reviewed_at, r.note, u.name AS reviewed_by_name FROM break_reviews r LEFT JOIN users u ON u.id=r.reviewed_by
+    WHERE r.event_id IN (SELECT id FROM events WHERE property_id IN ${inList(pids)} AND local_date>=?)`).all(...pids, addDays(from, -1)).map((r) => [r.event_id, r]));
+  const rows = [];
+  for (const sh of buildShifts(evs)) {
+    for (const b of sh.breakList) {
+      const date = localParts(new Date(b.start), p.timezone).date;
+      if (date < from || date > to) continue;
+      const allowed = rules.break_limits[b.reason] ?? 15;
+      const minutes = Math.round(b.ms / 60000);
+      rows.push({ event_id: b.id, staff_id: sh.staff_id, staff_name: names.get(sh.staff_id)?.name, position: names.get(sh.staff_id)?.position,
+        reason: b.reason, note: b.note, start: new Date(b.start).toISOString(), end: b.end ? new Date(b.end).toISOString() : null,
+        status: b.end ? 'Completed' : 'Active', minutes, allowed, over: Math.max(0, minutes - allowed), paid: rules.paid_breaks.includes(b.reason),
+        needs_review: REVIEW_BREAKS.includes(b.reason), review: reviews.get(b.id) || null });
+    }
+  }
+  rows.sort((a, b) => b.start.localeCompare(a.start));
+  return { from, to, timezone: p.timezone, limits: rules.break_limits, paid_breaks: rules.paid_breaks, rows };
 });
-function breakRequestInScope(user, id) {
-  const b = db.prepare('SELECT * FROM break_requests WHERE id=?').get(id) || fail(404, 'Break request not found');
-  assertProperty(user, b.property_id);
-  if (b.status !== 'pending') fail(409, `This request was already ${b.status}`);
-  return b;
-}
-route('POST', '/api/break-requests/:id/approve', MGMT, ({ user, params, ip }) => {
-  needPerm(user, 'breaks_approve', 'approving breaks');
-  expireBreakRequests();
-  const b = breakRequestInScope(user, params.id);
-  const s = staffInScope(user, b.staff_id);
-  const r = recordPunch(s, 'break_start', { reason: b.reason_type, note: b.note, by: user.id, ip });
-  db.prepare("UPDATE break_requests SET status='approved', decided_by=?, decided_at=? WHERE id=?").run(user.id, new Date().toISOString(), b.id);
-  audit(user.id, 'break.approved', `${s.name} (${b.reason_type})`, ip);
-  return r;
-});
-route('POST', '/api/break-requests/:id/decline', MGMT, ({ user, params, body, ip }) => {
-  needPerm(user, 'breaks_approve', 'approving breaks');
-  const b = breakRequestInScope(user, params.id);
-  const note = str(body.note, 200);
-  db.prepare("UPDATE break_requests SET status='declined', decided_by=?, decided_at=?, decision_note=? WHERE id=?").run(user.id, new Date().toISOString(), note, b.id);
-  audit(user.id, 'break.declined', `#${b.id}${note ? `: ${note}` : ''}`, ip);
+route('POST', '/api/breaks/:id/review', MANAGER, ({ user, body, params, ip }) => {
+  needPerm(user, 'breaks_review', 'reviewing breaks');
+  const e = db.prepare("SELECT e.*, s.name FROM events e JOIN staff s ON s.id=e.staff_id WHERE e.id=? AND e.type='break_start'").get(params.id) || fail(404, 'Break not found');
+  assertProperty(user, e.property_id);
+  if (!REVIEW_BREAKS.includes(e.reason_type)) fail(400, 'Only emergency and medical breaks are reviewed');
+  if (db.prepare('SELECT 1 FROM break_reviews WHERE event_id=?').get(e.id)) fail(409, 'This break has already been reviewed');
+  const note = str(body.note, 300);
+  db.prepare('INSERT INTO break_reviews (event_id, reviewed_by, reviewed_at, note) VALUES (?,?,?,?)').run(e.id, user.id, new Date().toISOString(), note);
+  audit(user.id, 'break.reviewed', `${e.name} (${e.reason_type})${note ? `: ${note}` : ''}`, ip);
   return { ok: true };
 });
 
@@ -820,23 +1058,22 @@ function leaveRows(where, args) {
     LEFT JOIN users u ON u.id=l.decided_by LEFT JOIN users c ON c.id=l.created_by
     WHERE ${where} ORDER BY (l.status='pending') DESC, l.start_date DESC, l.id DESC LIMIT 500`).all(...args);
 }
-route('GET', '/api/leave', ANY, ({ user, query }) => {
-  if (user.role === 'employee') return leaveRows('l.staff_id=?', [ownStaff(user).id]);
+route('GET', '/api/leave', MANAGER, ({ user, query }) => {
   const pids = propsFromQuery(user, query);
   const status = query.get('status');
   const extra = ['pending', 'approved', 'rejected', 'cancelled'].includes(status) ? ' AND l.status=?' : '';
   return leaveRows(`l.property_id IN ${inList(pids)}${extra}`, [...pids, ...(extra ? [status] : [])]);
 });
-route('POST', '/api/leave', ANY, ({ user, body, ip }) => {
-  let s; let status = 'pending';
-  if (user.role === 'employee') { needPerm(user, 'leave_apply', 'leave applications'); s = ownStaff(user); }
-  else { needPerm(user, 'leave_approve', 'recording leave'); s = staffInScope(user, Number(body.staff_id)); status = 'approved'; }
+/** The manager records leave for a staff member: approved straight away, or "waiting for a decision" to approve later. */
+route('POST', '/api/leave', MANAGER, ({ user, body, ip }) => {
+  needPerm(user, 'leave_approve', 'recording leave');
+  const s = staffInScope(user, Number(body.staff_id));
+  const status = body.status === 'pending' ? 'pending' : 'approved';
   const type = LEAVE_TYPES.includes(body.type) ? body.type : fail(400, 'Choose a type of leave');
   const start = DATE.test(body.start_date || '') ? body.start_date : fail(400, 'Choose the first day of leave');
   const end = DATE.test(body.end_date || '') ? body.end_date : fail(400, 'Choose the last day of leave');
   if (end < start) fail(400, 'The last day must be on or after the first day');
   if ((Date.parse(end) - Date.parse(start)) / 864e5 > 60) fail(400, 'Leave can be at most 60 days at a time');
-  if (user.role === 'employee' && end < todayIn(s.timezone)) fail(400, 'Leave cannot be entirely in the past');
   const reason = str(body.reason, 500);
   if (db.prepare(`SELECT 1 FROM leave_requests WHERE staff_id=? AND status IN ('pending','approved') AND start_date<=? AND end_date>=?`).get(s.id, end, start)) {
     fail(409, 'These dates overlap leave that is already approved or waiting');
@@ -847,24 +1084,21 @@ route('POST', '/api/leave', ANY, ({ user, body, ip }) => {
   audit(user.id, status === 'approved' ? 'leave.recorded' : 'leave.applied', `${s.name}: ${type} ${start} to ${end}`, ip);
   return { id, status };
 });
-route('POST', '/api/leave/:id/decide', MGMT, ({ user, params, body, ip }) => {
+route('POST', '/api/leave/:id/decide', MANAGER, ({ user, params, body, ip }) => {
   needPerm(user, 'leave_approve', 'approving leave');
   const l = db.prepare('SELECT l.*, s.name FROM leave_requests l JOIN staff s ON s.id=l.staff_id WHERE l.id=?').get(params.id) || fail(404, 'Leave request not found');
   assertProperty(user, l.property_id);
   if (l.status !== 'pending') fail(409, `This request was already ${l.status}`);
   const decision = body.decision === 'approved' ? 'approved' : body.decision === 'rejected' ? 'rejected' : fail(400, 'Approve or reject');
   const note = str(body.note, 300);
-  if (decision === 'rejected' && !note) fail(400, 'Give a short reason so the employee knows why');
+  if (decision === 'rejected' && !note) fail(400, 'Give a short reason for the record');
   db.prepare('UPDATE leave_requests SET status=?, decided_by=?, decided_at=?, decision_note=? WHERE id=?').run(decision, user.id, new Date().toISOString(), note, l.id);
   audit(user.id, `leave.${decision}`, `${l.name}: ${l.type} ${l.start_date} to ${l.end_date}${note ? ` (${note})` : ''}`, ip);
   return { ok: true };
 });
-route('POST', '/api/leave/:id/cancel', ANY, ({ user, params, ip }) => {
+route('POST', '/api/leave/:id/cancel', MANAGER, ({ user, params, ip }) => {
   const l = db.prepare('SELECT l.*, s.name, s.user_id FROM leave_requests l JOIN staff s ON s.id=l.staff_id WHERE l.id=?').get(params.id) || fail(404, 'Leave request not found');
-  if (user.role === 'employee') {
-    if (l.user_id !== user.id) fail(404, 'Leave request not found');
-    if (l.status === 'approved' && l.start_date <= todayIn(db.prepare('SELECT timezone FROM properties WHERE id=?').get(l.property_id).timezone)) fail(400, 'Leave that has started can only be changed by your manager');
-  } else { assertProperty(user, l.property_id); needPerm(user, 'leave_approve', 'changing leave'); }
+  assertProperty(user, l.property_id); needPerm(user, 'leave_approve', 'changing leave');
   if (!['pending', 'approved'].includes(l.status)) fail(409, `This request is already ${l.status}`);
   db.prepare("UPDATE leave_requests SET status='cancelled', decided_by=?, decided_at=? WHERE id=?").run(user.id, new Date().toISOString(), l.id);
   audit(user.id, 'leave.cancelled', `${l.name}: ${l.type} ${l.start_date} to ${l.end_date}`, ip);
@@ -872,18 +1106,20 @@ route('POST', '/api/leave/:id/cancel', ANY, ({ user, params, ip }) => {
 });
 
 // =============================================================== DEPARTMENTS
+// Owners read departments too (to place a shared employee at another of their hotels); managers change them.
 route('GET', '/api/departments', MGMT, ({ user, query }) => {
   const pids = propsFromQuery(user, query);
+  const desig = db.prepare(`SELECT id, department_id, name FROM designations WHERE property_id IN ${inList(pids)} ORDER BY name`).all(...pids);
   return db.prepare(`SELECT d.id, d.property_id, d.name, d.created_at, p.name AS property_name,
       (SELECT COUNT(*) FROM staff s WHERE s.department_id=d.id AND s.active=1) AS staff_count,
       (SELECT COUNT(*) FROM staff s WHERE s.department_id=d.id AND s.active=1
         AND (SELECT type FROM events WHERE staff_id=s.id ORDER BY at DESC, id DESC LIMIT 1) IN ('in','break_end','break_start')) AS working_now
-    FROM departments d JOIN properties p ON p.id=d.property_id WHERE d.property_id IN ${inList(pids)} ORDER BY p.name, d.name`).all(...pids);
+    FROM departments d JOIN properties p ON p.id=d.property_id WHERE d.property_id IN ${inList(pids)} ORDER BY p.name, d.name`).all(...pids)
+    .map((d) => ({ ...d, designations: desig.filter((x) => x.department_id === d.id).map(({ id, name }) => ({ id, name })) }));
 });
-route('POST', '/api/departments', MGMT, ({ user, body, ip }) => {
+route('POST', '/api/departments', MANAGER, ({ user, body, ip }) => {
   needPerm(user, 'departments_manage', 'managing departments');
-  const pid = isAdminUser(user) ? Number(body.property_id) : user.property_id;
-  assertProperty(user, pid);
+  const pid = user.property_id;
   const name = need(str(body.name, 60), 'Department name');
   if (db.prepare('SELECT 1 FROM departments WHERE property_id=? AND name=? COLLATE NOCASE').get(pid, name)) fail(409, 'This property already has a department with that name');
   const id = Number(db.prepare('INSERT INTO departments (property_id, name, created_at) VALUES (?,?,?)').run(pid, name, new Date().toISOString()).lastInsertRowid);
@@ -895,7 +1131,7 @@ function departmentInScope(user, id) {
   assertProperty(user, d.property_id);
   return d;
 }
-route('PUT', '/api/departments/:id', MGMT, ({ user, body, params, ip }) => {
+route('PUT', '/api/departments/:id', MANAGER, ({ user, body, params, ip }) => {
   needPerm(user, 'departments_manage', 'managing departments');
   const d = departmentInScope(user, params.id);
   const name = need(str(body.name, 60), 'Department name');
@@ -904,14 +1140,34 @@ route('PUT', '/api/departments/:id', MGMT, ({ user, body, params, ip }) => {
   audit(user.id, 'department.renamed', `${d.name} -> ${name}`, ip);
   return { ok: true };
 });
-route('DELETE', '/api/departments/:id', MGMT, ({ user, params, ip }) => {
+route('DELETE', '/api/departments/:id', MANAGER, ({ user, params, ip }) => {
   needPerm(user, 'departments_manage', 'managing departments');
   const d = departmentInScope(user, params.id);
   tx(() => {
     db.prepare('UPDATE staff SET department_id=NULL WHERE department_id=?').run(d.id);
+    db.prepare('UPDATE staff_assignments SET department_id=NULL WHERE department_id=?').run(d.id);
+    db.prepare('DELETE FROM designations WHERE department_id=?').run(d.id);
     db.prepare('DELETE FROM departments WHERE id=?').run(d.id);
   });
   audit(user.id, 'department.deleted', d.name, ip);
+  return { ok: true };
+});
+/** Job titles (designations) inside a department. */
+route('POST', '/api/departments/:id/designations', MANAGER, ({ user, body, params, ip }) => {
+  needPerm(user, 'departments_manage', 'managing departments');
+  const d = departmentInScope(user, params.id);
+  const name = need(str(body.name, 60), 'Job title');
+  if (db.prepare('SELECT 1 FROM designations WHERE department_id=? AND name=? COLLATE NOCASE').get(d.id, name)) fail(409, `${d.name} already has that job title`);
+  const id = Number(db.prepare('INSERT INTO designations (property_id, department_id, name, created_at) VALUES (?,?,?,?)').run(d.property_id, d.id, name, new Date().toISOString()).lastInsertRowid);
+  audit(user.id, 'designation.created', `${name} (${d.name})`, ip);
+  return { id };
+});
+route('DELETE', '/api/designations/:id', MANAGER, ({ user, params, ip }) => {
+  needPerm(user, 'departments_manage', 'managing departments');
+  const x = db.prepare('SELECT * FROM designations WHERE id=?').get(params.id) || fail(404, 'Job title not found');
+  assertProperty(user, x.property_id);
+  db.prepare('DELETE FROM designations WHERE id=?').run(x.id);
+  audit(user.id, 'designation.deleted', x.name, ip);
   return { ok: true };
 });
 
@@ -924,7 +1180,7 @@ function rosterFor(pids, weekParam, onlyStaffId) {
   const start = addDays(base, -((weekdayOf(base) + 6) % 7));
   const end = addDays(start, 6);
   const dates = Array.from({ length: 7 }, (_, i) => addDays(start, i));
-  const staff = db.prepare(`SELECT s.id, s.name, s.position, s.shift_start, s.shift_end, s.work_days, s.hire_date, s.created_at, s.user_id, s.property_id,
+  const staff = db.prepare(`SELECT s.id, s.name, s.position, s.shift_start, s.shift_end, s.split_start, s.split_end, s.work_days, s.hire_date, s.created_at, s.user_id, s.property_id,
       d.name AS department, d.id AS department_id, p.timezone FROM staff s JOIN properties p ON p.id=s.property_id LEFT JOIN departments d ON d.id=s.department_id
     WHERE s.property_id IN ${inList(pids)} AND s.active=1 ${onlyStaffId ? 'AND s.id=?' : ''} ORDER BY d.name IS NULL, d.name, s.name`).all(...pids, ...(onlyStaffId ? [onlyStaffId] : []));
   const ids = staff.map((s) => s.id);
@@ -941,7 +1197,7 @@ function rosterFor(pids, weekParam, onlyStaffId) {
   }
   const rows = staff.map((s) => ({
     id: s.id, name: s.name, position: s.position, department: s.department, department_id: s.department_id, is_manager: !!s.user_id && !!db.prepare("SELECT 1 FROM users WHERE id=? AND role='manager'").get(s.user_id),
-    shift_start: s.shift_start, shift_end: s.shift_end, work_days: s.work_days,
+    shift_start: s.shift_start, shift_end: s.shift_end, split_start: s.split_start, split_end: s.split_end, work_days: s.work_days,
     days: dates.map((d) => {
       const w = worked.get(`${s.id}|${d}`);
       return { date: d, scheduled: worksOn(s, d), leave: leave.get(`${s.id}|${d}`) || null, hours: w ? round1(w.ms / 3600000) : 0, late: w?.late || 0 };
@@ -951,14 +1207,14 @@ function rosterFor(pids, weekParam, onlyStaffId) {
     onLeave: rows.filter((r) => r.days[i].leave?.status === 'approved').length }));
   return { start, end, today, dates, rows, totals, timezone: tz };
 }
-route('GET', '/api/roster', MGMT, ({ user, query }) => {
+route('GET', '/api/roster', MANAGER, ({ user, query }) => {
   const pids = propsFromQuery(user, query);
   if (pids.length !== 1) fail(400, 'Choose a property');
   return rosterFor(pids, query.get('week'));
 });
 
 // ================================================================ EVENTS
-route('GET', '/api/events', MGMT, ({ user, query }) => {
+route('GET', '/api/events', MANAGER, ({ user, query }) => {
   const pids = propsFromQuery(user, query);
   const where = [`e.property_id IN ${inList(pids)}`];
   const args = [...pids];
@@ -972,31 +1228,112 @@ route('GET', '/api/events', MGMT, ({ user, query }) => {
   if (query.get('late') === '1') where.push('e.late_minutes>0');
   return db.prepare(`SELECT e.id, e.staff_id, e.property_id, e.type, e.reason_type, e.note, e.at, e.local_date, e.late_minutes,
       e.edited_at, e.edit_reason, e.original_at, s.name AS staff_name, s.position, p.name AS property_name, p.timezone,
-      u.name AS recorded_by_name, ed.name AS edited_by_name
+      u.name AS recorded_by_name, ed.name AS edited_by_name, (s.user_id=?) AS mine,
+      (SELECT status FROM correction_requests c WHERE c.event_id=e.id ORDER BY c.id DESC LIMIT 1) AS correction_status
     FROM events e JOIN staff s ON s.id=e.staff_id JOIN properties p ON p.id=e.property_id
     LEFT JOIN users u ON u.id=e.recorded_by LEFT JOIN users ed ON ed.id=e.edited_by
-    WHERE ${where.join(' AND ')} ORDER BY e.at DESC, e.id DESC LIMIT 1000`).all(...args);
+    WHERE ${where.join(' AND ')} ORDER BY e.at DESC, e.id DESC LIMIT 1000`).all(user.id, ...args);
 });
 
-route('PATCH', '/api/events/:id', MGMT, ({ user, body, params, ip }) => {
-  needPerm(user, 'attendance_correct', 'attendance corrections');
-  const e = db.prepare('SELECT e.*, s.shift_start, s.name AS staff_name, p.timezone FROM events e JOIN staff s ON s.id=e.staff_id JOIN properties p ON p.id=e.property_id WHERE e.id=?')
-    .get(params.id) || fail(404, 'Entry not found');
-  assertProperty(user, e.property_id);
-  const reason = need(str(body.edit_reason, 200), 'A reason for the correction');
-  if (!DATE.test(body.date || '') || !HHMM.test(body.time || '')) fail(400, 'Enter a valid date and time');
-  const at = zonedToUtc(body.date, toMin(body.time), e.timezone);
+/** Moves one attendance entry to a new time (kept between the person's previous and next entries). The original time is kept. */
+function applyCorrection(e, at, { by, reason, note }) {
   if (at.getTime() > Date.now()) fail(400, 'A corrected time cannot be in the future');
   const prev = db.prepare('SELECT at FROM events WHERE staff_id=? AND (at<? OR (at=? AND id<?)) ORDER BY at DESC, id DESC LIMIT 1').get(e.staff_id, e.at, e.at, e.id);
   const next = db.prepare('SELECT at FROM events WHERE staff_id=? AND (at>? OR (at=? AND id>?)) ORDER BY at, id LIMIT 1').get(e.staff_id, e.at, e.at, e.id);
   if ((prev && at.getTime() <= Date.parse(prev.at)) || (next && at.getTime() >= Date.parse(next.at))) {
     fail(400, 'The corrected time must stay between the previous and next entries for this person');
   }
-  const note = body.note === undefined ? e.note : str(body.note, 300);
-  const late = e.type === 'in' ? lateMinutes(at, e.shift_start, e.timezone, getSettings().grace_minutes) : 0;
+  const person = db.prepare('SELECT shift_start, shift_end, split_start, split_end FROM staff WHERE id=?').get(e.staff_id);
+  const late = e.type === 'in' ? lateForShift(at, person, e.timezone, rulesForProperty(e.property_id).grace_minutes) : 0;
   db.prepare(`UPDATE events SET at=?, local_date=?, late_minutes=?, note=?, edited_by=?, edited_at=?, edit_reason=?, original_at=COALESCE(original_at, at) WHERE id=?`)
-    .run(at.toISOString(), localParts(at, e.timezone).date, late, note, user.id, new Date().toISOString(), reason, e.id);
+    .run(at.toISOString(), localParts(at, e.timezone).date, late, note ?? e.note, by, new Date().toISOString(), reason, e.id);
+}
+const eventById = (id) => db.prepare('SELECT e.*, s.name AS staff_name, s.user_id AS staff_user_id, p.timezone FROM events e JOIN staff s ON s.id=e.staff_id JOIN properties p ON p.id=e.property_id WHERE e.id=?')
+  .get(id) || fail(404, 'Entry not found');
+
+route('PATCH', '/api/events/:id', MANAGER, ({ user, body, params, ip }) => {
+  needPerm(user, 'attendance_correct', 'attendance corrections');
+  const e = eventById(params.id);
+  assertProperty(user, e.property_id);
+  if (e.staff_user_id === user.id) fail(403, 'You cannot correct your own attendance entries. Send a correction request to your owner instead.');
+  const reason = need(str(body.edit_reason, 200), 'A reason for the correction');
+  if (!DATE.test(body.date || '') || !HHMM.test(body.time || '')) fail(400, 'Enter a valid date and time');
+  const at = zonedToUtc(body.date, toMin(body.time), e.timezone);
+  applyCorrection(e, at, { by: user.id, reason, note: body.note === undefined ? e.note : str(body.note, 300) });
   audit(user.id, 'event.corrected', `${e.staff_name} ${e.type}: ${e.at} -> ${at.toISOString()} (${reason})`, ip);
+  return { ok: true };
+});
+
+// ------------------------------------------- correction requests (a manager's own attendance -> their owner)
+route('POST', '/api/corrections', MANAGER, ({ user, body, ip }) => {
+  const e = eventById(Number(body.event_id));
+  if (e.staff_user_id !== user.id) fail(403, 'Use "Correct" for other people\'s entries. Requests are only for your own attendance.');
+  if (db.prepare("SELECT 1 FROM correction_requests WHERE event_id=? AND status='pending'").get(e.id)) fail(409, 'You already asked for this entry to be corrected');
+  const reason = need(str(body.reason, 300), 'A reason');
+  if (!DATE.test(body.date || '') || !HHMM.test(body.time || '')) fail(400, 'Enter a valid date and time');
+  const at = zonedToUtc(body.date, toMin(body.time), e.timezone);
+  if (at.getTime() > Date.now()) fail(400, 'A corrected time cannot be in the future');
+  const id = Number(db.prepare(`INSERT INTO correction_requests (event_id, staff_id, property_id, requested_by, current_at, requested_at, reason, created_at) VALUES (?,?,?,?,?,?,?,?)`)
+    .run(e.id, e.staff_id, e.property_id, user.id, e.at, at.toISOString(), reason, new Date().toISOString()).lastInsertRowid);
+  audit(user.id, 'correction.requested', `${e.type}: ${e.at} -> ${at.toISOString()} (${reason})`, ip);
+  return { id };
+});
+const correctionRows = (where, args) => db.prepare(`SELECT c.*, e.type, s.name AS staff_name, p.name AS property_name, p.timezone, u.name AS decided_by_name
+  FROM correction_requests c JOIN events e ON e.id=c.event_id JOIN staff s ON s.id=c.staff_id JOIN properties p ON p.id=c.property_id LEFT JOIN users u ON u.id=c.decided_by
+  WHERE ${where} ORDER BY (c.status='pending') DESC, c.id DESC LIMIT 200`).all(...args);
+route('GET', '/api/corrections', MANAGER, ({ user }) => correctionRows('c.requested_by=?', [user.id]));
+route('POST', '/api/corrections/:id/cancel', MANAGER, ({ user, params, ip }) => {
+  const c = db.prepare("SELECT * FROM correction_requests WHERE id=? AND requested_by=? AND status='pending'").get(params.id, user.id) || fail(404, 'Request not found');
+  db.prepare("UPDATE correction_requests SET status='cancelled', decided_at=? WHERE id=?").run(new Date().toISOString(), c.id);
+  audit(user.id, 'correction.cancelled', `#${c.id}`, ip);
+  return { ok: true };
+});
+route('GET', '/api/owner/corrections', OWNER, ({ user }) => {
+  const ids = scopeIds(user);
+  return correctionRows(`c.property_id IN ${inList(ids)}`, ids);
+});
+route('POST', '/api/owner/corrections/:id', OWNER, ({ user, body, params, ip }) => {
+  const c = db.prepare('SELECT * FROM correction_requests WHERE id=?').get(params.id) || fail(404, 'Request not found');
+  assertProperty(user, c.property_id);
+  if (c.status !== 'pending') fail(409, `This request was already ${c.status}`);
+  const decision = body.decision === 'approved' ? 'approved' : body.decision === 'rejected' ? 'rejected' : fail(400, 'Approve or reject');
+  const note = str(body.note, 300);
+  if (decision === 'rejected' && !note) fail(400, 'Give a short reason so your manager knows why');
+  const e = eventById(c.event_id);
+  tx(() => {
+    if (decision === 'approved') applyCorrection(e, new Date(c.requested_at), { by: user.id, reason: `Approved request: ${c.reason}` });
+    db.prepare('UPDATE correction_requests SET status=?, decided_by=?, decided_at=?, decision_note=? WHERE id=?').run(decision, user.id, new Date().toISOString(), note, c.id);
+  });
+  audit(user.id, `correction.${decision}`, `${e.staff_name} ${e.type}: ${c.current_at} -> ${c.requested_at}${note ? ` (${note})` : ''}`, ip, c.property_id);
+  return { ok: true };
+});
+
+// --------------------------------------------- shared employees (an owner lets someone also work at another of their hotels)
+route('POST', '/api/owner/assignments', OWNER, ({ user, body, ip }) => {
+  const s = db.prepare('SELECT s.*, u.role AS account_role FROM staff s LEFT JOIN users u ON u.id=s.user_id WHERE s.id=?').get(Number(body.staff_id)) || fail(404, 'Employee not found');
+  assertProperty(user, s.property_id);
+  if (s.account_role === 'manager') fail(400, 'Managers run one hotel and cannot be shared');
+  const pid = Number(body.property_id);
+  assertProperty(user, pid);
+  if (pid === s.property_id) fail(400, `${s.name} already works at that hotel`);
+  const dep = body.department_id ? Number(body.department_id) : null;
+  if (dep && !db.prepare('SELECT 1 FROM departments WHERE id=? AND property_id=?').get(dep, pid)) fail(400, 'Choose a department at that hotel');
+  const position = str(body.position, 60);
+  db.prepare(`INSERT INTO staff_assignments (staff_id, property_id, department_id, position, active, created_by, created_at) VALUES (?,?,?,?,1,?,?)
+    ON CONFLICT(staff_id, property_id) DO UPDATE SET department_id=excluded.department_id, position=excluded.position, active=1`)
+    .run(s.id, pid, dep, position, user.id, new Date().toISOString());
+  const pname = db.prepare('SELECT name FROM properties WHERE id=?').get(pid).name;
+  audit(user.id, 'staff.assigned', `${s.name} can also work at ${pname}`, ip, pid);
+  return { ok: true };
+});
+route('DELETE', '/api/owner/assignments/:id', OWNER, ({ user, params, ip }) => {
+  const a = db.prepare('SELECT a.*, s.name, p.name AS pname FROM staff_assignments a JOIN staff s ON s.id=a.staff_id JOIN properties p ON p.id=a.property_id WHERE a.id=?').get(params.id) || fail(404, 'Not found');
+  assertProperty(user, a.property_id);
+  const lastIn = db.prepare("SELECT property_id FROM events WHERE staff_id=? AND type='in' ORDER BY at DESC, id DESC LIMIT 1").get(a.staff_id);
+  const st = statusOf(db.prepare('SELECT type FROM events WHERE staff_id=? ORDER BY at DESC, id DESC LIMIT 1').get(a.staff_id)?.type);
+  if (st !== 'off' && lastIn?.property_id === a.property_id) fail(400, `${a.name} is checked in at ${a.pname} right now. Remove them after they check out.`);
+  db.prepare('UPDATE staff_assignments SET active=0 WHERE id=?').run(a.id);
+  audit(user.id, 'staff.unassigned', `${a.name} no longer works at ${a.pname}`, ip, a.property_id);
   return { ok: true };
 });
 
@@ -1016,12 +1353,13 @@ function todayRoster(p, rows) {
     // today's shift once it has started, plus an overnight shift from yesterday that is still running
     for (const d of [yesterday, today]) {
       if (!worksOn(s, d) || leaveOn(s.id, d)) continue;
-      const inst = shiftInstance(s, d, p.timezone);
-      if (now < inst.start || (d === yesterday && now >= inst.end)) continue;
+      // a split shift counts once a day; the person is "not in" only while one of its parts is running
+      const parts = shiftInstances(s, d, p.timezone).filter((inst) => now >= inst.start && !(d === yesterday && now >= inst.end));
+      if (!parts.length) continue;
       scheduled++;
-      const came = s.in_at && Date.parse(s.in_at) >= inst.start - 3 * 3600000;
+      const came = s.in_at && Date.parse(s.in_at) >= parts[0].start - 3 * 3600000;
       if (came) present++;
-      else if (now < inst.end) missing.push({ id: s.id, name: s.name, position: s.position, start: new Date(inst.start).toISOString() });
+      else { const run = parts.find((inst) => now < inst.end); if (run) missing.push({ id: s.id, name: s.name, position: s.position, start: new Date(run.start).toISOString() }); }
     }
   }
   return { today, scheduled, present, missing };
@@ -1047,27 +1385,46 @@ function recentEvents(pids, limit = 12) {
     WHERE e.property_id IN ${inList(pids)} ORDER BY e.at DESC, e.id DESC LIMIT ?`).all(...pids, limit);
 }
 
-/** Announcements go to every property, or to a chosen list of properties (`targets`). */
+/**
+ * Announcements go one level down: a super admin writes to owners (all, or chosen owners); an owner writes to the
+ * managers of their hotels (all, or chosen hotels). Employees don't receive announcements.
+ * Each row carries direction: 'out' (you sent it) or 'in' (sent to you).
+ */
 function announcementsFor(user, includeInactive = false) {
-  const base = `SELECT a.*, u.name AS author FROM announcements a LEFT JOIN users u ON u.id=a.created_by`;
-  const names = new Map(db.prepare('SELECT id, name FROM properties').all().map((p) => [p.id, p.name]));
-  const withTargets = (rows) => rows.map((a) => {
-    const ids = a.targets ? a.targets.split(',').map(Number) : a.property_id ? [a.property_id] : [];
-    return { ...a, target_ids: ids, target_names: ids.map((i) => names.get(i)).filter(Boolean), property_name: ids.length ? ids.map((i) => names.get(i)).filter(Boolean).join(', ') : null };
-  });
-  if (isAdminUser(user)) return withTargets(db.prepare(`${base} ${includeInactive ? '' : 'WHERE a.active=1'} ORDER BY a.id DESC`).all());
-  return withTargets(db.prepare(`${base} WHERE a.active=1 AND ((a.property_id IS NULL AND a.targets='') OR a.property_id=? OR (','||a.targets||',') LIKE ?) ORDER BY a.id DESC`)
-    .all(user.property_id, `%,${Number(user.property_id)},%`));
+  const base = `SELECT a.*, u.name AS author, u.company AS author_company FROM announcements a LEFT JOIN users u ON u.id=a.created_by`;
+  const hotel = new Map(db.prepare('SELECT id, name FROM properties').all().map((p) => [p.id, p.name]));
+  const ownerName = new Map(db.prepare("SELECT id, name, company FROM users WHERE role='owner'").all().map((o) => [o.id, `${o.name} (${o.company})`]));
+  const shape = (a, direction) => {
+    const ids = a.targets ? a.targets.split(',').map(Number).filter(Boolean) : [];
+    const names = ids.map((i) => (a.audience === 'owners' ? ownerName : hotel).get(i)).filter(Boolean);
+    return { ...a, direction, target_ids: ids, target_names: names, to_label: a.audience === 'owners' ? (names.length ? names.join(', ') : 'All owners') : names.join(', ') };
+  };
+  if (isAdminUser(user)) {
+    return db.prepare(`${base} WHERE a.audience='owners' ${includeInactive ? '' : 'AND a.active=1'} ORDER BY a.id DESC`).all().map((a) => shape(a, 'out'));
+  }
+  if (isOwnerUser(user)) {
+    const inbox = db.prepare(`${base} WHERE a.audience='owners' AND a.active=1 AND (a.targets='' OR (','||a.targets||',') LIKE ?) ORDER BY a.id DESC`).all(`%,${user.id},%`).map((a) => shape(a, 'in'));
+    const sent = db.prepare(`${base} WHERE a.audience='managers' AND a.created_by=? ${includeInactive ? '' : 'AND a.active=1'} ORDER BY a.id DESC`).all(user.id).map((a) => shape(a, 'out'));
+    return [...inbox, ...sent];
+  }
+  if (user.role === 'manager') {
+    return db.prepare(`${base} WHERE a.audience='managers' AND a.active=1 AND (','||a.targets||',') LIKE ? ORDER BY a.id DESC`).all(`%,${Number(user.property_id)},%`).map((a) => shape(a, 'in'));
+  }
+  return [];
 }
 
 // ---------------------------------------------------------- notifications
 const SEVERITY = { critical: 0, warning: 1, info: 2 };
 function computeNotifications(user, pids) {
-  const st = getSettings(); const now = Date.now(); const out = [];
-  const props = new Map(db.prepare(`SELECT id, name, timezone FROM properties WHERE id IN ${inList(pids)}`).all(...pids).map((p) => [p.id, p]));
-  const board = staffBoard(pids, false);
+  const now = Date.now(); const out = [];
+  const props = new Map(db.prepare(`SELECT id, name, timezone, owner_id FROM properties WHERE id IN ${inList(pids)}`).all(...pids).map((p) => [p.id, p]));
+  const rules = new Map(); const rulesOf = (p) => { if (!rules.has(p.owner_id)) rules.set(p.owner_id, getRules(p.owner_id)); return rules.get(p.owner_id); };
+  // an owner hears about their managers (late, not in, no check-out); a manager about everyone at their hotel
+  const owner = isOwnerUser(user);
+  // someone working at another hotel right now is that hotel's to watch
+  const board = staffBoard(pids, false, !owner).filter((r) => (!owner || r.account_role === 'manager') && !r.busy_elsewhere);
   for (const s of board) {
-    const p = props.get(s.property_id); const tz = p.timezone;
+    const p = props.get(s.property_id); const tz = p.timezone; const st = rulesOf(p);
     const base = { staff_id: s.id, staff_name: s.name, property_id: p.id, property_name: p.name, timezone: tz };
     if (s.status === 'on_break') {
       const limit = st.break_limits[s.last_reason] ?? 15;
@@ -1078,9 +1435,7 @@ function computeNotifications(user, pids) {
         title: `${s.name}'s break ends soon`, message: `${s.last_reason || 'Break'} - ${fmtMin(Math.ceil(left))} left of ${limit} min` });
     }
     if (s.status !== 'off' && s.in_at) {
-      const inT = Date.parse(s.in_at);
-      const inst = [s.in_date, addDays(s.in_date, -1)].map((d) => shiftInstance(s, d, tz))
-        .reduce((a, b) => (Math.abs(a.start - inT) <= Math.abs(b.start - inT) ? a : b));
+      const inst = nearestInstance(s, Date.parse(s.in_at), tz);
       const over = (now - inst.end) / 60000;
       if (over > st.missing_checkout_minutes) {
         out.push({ ...base, id: `no_out:${s.id}:${s.in_at}`, severity: 'critical', type: 'missing_checkout', at: new Date(inst.end).toISOString(),
@@ -1097,91 +1452,93 @@ function computeNotifications(user, pids) {
       const today = todayIn(tz);
       for (const d of [addDays(today, -1), today]) {
         if (!worksOn(s, d) || leaveOn(s.id, d)) continue;
-        const inst = shiftInstance(s, d, tz);
-        if (now < inst.start + st.no_show_minutes * 60000 || now > inst.end) continue;
-        if (s.in_at && Date.parse(s.in_at) >= inst.start - 3 * 3600000) continue;
-        out.push({ ...base, id: `no_show:${s.id}:${d}`, severity: 'warning', type: 'not_checked_in', at: new Date(inst.start).toISOString(),
-          title: `${s.name} hasn't checked in`, message: `Shift started at ${clockIn(inst.start, tz)} - ${fmtMin((now - inst.start) / 60000)} ago` });
+        for (const inst of shiftInstances(s, d, tz)) {
+          if (now < inst.start + st.no_show_minutes * 60000 || now > inst.end) continue;
+          if (s.in_at && Date.parse(s.in_at) >= inst.start - 3 * 3600000) continue;
+          out.push({ ...base, id: `no_show:${s.id}:${d}${inst.part ? ':2' : ''}`, severity: 'warning', type: 'not_checked_in', at: new Date(inst.start).toISOString(),
+            title: `${s.name} hasn't checked in`, message: `${inst.part ? 'Second part of the split shift' : 'Shift'} started at ${clockIn(inst.start, tz)} - ${fmtMin((now - inst.start) / 60000)} ago` });
+        }
       }
     }
   }
   for (const p of props.values()) {
     const rows = db.prepare(`SELECT e.id, e.at, e.late_minutes, e.note, s.id AS sid, s.name FROM events e JOIN staff s ON s.id=e.staff_id
-      WHERE e.property_id=? AND e.type='in' AND e.local_date=? AND e.late_minutes>0`).all(p.id, todayIn(p.timezone));
+      WHERE e.property_id=? AND e.type='in' AND e.local_date=? AND e.late_minutes>0 ${owner ? "AND s.user_id IN (SELECT id FROM users WHERE role='manager')" : ''}`).all(p.id, todayIn(p.timezone));
     for (const e of rows) out.push({ id: `late:${e.id}`, severity: 'info', type: 'late', at: e.at, staff_id: e.sid, staff_name: e.name,
       property_id: p.id, property_name: p.name, timezone: p.timezone,
       title: `${e.name} checked in late`, message: `${e.late_minutes} min after shift start${e.note ? ` - "${e.note}"` : ''}` });
   }
-  if (isAdminUser(user)) {
-    const defaults = db.prepare('SELECT COUNT(*) AS c FROM users WHERE default_password=1 AND active=1').get().c;
-    if (defaults) out.push({ id: `security:default_pw:${defaults}`, severity: 'warning', type: 'security', at: new Date().toISOString(), link: '#/users',
-      title: `${defaults} account${defaults > 1 ? 's are' : ' is'} using the initial password`, message: 'Reset these passwords from Managers so only the right people can sign in' });
-    const no2fa = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role='manager' AND active=1 AND totp_enabled=0").get().c;
-    if (no2fa) out.push({ id: `security:no_2fa:${no2fa}`, severity: 'info', type: 'security', at: new Date().toISOString(), link: '#/users',
-      title: `${no2fa} manager${no2fa > 1 ? 's have' : ' has'} not turned on 2-step verification`,
-      message: getSettings().require_2fa_managers ? 'They will be asked to set it up the next time they sign in' : 'Turn on "Require for all managers" in Settings, or ask them to enable it' });
-    for (const p of db.prepare(`SELECT id, name FROM properties p WHERE active=1 AND NOT EXISTS (SELECT 1 FROM users u WHERE u.property_id=p.id AND u.role='manager' AND u.active=1)`).all()) {
-      out.push({ id: `no_manager:${p.id}`, severity: 'warning', type: 'no_manager', at: new Date().toISOString(), property_id: p.id, property_name: p.name, link: '#/users',
-        title: `${p.name} has no manager`, message: 'Create a manager account so attendance can be recorded there' });
+  if (isOwnerUser(user)) {
+    for (const p of db.prepare(`SELECT id, name FROM properties p WHERE owner_id=? AND active=1 AND NOT EXISTS (SELECT 1 FROM users u WHERE u.property_id=p.id AND u.role='manager' AND u.active=1)`).all(user.id)) {
+      out.push({ id: `no_manager:${p.id}`, severity: 'warning', type: 'no_manager', at: new Date().toISOString(), property_id: p.id, property_name: p.name, link: '#/managers',
+        title: `${p.name} has no manager`, message: 'Create a manager account under Managers so attendance can be recorded there' });
     }
-    if (!user.totp_enabled) out.push({ id: 'security:my_2fa', severity: 'info', type: 'security', at: new Date().toISOString(), link: '#/profile',
-      title: 'Your owner account has no 2-step verification', message: 'Turn on MFA in My Profile so a stolen password alone cannot open the whole platform' });
+    for (const a of announcementsFor(user).filter((x) => x.direction === 'in')) out.push({ id: `ann:${a.id}`, severity: a.priority === 'high' ? 'warning' : 'info', type: 'announcement',
+      at: a.created_at, title: a.title, message: a.body, author: a.author, link: '#/announcements' });
+    // a manager asked to fix their own attendance
+    for (const c of db.prepare(`SELECT c.id, c.created_at, c.reason, s.name, p.id AS pid, p.name AS pname FROM correction_requests c JOIN staff s ON s.id=c.staff_id
+        JOIN properties p ON p.id=c.property_id WHERE c.status='pending' AND p.owner_id=?`).all(user.id)) {
+      out.push({ id: `corr_req:${c.id}`, severity: 'warning', type: 'correction_request', at: c.created_at, property_id: c.pid, property_name: c.pname, link: '#/logs',
+        title: `${c.name} asks you to correct their attendance`, message: `"${c.reason}" · approve or reject under Manager attendance` });
+    }
+    return out.sort((a, b) => SEVERITY[a.severity] - SEVERITY[b.severity] || String(b.at).localeCompare(String(a.at)));
   } else {
     for (const a of announcementsFor(user)) out.push({ id: `ann:${a.id}`, severity: a.priority === 'high' ? 'warning' : 'info', type: 'announcement',
       at: a.created_at, title: a.title, message: a.body, author: a.author });
   }
-  // requests waiting for a manager
-  expireBreakRequests();
-  for (const b of db.prepare(`SELECT b.id, b.reason_type, b.note, b.created_at, s.id AS sid, s.name, p.id AS pid, p.name AS pname, p.timezone FROM break_requests b
-      JOIN staff s ON s.id=b.staff_id JOIN properties p ON p.id=b.property_id WHERE b.status='pending' AND b.property_id IN ${inList(pids)}`).all(...pids)) {
-    out.push({ id: `break_req:${b.id}`, severity: 'warning', type: 'break_request', at: b.created_at, staff_id: b.sid, staff_name: b.name,
+  // emergency and medical breaks from the last week that the manager has not reviewed yet
+  for (const b of db.prepare(`SELECT e.id, e.reason_type, e.note, e.at, s.id AS sid, s.name, p.id AS pid, p.name AS pname, p.timezone FROM events e
+      JOIN staff s ON s.id=e.staff_id JOIN properties p ON p.id=e.property_id
+      WHERE e.type='break_start' AND e.reason_type IN ${inList(REVIEW_BREAKS)} AND e.property_id IN ${inList(pids)} AND e.at>=?
+      AND NOT EXISTS (SELECT 1 FROM break_reviews r WHERE r.event_id=e.id)`).all(...REVIEW_BREAKS, ...pids, new Date(now - 7 * 864e5).toISOString())) {
+    out.push({ id: `break_review:${b.id}`, severity: 'warning', type: 'break_review', at: b.at, staff_id: b.sid, staff_name: b.name,
       property_id: b.pid, property_name: b.pname, timezone: b.timezone, link: '#/breaks',
-      title: `${b.name} is asking for a break`, message: `${b.reason_type}${b.note ? ` - "${b.note}"` : ''} · approve or decline under Breaks` });
+      title: `${b.reason_type} break to review: ${b.name}`, message: `${b.note ? `"${b.note}" · ` : ''}mark it reviewed under Breaks` });
+  }
+  // the owner's answer to the manager's own correction requests
+  for (const c of db.prepare("SELECT id, status, decided_at, decision_note FROM correction_requests WHERE requested_by=? AND status IN ('approved','rejected') AND decided_at>=?")
+    .all(user.id, new Date(now - 3 * 864e5).toISOString())) {
+    out.push({ id: `corr_done:${c.id}`, severity: c.status === 'rejected' ? 'warning' : 'info', type: 'correction_request', at: c.decided_at, link: '#/mytime',
+      title: `Your owner ${c.status} your correction request`, message: c.decision_note ? `"${c.decision_note}"` : (c.status === 'approved' ? 'Your attendance entry was updated' : '') });
   }
   const pendingLeave = db.prepare(`SELECT l.property_id, p.name, COUNT(*) AS c, MAX(l.created_at) AS at FROM leave_requests l JOIN properties p ON p.id=l.property_id
     WHERE l.status='pending' AND l.property_id IN ${inList(pids)} GROUP BY l.property_id`).all(...pids);
   for (const l of pendingLeave) out.push({ id: `leave_req:${l.property_id}:${l.c}:${l.at}`, severity: 'info', type: 'leave_request', at: l.at, property_id: l.property_id, property_name: l.name,
-    link: '#/leave', title: `${l.c} leave application${l.c > 1 ? 's' : ''} waiting`, message: isAdminUser(user) ? `At ${l.name}` : 'Approve or reject them under Leave' });
+    link: '#/leave', title: `${l.c} leave application${l.c > 1 ? 's' : ''} waiting`, message: multiProp(user) ? `At ${l.name}` : 'Approve or reject them under Leave' });
   return out.sort((a, b) => SEVERITY[a.severity] - SEVERITY[b.severity] || String(b.at).localeCompare(String(a.at)));
 }
 
-/** An employee only hears about their own breaks, requests and leave. */
-function employeeNotifications(user) {
-  const s = db.prepare('SELECT s.*, p.timezone FROM staff s JOIN properties p ON p.id=s.property_id WHERE s.user_id=?').get(user.id);
-  if (!s) return [];
-  const st = getSettings(); const out = []; const now = Date.now();
-  const last = db.prepare('SELECT type, at, reason_type FROM events WHERE staff_id=? ORDER BY at DESC, id DESC LIMIT 1').get(s.id);
-  if (last?.type === 'break_start') {
-    const limit = st.break_limits[last.reason_type] ?? 15;
-    const left = limit - (now - Date.parse(last.at)) / 60000;
-    if (left <= 0) out.push({ id: `my_break_over:${last.at}`, severity: 'critical', type: 'break_overdue', at: last.at, link: '#/dashboard',
-      title: 'Your break is over', message: `${last.reason_type || 'Break'} ended ${fmtMin(-left)} ago - please end your break` });
-    else if (left <= 5) out.push({ id: `my_break_end:${last.at}`, severity: 'warning', type: 'break_ending', at: last.at, link: '#/dashboard',
-      title: 'Your break ends soon', message: `${fmtMin(Math.ceil(left))} left of ${limit} min` });
+/** The super admin hears about the platform: owners, hotels without an owner and account security - nothing from inside a hotel. */
+function platformNotifications(user) {
+  const now = new Date().toISOString(); const out = [];
+  for (const o of db.prepare("SELECT id, name, company FROM users WHERE role='owner' AND active=1 AND default_password=1").all()) {
+    out.push({ id: `owner_pw:${o.id}`, severity: 'warning', type: 'security', at: now, link: `#/owners/${o.id}`,
+      title: `${o.name} still uses the initial password`, message: `${o.company} - reset their password so only they can sign in` });
   }
-  const since = new Date(now - 12 * 3600000).toISOString();
-  for (const b of db.prepare("SELECT * FROM break_requests WHERE staff_id=? AND status IN ('approved','declined') AND decided_at>=?").all(s.id, since)) {
-    out.push({ id: `my_break_req:${b.id}`, severity: b.status === 'declined' ? 'warning' : 'info', type: 'break_request', at: b.decided_at, link: '#/dashboard',
-      title: b.status === 'approved' ? 'Your break was approved' : 'Your break request was declined', message: `${b.reason_type}${b.decision_note ? ` - "${b.decision_note}"` : ''}` });
+  for (const o of db.prepare("SELECT id, name, company FROM users u WHERE role='owner' AND active=1 AND NOT EXISTS (SELECT 1 FROM properties p WHERE p.owner_id=u.id)").all()) {
+    out.push({ id: `owner_empty:${o.id}`, severity: 'info', type: 'no_manager', at: now, link: `#/owners/${o.id}`,
+      title: `${o.name} has no hotels yet`, message: `Add a hotel for ${o.company}, or the owner can register one after signing in` });
   }
-  for (const l of db.prepare("SELECT * FROM leave_requests WHERE staff_id=? AND status IN ('approved','rejected') AND decided_at>=? AND created_by=?")
-    .all(s.id, new Date(now - 3 * 864e5).toISOString(), user.id)) {
-    out.push({ id: `my_leave:${l.id}:${l.status}`, severity: l.status === 'rejected' ? 'warning' : 'info', type: 'leave_request', at: l.decided_at, link: '#/leave',
-      title: `Your ${l.type.toLowerCase()} leave was ${l.status}`, message: `${l.start_date} to ${l.end_date}${l.decision_note ? ` - "${l.decision_note}"` : ''}` });
+  for (const i of invoiceRows("i.status='due'", []).filter((x) => x.overdue)) {
+    out.push({ id: `overdue:${i.id}`, severity: 'warning', type: 'billing', at: i.due_on, link: '#/billing',
+      title: `${i.owner_name} has an overdue invoice`, message: `${i.number} for $${i.amount} was due ${i.due_on} (${i.company})` });
   }
-  for (const a of announcementsFor({ role: 'manager', property_id: s.property_id }).slice(0, 5)) out.push({ id: `ann:${a.id}`, severity: a.priority === 'high' ? 'warning' : 'info', type: 'announcement',
-    at: a.created_at, title: a.title, message: a.body, author: a.author });
-  return out.sort((a, b) => SEVERITY[a.severity] - SEVERITY[b.severity] || String(b.at).localeCompare(String(a.at)));
+  const unowned = db.prepare('SELECT COUNT(*) AS c FROM properties WHERE owner_id IS NULL').get().c;
+  if (unowned) out.push({ id: `unowned:${unowned}`, severity: 'warning', type: 'no_manager', at: now, link: '#/owners',
+    title: `${unowned} hotel${unowned > 1 ? 's have' : ' has'} no owner`, message: 'Open an owner and tick their hotels so someone looks after them' });
+  if (!user.totp_enabled) out.push({ id: 'security:my_2fa', severity: 'info', type: 'security', at: now, link: '#/profile',
+    title: 'Your super admin account has no 2-step verification', message: 'Turn on MFA in My Profile so a stolen password alone cannot open the whole platform' });
+  return out.sort((a, b) => SEVERITY[a.severity] - SEVERITY[b.severity]);
 }
-route('GET', '/api/notifications', ANY, ({ user, query }) => (user.role === 'employee' ? employeeNotifications(user) : computeNotifications(user, propsFromQuery(user, query))));
+route('GET', '/api/notifications', ANY, ({ user, query }) => (isAdminUser(user) ? platformNotifications(user) : computeNotifications(user, propsFromQuery(user, query))));
 
 // ----------------------------------------------- property dashboard (manager view)
-route('GET', '/api/dashboard', MGMT, ({ user, query }) => {
+route('GET', '/api/dashboard', MANAGER, ({ user, query }) => {
   const pids = propsFromQuery(user, query);
   if (pids.length !== 1) fail(400, 'Choose a property');
   const p = db.prepare('SELECT id, name, type, city, address, phone, timezone FROM properties WHERE id=?').get(pids[0]);
-  const board = staffBoard(pids, false);
-  const roster = todayRoster(p, board);
+  const board = staffBoard(pids, false, true);
+  const roster = todayRoster(p, board.filter((r) => !r.busy_elsewhere));
   const shiftsToday = shiftsFor(pids, roster.today, roster.today);
   const lateToday = db.prepare("SELECT COUNT(*) AS c FROM events WHERE property_id=? AND type='in' AND local_date=? AND late_minutes>0").get(p.id, roster.today).c;
   return {
@@ -1193,25 +1550,25 @@ route('GET', '/api/dashboard', MGMT, ({ user, query }) => {
     missing: roster.missing,
     chart: hoursChart([p]),
     recent: recentEvents(pids, 10),
-    announcements: isAdminUser(user) ? [] : announcementsFor(user),
-    pending: { breaks: db.prepare("SELECT COUNT(*) AS c FROM break_requests WHERE property_id=? AND status='pending'").get(p.id).c,
+    announcements: multiProp(user) ? [] : announcementsFor(user),
+    pending: { breaks: db.prepare(`SELECT COUNT(*) AS c FROM events e WHERE e.property_id=? AND e.type='break_start' AND e.reason_type IN ${inList(REVIEW_BREAKS)} AND e.at>=?
+        AND NOT EXISTS (SELECT 1 FROM break_reviews r WHERE r.event_id=e.id)`).get(p.id, ...REVIEW_BREAKS, new Date(Date.now() - 7 * 864e5).toISOString()).c,
       leave: db.prepare("SELECT COUNT(*) AS c FROM leave_requests WHERE property_id=? AND status='pending'").get(p.id).c },
     onLeaveToday: db.prepare(`SELECT s.id, s.name, s.position, l.type, l.end_date FROM leave_requests l JOIN staff s ON s.id=l.staff_id
       WHERE l.property_id=? AND l.status='approved' AND l.start_date<=? AND l.end_date>=? ORDER BY s.name`).all(p.id, roster.today, roster.today),
   };
 });
 
-// ----------------------------------------------- owner overview (super admin)
-route('GET', '/api/overview', ADMIN, ({ user }) => {
-  const props = db.prepare('SELECT id, name, type, city, timezone, active FROM properties ORDER BY name').all();
-  const ids = props.map((p) => p.id);
+// ----------------------------------------------- owner overview: all of the owner's hotels
+route('GET', '/api/overview', OWNER, ({ user }) => {
+  const ids = scopeIds(user);
+  const props = db.prepare(`SELECT p.id, p.name, p.type, p.city, p.timezone, p.active, o.name AS owner_name, o.company AS owner_company
+    FROM properties p LEFT JOIN users o ON o.id=p.owner_id WHERE p.id IN ${inList(ids)} ORDER BY p.name`).all(...ids);
   const board = staffBoard(ids, false);
-  const rates = new Map(db.prepare('SELECT id, hourly_rate FROM staff').all().map((r) => [r.id, r.hourly_rate || 0]));
   const notifications = computeNotifications(user, ids);
   const managers = db.prepare(`SELECT u.id, u.name, u.email, u.last_login, u.default_password, u.property_id, u.active, u.totp_enabled,
       (SELECT COUNT(*) FROM events e WHERE e.recorded_by=u.id AND e.at >= ?) AS punches_24h
-    FROM users u WHERE u.role='manager' ORDER BY u.name`).all(new Date(Date.now() - 864e5).toISOString());
-  const cost = (shifts) => money(shifts.reduce((a, s) => a + (s.workedMs / 3600000) * (rates.get(s.staff_id) || 0), 0));
+    FROM users u WHERE u.role='manager' AND u.property_id IN ${inList(ids)} ORDER BY u.name`).all(new Date(Date.now() - 864e5).toISOString(), ...ids);
   const perProp = props.map((p) => {
     const rows = board.filter((r) => r.property_id === p.id);
     const roster = todayRoster(p, rows);
@@ -1223,7 +1580,7 @@ route('GET', '/api/overview', ADMIN, ({ user }) => {
       scheduled: roster.scheduled, present: roster.present, notIn: roster.missing.length,
       attendance: roster.scheduled ? Math.round((roster.present / roster.scheduled) * 100) : null,
       lateToday: db.prepare("SELECT COUNT(*) AS c FROM events WHERE property_id=? AND type='in' AND local_date=? AND late_minutes>0").get(p.id, roster.today).c,
-      hoursToday: round1(todayShifts.reduce((a, s) => a + s.workedMs, 0) / 3600000), laborToday: cost(todayShifts), laborWeek: cost(weekShifts),
+      hoursToday: round1(todayShifts.reduce((a, s) => a + s.workedMs, 0) / 3600000),
       hoursWeek: round1(weekShifts.reduce((a, s) => a + s.workedMs, 0) / 3600000),
       alerts: alerts.length, critical: alerts.filter((n) => n.severity === 'critical').length,
       managers: managers.filter((m) => m.property_id === p.id && m.active).map((m) => ({ id: m.id, name: m.name, last_login: m.last_login })) };
@@ -1231,79 +1588,291 @@ route('GET', '/api/overview', ADMIN, ({ user }) => {
   const sum = (k) => perProp.reduce((a, p) => a + p[k], 0);
   const scheduled = sum('scheduled'); const present = sum('present');
   const count = (sql, ...a) => db.prepare(sql).get(...a).c;
+  const inScope = inList(ids);
+  const au = auditScope(user);
   const platform = {
     properties: props.length, activeProperties: props.filter((p) => p.active).length,
-    managers: count("SELECT COUNT(*) AS c FROM users WHERE role='manager' AND active=1"),
-    employees: count('SELECT COUNT(*) AS c FROM staff s LEFT JOIN users u ON u.id=s.user_id WHERE s.active=1 AND (u.role IS NULL OR u.role<>\'manager\')'),
-    employeeAccounts: count("SELECT COUNT(*) AS c FROM users WHERE role='employee' AND active=1"),
-    departments: count('SELECT COUNT(*) AS c FROM departments'),
-    pendingLeave: count("SELECT COUNT(*) AS c FROM leave_requests WHERE status='pending'"),
-    signIns24h: count("SELECT COUNT(*) AS c FROM audit WHERE action='auth.login' AND at>=?", new Date(Date.now() - 864e5).toISOString()),
-    mrr: money(db.prepare("SELECT COALESCE(SUM(pl.price_monthly),0) AS v FROM subscriptions s JOIN plans pl ON pl.id=s.plan_id WHERE s.status IN ('active','past_due')").get().v),
+    managers: count(`SELECT COUNT(*) AS c FROM users WHERE role='manager' AND active=1 AND property_id IN ${inScope}`, ...ids),
+    employees: count(`SELECT COUNT(*) AS c FROM staff s LEFT JOIN users u ON u.id=s.user_id WHERE s.active=1 AND (u.role IS NULL OR u.role<>'manager') AND s.property_id IN ${inScope}`, ...ids),
+    pendingCorrections: count(`SELECT COUNT(*) AS c FROM correction_requests WHERE status='pending' AND property_id IN ${inScope}`, ...ids),
+    departments: count(`SELECT COUNT(*) AS c FROM departments WHERE property_id IN ${inScope}`, ...ids),
+    pendingLeave: count(`SELECT COUNT(*) AS c FROM leave_requests WHERE status='pending' AND property_id IN ${inScope}`, ...ids),
+    signIns24h: count(`SELECT COUNT(*) AS c FROM audit a WHERE a.action='auth.login' AND a.at>=? AND ${au.sql}`, new Date(Date.now() - 864e5).toISOString(), ...au.args),
   };
   const activity = db.prepare(`SELECT a.id, a.action, a.details, a.at, u.name AS user_name, u.role FROM audit a LEFT JOIN users u ON u.id=a.user_id
-    WHERE a.action NOT LIKE 'punch.%' AND a.action NOT LIKE 'self.%' AND a.action NOT IN ('auth.logout','auth.password_ok_2fa_pending')
-    ORDER BY a.id DESC LIMIT 12`).all();
+    WHERE a.action NOT LIKE 'punch.%' AND a.action NOT LIKE 'self.%' AND a.action NOT IN ('auth.logout','auth.password_ok_2fa_pending') AND ${au.sql}
+    ORDER BY a.id DESC LIMIT 12`).all(...au.args);
   return {
     platform, activity,
     totals: { properties: props.length, hotels: props.filter((p) => p.type !== 'Motel').length, motels: props.filter((p) => p.type === 'Motel').length,
       staff: board.length, onDuty: sum('onDuty'), onBreak: sum('onBreak'), scheduled, present, notIn: sum('notIn'),
       attendance: scheduled ? Math.round((present / scheduled) * 100) : null, lateToday: sum('lateToday'),
-      laborToday: money(sum('laborToday')), laborWeek: money(sum('laborWeek')), hoursWeek: round1(sum('hoursWeek')) },
+      hoursToday: round1(sum('hoursToday')), hoursWeek: round1(sum('hoursWeek')) },
     properties: perProp, chart: hoursChart(props), notifications,
     managers: managers.map((m) => ({ ...m, property_name: props.find((p) => p.id === m.property_id)?.name || '-' })),
   };
 });
 
-// ============================================================ REPORTS
-route('GET', '/api/reports', MGMT, ({ user, query }) => {
-  needPerm(user, 'reports_view', 'reports');
+// ----------------------------------------------- owner: one hotel, their managers and the managers' attendance
+/** Week (last 7 days) and month (last 30 days) of shifts for a set of staff, worked out in each hotel's own time zone. */
+function managerStats(rows) {
+  const out = new Map();
+  for (const r of rows) {
+    const today = todayIn(r.timezone);
+    const evs = db.prepare(`SELECT staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events
+      WHERE staff_id=? AND local_date>=? AND local_date<=? ORDER BY at, id`).all(r.id, addDays(today, -29), addDays(today, 1));
+    const sh = buildShifts(evs).filter((x) => x.date >= addDays(today, -29) && x.date <= today);
+    const week = sh.filter((x) => x.date >= addDays(today, -6));
+    const hrs = (list) => round1(list.reduce((a, x) => a + x.workedMs, 0) / 3600000);
+    out.set(r.id, { hoursToday: hrs(sh.filter((x) => x.date === today)), hoursWeek: hrs(week), hoursMonth: hrs(sh), shiftsMonth: sh.length,
+      daysWeek: new Set(week.map((x) => x.date)).size, lateMonth: sh.filter((x) => x.late > 0).length,
+      onTimeRate: sh.length ? Math.round((sh.filter((x) => !(x.late > 0)).length / sh.length) * 100) : null });
+  }
+  return out;
+}
+const managerRow = (r, st) => ({ staff_id: r.id, user_id: r.user_id, name: r.name, position: r.position, phone: r.phone, email: r.email,
+  property_id: r.property_id, property_name: r.property_name, timezone: r.timezone, shift_start: r.shift_start, shift_end: r.shift_end, work_days: r.work_days,
+  status: r.status, in_at: r.in_at, in_late: r.in_late, last_at: r.last_at, shift: r.shift, shift_done: r.shift_done, active: r.active,
+  account_active: r.account_active, username: r.username, last_login: r.account_last_login, totp_enabled: !!r.account_2fa, ...st.get(r.id) });
+
+route('GET', '/api/owner/hotels/:id', OWNER, ({ user, params }) => {
+  const pid = Number(params.id);
+  assertProperty(user, pid);
+  const p = db.prepare('SELECT id, name, type, address, city, phone, timezone, active, created_at FROM properties WHERE id=?').get(pid) || fail(404, 'Hotel not found');
+  const board = staffBoard([pid], false);
+  const mgrRows = board.filter((r) => r.account_role === 'manager');
+  const emp = board.filter((r) => r.account_role !== 'manager');
+  const st = managerStats(mgrRows);
+  const roster = todayRoster(p, board);
+  const today = roster.today;
+  const weekShifts = shiftsFor([pid], addDays(today, -6), today);
+  const departments = db.prepare(`SELECT d.id, d.name, (SELECT COUNT(*) FROM staff s LEFT JOIN users u ON u.id=s.user_id WHERE s.department_id=d.id AND s.active=1 AND (u.role IS NULL OR u.role<>'manager')) AS people
+    FROM departments d WHERE d.property_id=? ORDER BY d.name`).all(pid)
+    .map((d) => ({ ...d, working: emp.filter((r) => r.department_id === d.id && r.status !== 'off').length }));
+  return {
+    hotel: p,
+    managers: mgrRows.map((r) => managerRow(r, st)),
+    kpis: { employees: emp.length, managers: mgrRows.length, working: board.filter((r) => r.status !== 'off').length, onBreak: board.filter((r) => r.status === 'on_break').length,
+      scheduled: roster.scheduled, present: roster.present, notIn: roster.missing.length,
+      attendance: roster.scheduled ? Math.round((roster.present / roster.scheduled) * 100) : null,
+      lateToday: db.prepare("SELECT COUNT(*) AS c FROM events WHERE property_id=? AND type='in' AND local_date=? AND late_minutes>0").get(pid, today).c,
+      hoursWeek: round1(weekShifts.reduce((a, x) => a + x.workedMs, 0) / 3600000),
+      onLeave: db.prepare("SELECT COUNT(*) AS c FROM leave_requests WHERE property_id=? AND status='approved' AND start_date<=? AND end_date>=?").get(pid, today, today).c },
+    departments,
+    employees: emp.map((r) => ({ id: r.id, name: r.name, position: r.position, department: r.department, status: r.status })),
+    chart: hoursChart([p]),
+    alerts: computeNotifications(user, [pid]).filter((n) => n.property_id === pid),
+  };
+});
+
+route('GET', '/api/owner/managers', OWNER, ({ user, query }) => {
+  const rows = staffBoard(propsFromQuery(user, query), true).filter((r) => r.account_role === 'manager');
+  const st = managerStats(rows);
+  return rows.map((r) => managerRow(r, st));
+});
+
+/** Every shift worked by the owner's managers in a date range: who worked where, and when. */
+route('GET', '/api/owner/manager-attendance', OWNER, ({ user, query }) => {
   const pids = propsFromQuery(user, query);
   const fallback = todayIn(getSettings().timezone);
   const from = DATE.test(query.get('from') || '') ? query.get('from') : addDays(fallback, -6);
   const to = DATE.test(query.get('to') || '') ? query.get('to') : fallback;
   if (from > to) fail(400, '"From" must be before "To"');
-  const shifts = shiftsFor(pids, from, to);
-  const staff = db.prepare(`SELECT s.id, s.name, s.position, s.active, s.hourly_rate, p.name AS property_name FROM staff s JOIN properties p ON p.id=s.property_id
-    WHERE s.property_id IN ${inList(pids)} ORDER BY p.name, s.name`).all(...pids);
-  const agg = new Map(staff.map((s) => [s.id, { ...s, days: new Set(), workedMs: 0, breakMs: 0, breaks: 0, late: 0, lateMinutes: 0, open: 0 }]));
+  const mgr = new Map(db.prepare(`SELECT s.id, s.name, s.position, s.shift_start, s.shift_end, s.split_start, s.split_end, p.name AS property_name, p.timezone FROM staff s
+    JOIN users u ON u.id=s.user_id AND u.role='manager' JOIN properties p ON p.id=s.property_id WHERE s.property_id IN ${inList(pids)}`).all(...pids).map((m) => [m.id, m]));
+  const ids = [...mgr.keys()];
+  const evs = ids.length ? db.prepare(`SELECT staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events
+    WHERE staff_id IN ${inList(ids)} AND local_date>=? AND local_date<=? ORDER BY at, id`).all(...ids, from, addDays(to, 1)) : [];
+  const shifts = buildShifts(evs).filter((x) => x.date >= from && x.date <= to).map((x) => {
+    const m = mgr.get(x.staff_id);
+    return { staff_id: x.staff_id, name: m.name, property_name: m.property_name, timezone: m.timezone, scheduled: `${m.shift_start}-${m.shift_end}${m.split_start ? ` + ${m.split_start}-${m.split_end}` : ''}`,
+      date: x.date, start: new Date(x.start).toISOString(), end: x.end ? new Date(x.end).toISOString() : null, open: x.open, stale: !!x.stale,
+      workedMs: x.workedMs, breakMs: x.liveBreakMs ?? x.breakMs, breaks: x.breaks, late: x.late };
+  }).sort((a, b) => b.start.localeCompare(a.start));
+  const totals = { shifts: shifts.length, hours: round1(shifts.reduce((a, x) => a + x.workedMs, 0) / 3600000), late: shifts.filter((x) => x.late > 0).length,
+    managers: new Set(shifts.map((x) => x.staff_id)).size, open: shifts.filter((x) => x.open).length };
+  return { from, to, shifts, totals };
+});
+
+// ----------------------------------------------- platform home (super admin): owners and their hotels
+route('GET', '/api/platform', ADMIN, ({ user }) => {
+  const owners = db.prepare(`SELECT ${OWNER_COLS} FROM users u WHERE u.role='owner' ORDER BY u.company, u.name`).all();
+  const hotels = db.prepare('SELECT p.id, p.name, p.type, p.city, p.active, p.owner_id, p.created_at FROM properties p ORDER BY p.name').all();
+  const subs = new Map(owners.map((o) => [o.id, ownerSubscription(o.id)]));
+  const month = new Date().toISOString().slice(0, 7);
+  const au = auditScope(user);
+  const due = invoiceRows("i.status='due'", []);
+  return {
+    totals: {
+      owners: owners.length, activeOwners: owners.filter((o) => o.active).length,
+      hotels: hotels.length, activeHotels: hotels.filter((h) => h.active).length, unowned: hotels.filter((h) => !h.owner_id).length,
+      newHotelsThisMonth: hotels.filter((h) => String(h.created_at).startsWith(month)).length,
+      mrr: money([...subs.values()].filter((x) => x.billed).reduce((a, x) => a + x.monthly, 0)),
+      trials: [...subs.values()].filter((x) => x.status === 'trial').length, pastDue: [...subs.values()].filter((x) => x.status === 'past_due').length,
+      outstanding: money(due.reduce((a, i) => a + i.amount, 0)), overdueInvoices: due.filter((i) => i.overdue).length,
+      collectedThisMonth: money(db.prepare("SELECT COALESCE(SUM(amount),0) AS s FROM owner_invoices WHERE status='paid' AND paid_on LIKE ?").get(`${month}%`).s),
+      ownersWith2fa: owners.filter((o) => o.active && o.totp_enabled).length,
+      ownerSignIns24h: db.prepare("SELECT COUNT(*) AS c FROM audit a JOIN users u ON u.id=a.user_id WHERE u.role='owner' AND a.action='auth.login' AND a.at>=?").get(new Date(Date.now() - 864e5).toISOString()).c,
+    },
+    owners: owners.map((o) => {
+      const mine = hotels.filter((h) => h.owner_id === o.id);
+      const sub = subs.get(o.id);
+      return { ...o, hotels: mine.length, active_hotels: mine.filter((h) => h.active).length, hotel_names: mine.map((h) => h.name),
+        plan_name: sub.plan_name ?? null, subscription_status: sub.status, monthly: sub.billed ? sub.monthly : 0,
+        outstanding: money(due.filter((i) => i.owner_id === o.id).reduce((a, i) => a + i.amount, 0)) };
+    }),
+    revenue: revenueByMonth(),
+    unowned: hotels.filter((h) => !h.owner_id).map(({ id, name, city }) => ({ id, name, city })),
+    activity: db.prepare(`SELECT a.id, a.action, a.details, a.at, u.name AS user_name, u.role FROM audit a LEFT JOIN users u ON u.id=a.user_id
+      WHERE a.action NOT IN ('auth.logout','auth.password_ok_2fa_pending') AND ${au.sql} ORDER BY a.id DESC LIMIT 12`).all(...au.args),
+    notifications: platformNotifications(user),
+  };
+});
+
+// ============================================================ REPORTS
+route('GET', '/api/reports', MANAGER, ({ user, query }) => {
+  needPerm(user, 'reports_view', 'reports');
+  const pids = propsFromQuery(user, query);
+  const p = db.prepare('SELECT id, name, timezone, owner_id FROM properties WHERE id=?').get(pids[0]);
+  const rules = getRules(p.owner_id);
+  const today = todayIn(p.timezone);
+  const from = DATE.test(query.get('from') || '') ? query.get('from') : addDays(today, -6);
+  const to = DATE.test(query.get('to') || '') ? query.get('to') : today;
+  if (from > to) fail(400, '"From" must be before "To"');
+  if ((Date.parse(to) - Date.parse(from)) / 864e5 > 366) fail(400, 'Choose at most one year');
+  const evs = db.prepare(`SELECT id, staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events
+    WHERE property_id IN ${inList(pids)} AND local_date>=? AND local_date<=? ORDER BY at, id`).all(...pids, from, addDays(to, 1));
+  const shifts = buildShifts(evs).filter((s) => s.date >= from && s.date <= to);
+  // everyone at this hotel, plus people shared from another hotel who worked here in the range
+  const staff = db.prepare(`SELECT s.id, s.name, s.position, s.active, s.employment_status, s.hourly_rate, s.shift_start, s.shift_end, s.split_start, s.split_end,
+      s.work_days, s.hire_date, s.created_at, s.property_id, d.name AS department, p.name AS property_name, NULL AS assigned_from
+    FROM staff s JOIN properties p ON p.id=s.property_id LEFT JOIN departments d ON d.id=s.department_id WHERE s.property_id IN ${inList(pids)}
+    UNION ALL
+    SELECT s.id, s.name, COALESCE(NULLIF(a.position,''), s.position), s.active, s.employment_status, s.hourly_rate, s.shift_start, s.shift_end, s.split_start, s.split_end,
+      s.work_days, s.hire_date, s.created_at, a.property_id, d.name, p.name, hp.name
+    FROM staff_assignments a JOIN staff s ON s.id=a.staff_id JOIN properties p ON p.id=a.property_id JOIN properties hp ON hp.id=s.property_id
+    LEFT JOIN departments d ON d.id=a.department_id WHERE a.property_id IN ${inList(pids)} AND s.property_id NOT IN ${inList(pids)}
+      AND (a.active=1 OR EXISTS (SELECT 1 FROM events e WHERE e.staff_id=s.id AND e.property_id=a.property_id AND e.local_date>=? AND e.local_date<=?))
+    ORDER BY 2`).all(...pids, ...pids, ...pids, from, to);
+  const ids = staff.map((s) => s.id);
+  const leave = leaveMap(ids, from, to);
+  const dates = []; for (let d = from; d <= to; d = addDays(d, 1)) dates.push(d);
+  const overtimeMs = rules.overtime_hours * 3600000;
+  const H = (ms) => round1(ms / 3600000);
+
+  const agg = new Map(staff.map((s) => [s.id, { ...s, days: new Set(), shifts: 0, elapsedMs: 0, workedMs: 0, breakMs: 0, paidBreakMs: 0, deductedBreakMs: 0,
+    paidMs: 0, overtimeMs: 0, breaks: 0, late: 0, lateMinutes: 0, early: 0, earlyMinutes: 0, open: 0, absences: 0, leaveDays: 0, scheduledDays: 0 }]));
+  const breakAgg = new Map(BREAK_REASONS.map((r) => [r, { reason: r, count: 0, minutes: 0, over: 0, overMinutes: 0, paid: rules.paid_breaks.includes(r), allowed: rules.break_limits[r] ?? 15 }]));
+  const perDay = new Map(dates.map((d) => [d, { date: d, scheduled: 0, present: new Set(), onLeave: 0, absent: 0, hoursMs: 0, late: 0 }]));
   for (const sh of shifts) {
     const a = agg.get(sh.staff_id); if (!a) continue;
-    a.days.add(sh.date); a.workedMs += sh.workedMs; a.breakMs += sh.liveBreakMs ?? sh.breakMs; a.breaks += sh.breaks;
+    const end = sh.end ?? Date.now();
+    const elapsed = Math.max(0, end - sh.start);
+    let paidBreak = 0;
+    for (const b of sh.breakList) {
+      const ba = breakAgg.get(b.reason) || breakAgg.get('Other');
+      const min = Math.round(b.ms / 60000);
+      ba.count++; ba.minutes += min;
+      if (min > ba.allowed) { ba.over++; ba.overMinutes += min - ba.allowed; }
+      if (rules.paid_breaks.includes(b.reason)) paidBreak += b.ms;
+    }
+    const breakMs = sh.liveBreakMs ?? sh.breakMs;
+    const paid = Math.max(0, elapsed - (breakMs - paidBreak));
+    a.days.add(sh.date); a.shifts++; a.elapsedMs += elapsed; a.workedMs += sh.workedMs; a.breakMs += breakMs; a.breaks += sh.breaks;
+    a.paidBreakMs += paidBreak; a.deductedBreakMs += breakMs - paidBreak; a.paidMs += paid; a.overtimeMs += Math.max(0, paid - overtimeMs);
     if (sh.late > 0) { a.late++; a.lateMinutes += sh.late; }
     if (sh.open) a.open++;
+    // left before the scheduled end of the shift part they checked in for (beyond the grace period)
+    if (sh.outAt && !a.assigned_from) {
+      const inst = nearestInstance(a, sh.start, p.timezone);
+      const early = Math.round((inst.end - sh.outAt) / 60000);
+      if (early > rules.grace_minutes && early < 12 * 60) { a.early++; a.earlyMinutes += early; }
+    }
+    const day = perDay.get(sh.date);
+    if (day) { day.present.add(sh.staff_id); day.hoursMs += sh.workedMs; if (sh.late > 0) day.late++; }
   }
-  const rows = [...agg.values()].filter((a) => a.active || a.days.size).map(({ days, ...a }) => {
-    const r = { ...a, days: days.size, hours: round1(a.workedMs / 3600000), breakHours: round1(a.breakMs / 3600000) };
-    if (isAdminUser(user)) r.cost = money((a.workedMs / 3600000) * (a.hourly_rate || 0));
+  // scheduled days, leave and absences (people shared from another hotel follow their home hotel's schedule, so they are left out here)
+  for (const a of agg.values()) {
+    if (a.assigned_from || !a.active) continue;
+    const start = [a.hire_date, String(a.created_at).slice(0, 10)].filter(Boolean).sort()[0] || from;
+    for (const d of dates) {
+      if (d < start || d > today || !worksOn(a, d)) continue;
+      const l = leave.get(`${a.id}|${d}`);
+      const day = perDay.get(d);
+      if (l?.status === 'approved') { a.leaveDays++; day.onLeave++; continue; }
+      a.scheduledDays++; day.scheduled++;
+      if (!a.days.has(d) && d < today) { a.absences++; day.absent++; }
+    }
+  }
+  const rows = [...agg.values()].filter((a) => a.active || a.days.size).map(({ days, created_at, work_days, hire_date, shift_start, shift_end, split_start, split_end, property_id, ...a }) => {
+    const r = { ...a, days: days.size, hours: H(a.workedMs), elapsedHours: H(a.elapsedMs), breakHours: H(a.breakMs), paidBreakHours: H(a.paidBreakMs),
+      deductedBreakHours: H(a.deductedBreakMs), paidHours: H(a.paidMs), overtimeHours: H(a.overtimeMs),
+      schedule: `${shift_start}-${shift_end}${split_start ? ` + ${split_start}-${split_end}` : ''}` };
     return stripPay(user, r);
   });
-  return { from, to, rows };
+  const byDept = new Map();
+  for (const r of rows) {
+    const k = r.department || 'No department';
+    const d = byDept.get(k) || { department: k, people: 0, days: 0, hours: 0, paidHours: 0, overtimeHours: 0, breakHours: 0, late: 0, early: 0, absences: 0, leaveDays: 0 };
+    d.people++; for (const f of ['days', 'hours', 'paidHours', 'overtimeHours', 'breakHours', 'late', 'early', 'absences', 'leaveDays']) d[f] = round1(d[f] + r[f]);
+    byDept.set(k, d);
+  }
+  const leaveRowsInRange = leaveRows(`l.property_id IN ${inList(pids)} AND l.status IN ('approved','pending') AND l.start_date<=? AND l.end_date>=?`, [...pids, to, from])
+    .map((l) => ({ id: l.id, staff_name: l.staff_name, department: l.department, type: l.type, start_date: l.start_date, end_date: l.end_date, status: l.status, reason: l.reason,
+      days: Math.round((Date.parse(l.end_date < to ? l.end_date : to) - Date.parse(l.start_date > from ? l.start_date : from)) / 864e5) + 1 }));
+  const totals = rows.reduce((t, r) => { for (const f of ['hours', 'paidHours', 'overtimeHours', 'breakHours', 'paidBreakHours', 'deductedBreakHours', 'late', 'early', 'absences', 'leaveDays']) t[f] = round1((t[f] || 0) + r[f]); return t; }, { people: rows.length });
+  return {
+    from, to, property: { id: p.id, name: p.name, timezone: p.timezone },
+    rules: { overtime_hours: rules.overtime_hours, grace_minutes: rules.grace_minutes, paid_breaks: rules.paid_breaks, break_limits: rules.break_limits },
+    totals, rows,
+    departments: [...byDept.values()].sort((a, b) => a.department.localeCompare(b.department)),
+    daysList: [...perDay.values()].map((d) => ({ date: d.date, scheduled: d.scheduled, present: d.present.size, onLeave: d.onLeave, absent: d.absent, late: d.late, hours: H(d.hoursMs),
+      coverage: d.scheduled ? Math.round((Math.min(d.present.size, d.scheduled) / d.scheduled) * 100) : null })),
+    breaks: [...breakAgg.values()],
+    leave: leaveRowsInRange,
+  };
 });
 
 // ======================================================= ANNOUNCEMENTS
-route('GET', '/api/announcements', MGMT, ({ user, query }) => announcementsFor(user, query.get('all') === '1'));
-route('POST', '/api/announcements', ADMIN, ({ user, body, ip }) => {
+route('GET', '/api/announcements', ['superadmin', 'owner', 'manager'], ({ user, query }) => announcementsFor(user, query.get('all') === '1'));
+route('POST', '/api/announcements', MULTI, ({ user, body, ip }) => {
   const title = need(str(body.title, 120), 'Title');
   const text = str(body.body, 1000);
-  const ids = [...new Set((Array.isArray(body.property_ids) ? body.property_ids : []).map(Number).filter(Boolean))];
-  ids.forEach((pid) => assertProperty(user, pid));
-  if (body.audience === 'selected' && !ids.length) fail(400, 'Choose at least one property, or send it to all properties');
-  const targets = body.audience === 'selected' ? ids.join(',') : '';
+  const chosen = [...new Set((Array.isArray(body.target_ids) ? body.target_ids : []).map(Number).filter(Boolean))];
+  const selected = body.audience === 'selected';
+  if (selected && !chosen.length) fail(400, isAdminUser(user) ? 'Choose at least one owner, or send it to all owners' : 'Choose at least one hotel, or send it to all your hotels');
+  let targets; let audience; let label;
+  if (isAdminUser(user)) {
+    // super admin -> owners
+    for (const id of chosen) if (!db.prepare("SELECT 1 FROM users WHERE id=? AND role='owner'").get(id)) fail(400, 'Choose owners from the list');
+    audience = 'owners'; targets = selected ? chosen.join(',') : ''; label = selected ? `${chosen.length} owner${chosen.length > 1 ? 's' : ''}` : 'all owners';
+  } else {
+    // owner -> the managers of their hotels
+    chosen.forEach((pid) => assertProperty(user, pid));
+    const ids = selected ? chosen : scopeIds(user);
+    if (!ids.length) fail(400, 'You have no hotels yet');
+    audience = 'managers'; targets = ids.join(','); label = `managers at ${ids.length} hotel${ids.length > 1 ? 's' : ''}`;
+  }
   const priority = body.priority === 'high' ? 'high' : 'normal';
-  const id = Number(db.prepare('INSERT INTO announcements (title, body, property_id, targets, priority, created_by, created_at) VALUES (?,?,?,?,?,?,?)')
-    .run(title, text, null, targets, priority, user.id, new Date().toISOString()).lastInsertRowid);
-  audit(user.id, 'announcement.posted', `#${id} ${title} -> ${targets ? `${ids.length} propert${ids.length > 1 ? 'ies' : 'y'}` : 'all properties'}`, ip);
+  const id = Number(db.prepare('INSERT INTO announcements (title, body, property_id, targets, audience, priority, created_by, created_at) VALUES (?,?,NULL,?,?,?,?,?)')
+    .run(title, text, targets, audience, priority, user.id, new Date().toISOString()).lastInsertRowid);
+  audit(user.id, 'announcement.posted', `#${id} ${title} -> ${label}`, ip);
   return { id };
 });
-route('PUT', '/api/announcements/:id', ADMIN, ({ user, body, params, ip }) => {
-  const a = db.prepare('SELECT * FROM announcements WHERE id=?').get(params.id) || fail(404, 'Announcement not found');
+/** Only the person who sent an announcement can archive or delete it. */
+function announcementInScope(user, id) {
+  const a = db.prepare('SELECT * FROM announcements WHERE id=?').get(id) || fail(404, 'Announcement not found');
+  if (a.created_by !== user.id && !(isAdminUser(user) && a.audience === 'owners')) fail(403, 'You can only change announcements you sent');
+  return a;
+}
+route('PUT', '/api/announcements/:id', MULTI, ({ user, body, params, ip }) => {
+  const a = announcementInScope(user, params.id);
   db.prepare('UPDATE announcements SET active=? WHERE id=?').run(asBool(body.active), a.id);
   audit(user.id, body.active ? 'announcement.restored' : 'announcement.archived', `#${a.id} ${a.title}`, ip);
   return { ok: true };
 });
-route('DELETE', '/api/announcements/:id', ADMIN, ({ user, params, ip }) => {
-  const a = db.prepare('SELECT * FROM announcements WHERE id=?').get(params.id) || fail(404, 'Announcement not found');
+route('DELETE', '/api/announcements/:id', MULTI, ({ user, params, ip }) => {
+  const a = announcementInScope(user, params.id);
   db.prepare('DELETE FROM announcements WHERE id=?').run(a.id);
   audit(user.id, 'announcement.deleted', `#${a.id} ${a.title}`, ip);
   return { ok: true };
@@ -1312,24 +1881,70 @@ route('DELETE', '/api/announcements/:id', ADMIN, ({ user, params, ip }) => {
 // ================================================================ ADMIN
 const AUDIT_CATEGORIES = {
   security: ["a.action LIKE 'auth.%'", "a.action LIKE 'user.2fa%'", "a.action IN ('user.password_changed','user.password_reset','roles.updated')"],
-  accounts: ["a.action LIKE 'user.%'"],
-  properties: ["a.action LIKE 'property.%'", "a.action LIKE 'department.%'"],
-  attendance: ["a.action LIKE 'punch.%'", "a.action LIKE 'self.%'", "a.action LIKE 'event.%'", "a.action LIKE 'break.%'", "a.action LIKE 'leave.%'", "a.action LIKE 'shift.%'", "a.action LIKE 'staff.%'"],
+  accounts: ["a.action LIKE 'user.%'", "a.action LIKE 'owner.%'"],
+  properties: ["a.action LIKE 'property.%'", "a.action LIKE 'department.%'", "a.action LIKE 'designation.%'"],
+  attendance: ["a.action LIKE 'punch.%'", "a.action LIKE 'self.%'", "a.action LIKE 'event.%'", "a.action LIKE 'break.%'", "a.action LIKE 'leave.%'", "a.action LIKE 'shift.%'", "a.action LIKE 'staff.%'", "a.action LIKE 'correction.%'"],
   billing: ["a.action LIKE 'billing.%'"],
   system: ["a.action LIKE 'system.%'", "a.action LIKE 'settings.%'", "a.action LIKE 'announcement.%'", "a.action LIKE 'roles.%'"],
+  hotels: ["a.action LIKE 'property.%'", "a.action LIKE 'announcement.%'", "a.action LIKE 'settings.%'"],
 };
-route('GET', '/api/audit', ADMIN, ({ query }) => {
+route('GET', '/api/audit', ['superadmin', 'owner', 'manager'], ({ user, query }) => {
   const cat = AUDIT_CATEGORIES[query.get('category')];
-  return db.prepare(`SELECT a.id, a.action, a.details, a.ip, a.at, u.name AS user_name, u.username, u.role
-    FROM audit a LEFT JOIN users u ON u.id=a.user_id ${cat ? `WHERE (${cat.join(' OR ')})` : ''} ORDER BY a.id DESC LIMIT 1000`).all();
+  const au = auditScope(user);
+  // each entry carries the hotel it happened at (SRS 5)
+  return db.prepare(`SELECT a.id, a.action, a.details, a.ip, a.at, a.property_id, p.name AS property_name, u.name AS user_name, u.username, u.role
+    FROM audit a LEFT JOIN users u ON u.id=a.user_id LEFT JOIN properties p ON p.id=a.property_id
+    WHERE ${au.sql} ${cat ? `AND (${cat.join(' OR ')})` : ''} ORDER BY a.id DESC LIMIT 1000`).all(...au.args);
 });
 
 
 // ============================================================ ANALYTICS (owner)
-route('GET', '/api/analytics', ADMIN, ({ query }) => {
+/** Billed and collected per month over the last 6 months, from owners' invoices. */
+function revenueByMonth() {
+  const now = new Date();
+  return Array.from({ length: 6 }, (_, i) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5 + i, 1)).toISOString().slice(0, 7)).map((m) => ({
+    month: m,
+    billed: money(db.prepare("SELECT COALESCE(SUM(amount),0) AS s FROM owner_invoices WHERE status<>'void' AND period_start LIKE ?").get(`${m}%`).s),
+    collected: money(db.prepare("SELECT COALESCE(SUM(amount),0) AS s FROM owner_invoices WHERE status='paid' AND paid_on LIKE ?").get(`${m}%`).s),
+  }));
+}
+/** Platform analytics for the super admin: owners, hotels, registrations, subscriptions and sign-ins - no hotel-internal data. */
+function platformAnalytics(user, days) {
+  const now = new Date();
+  const months = Array.from({ length: 12 }, (_, i) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 11 + i, 1)).toISOString().slice(0, 7));
+  const hotelRegs = db.prepare('SELECT substr(created_at,1,7) AS m, COUNT(*) AS c FROM properties GROUP BY m').all();
+  const ownerRegs = db.prepare("SELECT substr(created_at,1,7) AS m, COUNT(*) AS c FROM users WHERE role='owner' GROUP BY m").all();
+  const pick = (rows, m) => rows.find((r) => r.m === m)?.c || 0;
+  const owners = db.prepare(`SELECT u.id, u.name, u.company, u.active, u.last_login, u.totp_enabled,
+      (SELECT COUNT(*) FROM properties p WHERE p.owner_id=u.id) AS hotels,
+      (SELECT COUNT(*) FROM properties p WHERE p.owner_id=u.id AND p.active=1) AS active_hotels,
+      (SELECT COUNT(*) FROM users m WHERE m.role='manager' AND m.active=1 AND m.property_id IN (SELECT id FROM properties WHERE owner_id=u.id)) AS managers
+    FROM users u WHERE u.role='owner' ORDER BY hotels DESC, u.company`).all()
+    .map((o) => { const sub = ownerSubscription(o.id); return { ...o, plan_name: sub.plan_name ?? null, subscription_status: sub.status, monthly: sub.billed ? sub.monthly : 0 }; });
+  const since = new Date(Date.now() - days * 864e5).toISOString();
+  const au = auditScope(user);
+  const auditCount = (cond) => db.prepare(`SELECT COUNT(*) AS c FROM audit a WHERE ${cond} AND a.at>=? AND ${au.sql}`).get(since, ...au.args).c;
+  return {
+    days, scope: 'platform',
+    registrations: months.map((m) => ({ month: m, count: pick(hotelRegs, m), owners: pick(ownerRegs, m) })),
+    owners,
+    byType: db.prepare('SELECT type AS label, COUNT(*) AS c FROM properties GROUP BY type ORDER BY c DESC').all(),
+    subscriptions: db.prepare("SELECT COALESCE(s.status,'none') AS label, COUNT(*) AS c FROM users u LEFT JOIN owner_subscriptions s ON s.owner_id=u.id WHERE u.role='owner' GROUP BY label ORDER BY c DESC").all(),
+    revenue: revenueByMonth(),
+    usage: {
+      ownerSignIns: auditCount("a.action='auth.login' AND a.user_id IN (SELECT id FROM users WHERE role='owner')"),
+      failedSignIns: auditCount("a.action IN ('auth.login_failed','auth.2fa_failed')"),
+      hotelsRegistered: db.prepare('SELECT COUNT(*) AS c FROM properties WHERE created_at>=?').get(since).c,
+      ownersCreated: db.prepare("SELECT COUNT(*) AS c FROM users WHERE role='owner' AND created_at>=?").get(since).c,
+    },
+  };
+}
+route('GET', '/api/analytics', MULTI, ({ user, query }) => {
   const days = [7, 30, 90].includes(Number(query.get('days'))) ? Number(query.get('days')) : 30;
-  const props = db.prepare('SELECT id, name, type, city, timezone, active, created_at FROM properties ORDER BY name').all();
-  const rates = new Map(db.prepare('SELECT id, hourly_rate FROM staff').all().map((r) => [r.id, r.hourly_rate || 0]));
+  if (isAdminUser(user)) return platformAnalytics(user, days);
+  const ids = scopeIds(user); const inScope = inList(ids);
+  const au = auditScope(user);
+  const props = db.prepare(`SELECT id, name, type, city, timezone, active, created_at FROM properties WHERE id IN ${inScope} ORDER BY name`).all(...ids);
   const perProperty = props.map((p) => {
     const to = todayIn(p.timezone); const from = addDays(to, -(days - 1));
     const sh = shiftsFor([p.id], from, to);
@@ -1339,77 +1954,73 @@ route('GET', '/api/analytics', ADMIN, ({ query }) => {
     return { id: p.id, name: p.name, type: p.type, city: p.city, active: p.active, staff,
       shifts: sh.length, hours: round1(hours), avgPerStaff: staff ? round1(hours / staff) : 0,
       lateRate: sh.length ? Math.round((late / sh.length) * 100) : null, late,
-      labor: money(sh.reduce((a, x) => a + (x.workedMs / 3600000) * (rates.get(x.staff_id) || 0), 0)),
       leaveDays: db.prepare(`SELECT COALESCE(SUM(julianday(MIN(end_date, ?)) - julianday(MAX(start_date, ?)) + 1), 0) AS d FROM leave_requests
         WHERE property_id=? AND status='approved' AND start_date<=? AND end_date>=?`).get(to, from, p.id, to, from).d };
   });
   // property registrations per month, last 12 months
   const now = new Date();
   const months = Array.from({ length: 12 }, (_, i) => { const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 11 + i, 1)); return d.toISOString().slice(0, 7); });
-  const regs = new Map(db.prepare("SELECT substr(created_at,1,7) AS m, COUNT(*) AS c FROM properties GROUP BY m").all().map((r) => [r.m, r.c]));
+  const regs = new Map(db.prepare(`SELECT substr(created_at,1,7) AS m, COUNT(*) AS c FROM properties WHERE id IN ${inScope} GROUP BY m`).all(...ids).map((r) => [r.m, r.c]));
   const registrations = months.map((m) => ({ month: m, count: regs.get(m) || 0 }));
-  const byPosition = db.prepare(`SELECT COALESCE(NULLIF(position,''),'Unassigned') AS label, COUNT(*) AS c FROM staff WHERE active=1 GROUP BY label ORDER BY c DESC`).all();
+  const byPosition = db.prepare(`SELECT COALESCE(NULLIF(position,''),'Unassigned') AS label, COUNT(*) AS c FROM staff WHERE active=1 AND property_id IN ${inScope} GROUP BY label ORDER BY c DESC`).all(...ids);
   const byDepartment = db.prepare(`SELECT COALESCE(d.name,'No department') AS label, COUNT(*) AS c FROM staff s LEFT JOIN departments d ON d.id=s.department_id
-    WHERE s.active=1 GROUP BY label ORDER BY c DESC`).all();
+    WHERE s.active=1 AND s.property_id IN ${inScope} GROUP BY label ORDER BY c DESC`).all(...ids);
   const since = new Date(Date.now() - days * 864e5).toISOString();
+  const auditCount = (cond) => db.prepare(`SELECT COUNT(*) AS c FROM audit a WHERE ${cond} AND a.at>=? AND ${au.sql}`).get(since, ...au.args).c;
+  const ua = auditScope(user, 'u.id');
   const usage = {
-    signIns: db.prepare("SELECT COUNT(*) AS c FROM audit WHERE action='auth.login' AND at>=?").get(since).c,
-    failedSignIns: db.prepare("SELECT COUNT(*) AS c FROM audit WHERE action IN ('auth.login_failed','auth.2fa_failed') AND at>=?").get(since).c,
-    punches: db.prepare('SELECT COUNT(*) AS c FROM events WHERE at>=?').get(since).c,
-    selfPunches: db.prepare("SELECT COUNT(*) AS c FROM audit WHERE action LIKE 'self.%' AND at>=?").get(since).c,
-    corrections: db.prepare("SELECT COUNT(*) AS c FROM audit WHERE action='event.corrected' AND at>=?").get(since).c,
-    leaveApplications: db.prepare('SELECT COUNT(*) AS c FROM leave_requests WHERE created_at>=?').get(since).c,
-    accounts: Object.fromEntries(db.prepare('SELECT role, COUNT(*) AS c FROM users WHERE active=1 GROUP BY role').all().map((r) => [r.role, r.c])),
-    twoFactor: db.prepare("SELECT COUNT(*) AS c FROM users WHERE active=1 AND totp_enabled=1 AND role<>'employee'").get().c,
+    signIns: auditCount("a.action='auth.login'"),
+    failedSignIns: auditCount("a.action IN ('auth.login_failed','auth.2fa_failed')"),
+    punches: db.prepare(`SELECT COUNT(*) AS c FROM events WHERE at>=? AND property_id IN ${inScope}`).get(since, ...ids).c,
+    corrections: auditCount("a.action IN ('event.corrected','correction.approved')"),
+    leaveApplications: db.prepare(`SELECT COUNT(*) AS c FROM leave_requests WHERE created_at>=? AND property_id IN ${inScope}`).get(since, ...ids).c,
+    accounts: Object.fromEntries(db.prepare(`SELECT u.role, COUNT(*) AS c FROM users u WHERE u.active=1 AND ${ua.sql} GROUP BY u.role`).all(...ua.args).map((r) => [r.role, r.c])),
+    twoFactor: db.prepare(`SELECT COUNT(*) AS c FROM users u WHERE u.active=1 AND u.totp_enabled=1 AND ${ua.sql}`).get(...ua.args).c,
   };
   return { days, perProperty, registrations, byPosition, byDepartment, usage };
 });
 
 // ===================================================== ROLES & PERMISSIONS (owner)
 const ROLE_INFO = [
-  { key: 'superadmin', name: 'Super Admin', scope: 'Controls the platform and registered properties',
-    does: ['Registers properties and turns them on or off', 'Creates manager accounts and assigns their property', 'Sets platform rules, security policies and permissions', 'Sees every property, pay rates, billing and system health'] },
-  { key: 'manager', name: 'Hotel Manager', scope: 'Controls all daily operations within their assigned hotel',
-    does: ['Attendance: check-ins, breaks and check-outs', 'Shifts and the weekly roster', 'Break requests and leave applications', 'Departments and staff records'] },
-  { key: 'employee', name: 'Employee', scope: 'Uses the system for their own attendance',
-    does: ['Sees their check-ins and check-outs (recorded by their manager)', 'Sees their shifts', 'Requests breaks', 'Applies for leave'] },
+  { key: 'superadmin', name: 'Super Admin', scope: 'Runs the platform: owners, their subscriptions and the platform itself',
+    does: ['Creates owner accounts and gives each owner their hotels', 'Bills each owner (price per hotel) and records payments', 'Sends announcements to owners and reads what owners did', 'Never sees managers, employees or attendance - they belong to the owner'] },
+  { key: 'owner', name: 'Owner', scope: 'Owns one or more hotels and the managers who run them',
+    does: ['Sees each of their hotels and who manages it', "Creates manager accounts and follows each manager's hours", 'Sets the attendance rules and permissions for their hotels', 'Sends announcements to their managers; reads announcements from the platform'] },
+  { key: 'manager', name: 'Hotel Manager', scope: 'Runs the daily work of one hotel',
+    does: ['Check-ins, breaks and check-outs for the staff', 'Shifts, roster, break reviews and leave', 'Departments, job titles and staff records', "Reads the owner's announcements and the hotel rules"] },
 ];
+/** Read-only for the super admin: what each role does, how many accounts there are, and the default permissions new owners start with. */
 route('GET', '/api/roles', ADMIN, () => {
   const st = getSettings();
-  const counts = Object.fromEntries(db.prepare('SELECT role, COUNT(*) AS c FROM users WHERE active=1 GROUP BY role').all().map((r) => [r.role, r.c]));
+  const counts = Object.fromEntries(db.prepare("SELECT role, COUNT(*) AS c FROM users WHERE active=1 AND role<>'employee' GROUP BY role").all().map((r) => [r.role, r.c]));
   return {
     roles: ROLE_INFO.map((r) => ({ ...r, accounts: counts[r.key] || 0 })),
     permissions: Object.fromEntries(Object.entries(PERMISSIONS).map(([role, list]) => [role, list.map(([key, label, description]) => ({ key, label, description, on: !!st.permissions[role][key] }))])),
+    ownersCustomised: db.prepare("SELECT COUNT(DISTINCT owner_id) AS c FROM owner_settings WHERE key='permissions'").get().c,
   };
 });
-route('PUT', '/api/roles', ADMIN, ({ user, body, ip }) => {
-  const cur = getSettings().permissions;
-  const next = structuredClone(cur);
-  for (const role of Object.keys(PERMISSIONS)) for (const [key] of PERMISSIONS[role]) if (typeof body.permissions?.[role]?.[key] === 'boolean') next[role][key] = body.permissions[role][key];
-  saveSettings({ permissions: next });
-  const changes = Object.keys(next).flatMap((role) => Object.keys(next[role]).filter((k) => next[role][k] !== cur[role][k]).map((k) => `${role}.${k}=${next[role][k] ? 'on' : 'off'}`));
-  audit(user.id, 'roles.updated', changes.join(', ') || 'no changes', ip);
-  return { ok: true, changes: changes.length };
-});
 
-// ================================================ SUBSCRIPTIONS & BILLING (owner)
-// ShiftDesk keeps the billing records; it does not charge cards. Payments are recorded by the owner.
+// ================================================ SUBSCRIPTIONS & BILLING (super admin)
+// Each owner has one subscription. The plan price is per hotel per month: an owner with 3 active hotels on a
+// $99 plan pays $297. ShiftDesk keeps the billing records; it does not charge cards. The super admin records payments.
 const SUB_STATUSES = ['trial', 'active', 'past_due', 'cancelled'];
 route('GET', '/api/billing', ADMIN, () => {
   const today = new Date().toISOString().slice(0, 10);
-  const plans = db.prepare(`SELECT pl.*, (SELECT COUNT(*) FROM subscriptions s WHERE s.plan_id=pl.id AND s.status<>'cancelled') AS properties FROM plans pl ORDER BY price_monthly`).all();
-  const subscriptions = db.prepare(`SELECT p.id AS property_id, p.name AS property_name, p.city, p.active AS property_active, s.id, s.status, s.started_on, s.renews_on, s.notes,
-      pl.id AS plan_id, pl.name AS plan_name, pl.price_monthly, pl.max_staff,
-      (SELECT COUNT(*) FROM staff st WHERE st.property_id=p.id AND st.active=1) AS staff,
-      (SELECT COALESCE(SUM(amount),0) FROM invoices i WHERE i.property_id=p.id AND i.status='due') AS outstanding
-    FROM properties p LEFT JOIN subscriptions s ON s.property_id=p.id LEFT JOIN plans pl ON pl.id=s.plan_id ORDER BY p.name`).all();
-  const invoices = db.prepare(`SELECT i.*, p.name AS property_name FROM invoices i JOIN properties p ON p.id=i.property_id ORDER BY i.issued_on DESC, i.id DESC LIMIT 500`).all()
-    .map((i) => ({ ...i, overdue: i.status === 'due' && i.due_on < today }));
-  const live = subscriptions.filter((x) => ['active', 'past_due'].includes(x.status));
+  const plans = db.prepare(`SELECT pl.*, (SELECT COUNT(*) FROM owner_subscriptions s WHERE s.plan_id=pl.id AND s.status<>'cancelled') AS owners FROM plans pl ORDER BY price_monthly`).all();
+  const invoices = invoiceRows('1=1', []);
+  const owners = db.prepare("SELECT id, name, company, email, active FROM users WHERE role='owner' ORDER BY company, name").all().map((o) => {
+    const sub = ownerSubscription(o.id);
+    return { owner_id: o.id, owner_name: o.name, company: o.company, email: o.email, owner_active: o.active,
+      plan_id: sub.plan_id ?? null, plan_name: sub.plan_name ?? null, price_per_hotel: sub.price_per_hotel ?? 0, hotels: sub.hotels,
+      monthly: sub.monthly, billed: !!sub.billed, status: sub.status, started_on: sub.started_on ?? null, renews_on: sub.renews_on ?? null, notes: sub.notes ?? '',
+      outstanding: money(invoices.filter((i) => i.owner_id === o.id && i.status === 'due').reduce((a, i) => a + i.amount, 0)),
+      overdue: invoices.some((i) => i.owner_id === o.id && i.overdue) };
+  });
   const month = today.slice(0, 7);
-  return { today, plans, subscriptions, invoices,
-    totals: { mrr: money(live.reduce((a, x) => a + (x.price_monthly || 0), 0)), active: subscriptions.filter((x) => x.status === 'active').length,
-      trial: subscriptions.filter((x) => x.status === 'trial').length, pastDue: subscriptions.filter((x) => x.status === 'past_due').length,
+  return { today, plans, subscriptions: owners, invoices, revenue: revenueByMonth(),
+    totals: { mrr: money(owners.filter((x) => x.billed).reduce((a, x) => a + x.monthly, 0)), active: owners.filter((x) => x.status === 'active').length,
+      trial: owners.filter((x) => x.status === 'trial').length, pastDue: owners.filter((x) => x.status === 'past_due').length,
+      billedHotels: owners.filter((x) => x.billed).reduce((a, x) => a + x.hotels, 0),
       outstanding: money(invoices.filter((i) => i.status === 'due').reduce((a, i) => a + i.amount, 0)),
       overdue: money(invoices.filter((i) => i.overdue).reduce((a, i) => a + i.amount, 0)), overdueCount: invoices.filter((i) => i.overdue).length,
       paidThisMonth: money(invoices.filter((i) => i.status === 'paid' && (i.paid_on || '').startsWith(month)).reduce((a, i) => a + i.amount, 0)) } };
@@ -1417,52 +2028,51 @@ route('GET', '/api/billing', ADMIN, () => {
 route('PUT', '/api/billing/plans/:id', ADMIN, ({ user, body, params, ip }) => {
   const pl = db.prepare('SELECT * FROM plans WHERE id=?').get(params.id) || fail(404, 'Plan not found');
   const price = Number(body.price_monthly);
-  if (!Number.isFinite(price) || price < 0 || price > 100000) fail(400, 'Enter a monthly price');
+  if (!Number.isFinite(price) || price < 0 || price > 100000) fail(400, 'Enter a price per hotel per month');
   const max = body.max_staff === '' || body.max_staff == null ? null : Number(body.max_staff);
   if (max !== null && (!Number.isInteger(max) || max < 1 || max > 100000)) fail(400, 'Staff limit must be a whole number, or empty for unlimited');
   db.prepare('UPDATE plans SET price_monthly=?, max_staff=?, description=? WHERE id=?').run(money(price), max, str(body.description, 200), pl.id);
-  audit(user.id, 'billing.plan_updated', `${pl.name}: $${money(price)}/mo, staff limit ${max ?? 'unlimited'}`, ip);
+  audit(user.id, 'billing.plan_updated', `${pl.name}: $${money(price)} per hotel/mo, staff limit ${max ?? 'unlimited'}`, ip);
   return { ok: true };
 });
-route('PUT', '/api/billing/subscriptions/:id', ADMIN, ({ user, body, params, ip }) => {
-  const pid = params.id; // property id
-  assertProperty(user, pid);
+route('PUT', '/api/billing/owners/:id', ADMIN, ({ user, body, params, ip }) => {
+  const o = db.prepare("SELECT id, name, company FROM users WHERE id=? AND role='owner'").get(params.id) || fail(404, 'Owner not found');
   const plan = db.prepare('SELECT * FROM plans WHERE id=?').get(Number(body.plan_id)) || fail(400, 'Choose a plan');
   const status = SUB_STATUSES.includes(body.status) ? body.status : fail(400, 'Choose a status');
   const renews = body.renews_on ? (DATE.test(body.renews_on) ? body.renews_on : fail(400, 'Invalid renewal date')) : null;
   const now = new Date().toISOString();
-  db.prepare(`INSERT INTO subscriptions (property_id, plan_id, status, started_on, renews_on, notes, updated_at) VALUES (?,?,?,?,?,?,?)
-    ON CONFLICT(property_id) DO UPDATE SET plan_id=excluded.plan_id, status=excluded.status, renews_on=excluded.renews_on, notes=excluded.notes, updated_at=excluded.updated_at`)
-    .run(pid, plan.id, status, now.slice(0, 10), renews, str(body.notes, 300), now);
-  const pname = db.prepare('SELECT name FROM properties WHERE id=?').get(pid).name;
-  audit(user.id, 'billing.subscription_updated', `${pname}: ${plan.name}, ${status}${renews ? `, renews ${renews}` : ''}`, ip);
+  db.prepare(`INSERT INTO owner_subscriptions (owner_id, plan_id, status, started_on, renews_on, notes, updated_at) VALUES (?,?,?,?,?,?,?)
+    ON CONFLICT(owner_id) DO UPDATE SET plan_id=excluded.plan_id, status=excluded.status, renews_on=excluded.renews_on, notes=excluded.notes, updated_at=excluded.updated_at`)
+    .run(o.id, plan.id, status, now.slice(0, 10), renews, str(body.notes, 300), now);
+  audit(user.id, 'billing.subscription_updated', `${o.name} (${o.company}): ${plan.name}, ${status}${renews ? `, renews ${renews}` : ''}`, ip);
   return { ok: true };
 });
-/** Creates this month's invoice for every active or past-due subscription that doesn't have one yet. */
+/** Creates this month's invoice for every active or past-due owner that doesn't have one yet: price per hotel x active hotels. */
 route('POST', '/api/billing/invoices/generate', ADMIN, ({ user, ip }) => {
   const today = new Date().toISOString().slice(0, 10);
   const [y, m] = today.split('-').map(Number);
   const start = `${today.slice(0, 7)}-01`;
   const end = new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10);
-  const subs = db.prepare(`SELECT s.property_id, pl.name, pl.price_monthly FROM subscriptions s JOIN plans pl ON pl.id=s.plan_id
-    WHERE s.status IN ('active','past_due') AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.property_id=s.property_id AND i.period_start=? AND i.status<>'void')`).all(start);
-  let n = db.prepare("SELECT COUNT(*) AS c FROM invoices WHERE number LIKE ?").get(`INV-${y}-%`).c;
-  const ins = db.prepare(`INSERT INTO invoices (number, property_id, plan_name, period_start, period_end, amount, status, issued_on, due_on, created_at)
-    VALUES (?,?,?,?,?,?,'due',?,?,?)`);
-  tx(() => { for (const x of subs) ins.run(`INV-${y}-${String(++n).padStart(4, '0')}`, x.property_id, x.name, start, end, x.price_monthly, today, addDays(today, 15), new Date().toISOString()); });
+  const subs = db.prepare(`SELECT s.owner_id FROM owner_subscriptions s
+    WHERE s.status IN ('active','past_due') AND NOT EXISTS (SELECT 1 FROM owner_invoices i WHERE i.owner_id=s.owner_id AND i.period_start=? AND i.status<>'void')`).all(start)
+    .map((x) => ({ owner_id: x.owner_id, ...ownerSubscription(x.owner_id) })).filter((x) => x.hotels > 0);
+  let n = db.prepare('SELECT COUNT(*) AS c FROM owner_invoices WHERE number LIKE ?').get(`INV-${y}-%`).c;
+  const ins = db.prepare(`INSERT INTO owner_invoices (number, owner_id, plan_name, hotels, price_per_hotel, period_start, period_end, amount, status, issued_on, due_on, created_at)
+    VALUES (?,?,?,?,?,?,?,?,'due',?,?,?)`);
+  tx(() => { for (const x of subs) ins.run(`INV-${y}-${String(++n).padStart(4, '0')}`, x.owner_id, x.plan_name, x.hotels, x.price_per_hotel, start, end, x.monthly, today, addDays(today, 15), new Date().toISOString()); });
   audit(user.id, 'billing.invoices_generated', `${subs.length} invoice(s) for ${today.slice(0, 7)}`, ip);
   return { created: subs.length };
 });
 route('POST', '/api/billing/invoices/:id', ADMIN, ({ user, body, params, ip }) => {
-  const inv = db.prepare('SELECT * FROM invoices WHERE id=?').get(params.id) || fail(404, 'Invoice not found');
+  const inv = db.prepare('SELECT * FROM owner_invoices WHERE id=?').get(params.id) || fail(404, 'Invoice not found');
   if (body.status === 'paid') {
     if (inv.status !== 'due') fail(409, `This invoice is ${inv.status}`);
     const paidOn = DATE.test(body.paid_on || '') ? body.paid_on : new Date().toISOString().slice(0, 10);
-    db.prepare("UPDATE invoices SET status='paid', paid_on=?, method=?, reference=? WHERE id=?").run(paidOn, str(body.method, 40), str(body.reference, 80), inv.id);
+    db.prepare("UPDATE owner_invoices SET status='paid', paid_on=?, method=?, reference=? WHERE id=?").run(paidOn, str(body.method, 40), str(body.reference, 80), inv.id);
     audit(user.id, 'billing.invoice_paid', `${inv.number} $${inv.amount} ${str(body.method, 40)}`, ip);
   } else if (body.status === 'void') {
     if (inv.status !== 'due') fail(409, 'Only unpaid invoices can be voided');
-    db.prepare("UPDATE invoices SET status='void' WHERE id=?").run(inv.id);
+    db.prepare("UPDATE owner_invoices SET status='void' WHERE id=?").run(inv.id);
     audit(user.id, 'billing.invoice_void', inv.number, ip);
   } else fail(400, 'Mark the invoice paid or void');
   return { ok: true };
@@ -1501,8 +2111,11 @@ route('GET', '/api/admin/health', ADMIN, () => {
   const t0 = performance.now();
   const check = db.prepare('PRAGMA quick_check').get();
   const checkMs = Math.round((performance.now() - t0) * 10) / 10;
-  const tables = ['properties', 'users', 'staff', 'departments', 'events', 'leave_requests', 'break_requests', 'announcements', 'invoices', 'audit', 'sessions']
-    .map((t) => ({ name: t, rows: db.prepare(`SELECT COUNT(*) AS c FROM ${t}`).get().c }));
+  // platform tables only: what happens inside a hotel (staff, attendance, leave) is the owner's data and is shown as one total
+  const tables = ['properties', 'users', 'announcements', 'owner_subscriptions', 'owner_invoices', 'audit', 'sessions', 'recovery_codes']
+    .map((t) => ({ name: t, rows: db.prepare(`SELECT COUNT(*) AS c FROM ${t}${t === 'users' ? " WHERE role<>'employee'" : ''}`).get().c }));
+  tables.push({ name: 'hotel data (owners)', rows: ['staff', 'departments', 'designations', 'events', 'leave_requests', 'break_reviews', 'correction_requests', 'staff_assignments']
+    .reduce((a, t) => a + db.prepare(`SELECT COUNT(*) AS c FROM ${t}`).get().c, 0) });
   const mem = process.memoryUsage();
   const backups = listBackups();
   const since = new Date(Date.now() - 864e5).toISOString();
@@ -1541,7 +2154,8 @@ route('GET', '/api/admin/backup', ADMIN, ({ user, res, ip }) => {
   fs.createReadStream(dest).pipe(res);
 });
 
-route('GET', '/api/meta', ANY, () => ({ propertyTypes: PROPERTY_TYPES, breakReasons: BREAK_REASONS, noteRequired: NOTE_REQUIRED, leaveTypes: LEAVE_TYPES }));
+route('GET', '/api/meta', ANY, () => ({ propertyTypes: PROPERTY_TYPES, breakReasons: BREAK_REASONS, noteRequired: NOTE_REQUIRED, leaveTypes: LEAVE_TYPES, permissions: PERMISSIONS,
+  reviewBreaks: REVIEW_BREAKS, employmentStatuses: EMPLOYMENT_STATUSES, workingStatuses: WORKING_STATUSES }));
 
 // ================================================================ SERVER
 const SECURITY_HEADERS = {
@@ -1565,7 +2179,7 @@ function send(res, status, obj) {
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let size = 0; const chunks = [];
-    req.on('data', (c) => { size += c.length; if (size > 100_000) { reject(new HttpError(413, 'Request too large')); req.destroy(); } else chunks.push(c); });
+    req.on('data', (c) => { size += c.length; if (size > 400_000) { reject(new HttpError(413, 'Request too large')); req.destroy(); } else chunks.push(c); });
     req.on('end', () => {
       if (!chunks.length) return resolve({});
       try { const v = JSON.parse(Buffer.concat(chunks).toString('utf8')); resolve(v && typeof v === 'object' ? v : {}); }
@@ -1576,7 +2190,7 @@ function readBody(req) {
 }
 
 async function handleApi(req, res, url) {
-  const ip = req.socket.remoteAddress || '';
+  const ip = clientIp(req);
   stats.requests++;
   try {
     const r = routes.find((x) => x.method === req.method && x.re.test(url.pathname));
@@ -1584,7 +2198,11 @@ async function handleApi(req, res, url) {
     if (req.method !== 'GET') {
       if (!String(req.headers['content-type'] || '').startsWith('application/json')) fail(415, 'Expected application/json');
       const origin = req.headers.origin;
-      if (origin && new URL(origin).host !== req.headers.host) fail(403, 'Cross-origin request blocked');
+      if (origin) {
+        let host = null;
+        try { host = new URL(origin).host; } catch { /* "null" or junk: treated as another site */ }
+        if (host !== req.headers.host) fail(403, 'Cross-origin request blocked');
+      }
     }
     const m = r.re.exec(url.pathname);
     const params = Object.fromEntries(r.keys.map((k, i) => [k, Number(m[i + 1])]));
@@ -1592,6 +2210,8 @@ async function handleApi(req, res, url) {
     if (r.roles && !user) fail(401, 'Please sign in');
     if (Array.isArray(r.roles) && !r.roles.includes(user.role)) fail(403, 'Your role does not have access to that');
     if (user && mustSetup2fa(user) && !SETUP_2FA_ALLOWED.has(`${req.method} ${url.pathname}`)) fail(403, 'Set up 2-step verification to continue');
+    // a password set by someone else must be replaced before anything else works (checked here, not just in the browser)
+    if (user && user.must_change_password && !PASSWORD_CHANGE_ALLOWED.has(`${req.method} ${url.pathname}`)) fail(403, 'Choose your own password to continue');
     const body = req.method === 'GET' ? {} : await readBody(req);
     const result = await r.handler({ req, res, url, query: url.searchParams, params, body, user, ip });
     if (!res.headersSent) send(res, 200, result);
@@ -1620,6 +2240,8 @@ function serveStatic(req, res, url) {
 
 http.createServer((req, res) => {
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k, v);
+  // behind HTTPS in production: browsers must always use HTTPS for this site
+  if (SECURE_COOKIE) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   const url = new URL(req.url, 'http://localhost');
   if (url.pathname.startsWith('/api/')) return handleApi(req, res, url);
   serveStatic(req, res, url);
@@ -1627,9 +2249,9 @@ http.createServer((req, res) => {
   console.log(`\n  ShiftDesk is running at http://localhost:${PORT}\n`);
   if (FRESH_INSTALL) {
     console.log('  First start - initial accounts were created:');
-    console.log('    Owner (super admin): alex_admin@shiftdesk / Admin@123');
+    console.log('    Super admin:         alex_admin@shiftdesk / Admin@123');
+    console.log('    Owners:              <firstname>_owner@shiftdesk / Owner@123  (richard_owner, priya_owner, michael_owner)');
     console.log('    Property managers:   <firstname>_manager_<property>@shiftdesk / Manager@123  (e.g. olivia_manager_seasidegrandhotel@shiftdesk)');
-    console.log('    Employees:           <firstname>_employee_<property>@shiftdesk / Employee@123  (e.g. daniel_employee_seasidegrandhotel@shiftdesk)');
     console.log('  Sign in and change these passwords straight away.\n');
   }
   autoBackup();

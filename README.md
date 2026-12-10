@@ -1,12 +1,16 @@
 # ShiftDesk — Workforce Control for Hotels & Motels
 
-ShiftDesk tracks attendance across a group of hotels and motels. It has three roles, each with a clear scope:
+ShiftDesk tracks attendance across hotels and motels. It has three roles. Each role has its own panel, and each level
+only sees the level directly below it:
 
 | Role | Scope |
 |---|---|
-| **Super Admin** (owner) | Controls the platform and the registered properties: properties, managers, all employees, reports, announcements, audit logs, roles & permissions, platform settings, billing and system health. |
-| **Hotel Manager** | Runs daily operations at their own hotel: attendance, shifts, breaks, leave, departments and staff. |
-| **Employee** | Uses ShiftDesk for themselves: their attendance, shifts, break requests and leave applications. A manager records their check-in and check-out. |
+| **Super Admin** | Runs the platform: creates **owners**, sees each owner's hotels, subscription and invoices, bills owners, sends announcements to owners and reads what owners did. **Never sees managers, employees or attendance**: those belong to the owner. |
+| **Owner** | Owns one or more hotels. Sees each hotel and who manages it, follows each manager's hours and attendance, approves corrections to a manager's own times, sees a simple list of employees (names and roles only) and can share an employee with another of their hotels, sets the rules and permissions for their hotels and sends announcements to their managers. No billing and no pay or payroll features. |
+| **Hotel Manager** | Runs daily operations at their own hotel: attendance, shifts, breaks, leave, departments and staff. Reads the owner's announcements and hotel rules, and has their own attendance and audit log. |
+
+**Employees do not sign in.** Their manager records everything for them: check-in and check-out, breaks, shifts and
+leave. (The employee portal was removed on purpose and may come back later; the database still allows the role.)
 
 ## Getting started
 
@@ -15,6 +19,7 @@ Requires **Node.js 22.13+** (it uses Node's built-in SQLite). There are **no npm
 ```bash
 npm start                # http://localhost:3000
 npm run reset-database   # back up the current database to data/backups/, then start from scratch
+npm run restore-database -- data/backups/<file>.db   # put a backup back (the current database is saved first)
 ```
 
 Use a different port with `PORT=4000 npm start` (PowerShell: `$env:PORT=4000; npm start`).
@@ -22,13 +27,13 @@ Use a different port with `PORT=4000 npm start` (PowerShell: `$env:PORT=4000; np
 ### Usernames
 
 Everyone signs in with a **username**, not an email address. ShiftDesk builds it from the person's first name and,
-for managers and employees, their property:
+for managers, their property:
 
 | Role | Username format | Example |
 |---|---|---|
 | Super Admin | `firstname_admin@shiftdesk` | `alex_admin@shiftdesk` |
+| Owner | `firstname_owner@shiftdesk` | `richard_owner@shiftdesk` |
 | Hotel Manager | `firstname_manager_hotelname@shiftdesk` | `olivia_manager_seasidegrandhotel@shiftdesk` |
-| Employee | `firstname_employee_hotelname@shiftdesk` | `chloe_employee_seasidegrandhotel@shiftdesk` |
 
 - If two people at the same property share a first name, the second one gets a number: `olivia2_manager_…`.
 - Usernames update automatically when a person's name or their property's name changes; the new username is shown
@@ -41,30 +46,32 @@ for managers and employees, their property:
 
 ### First sign-in
 
-A new install creates eight US properties, each with a manager, staff, departments, two employee sign-ins and 30 days
-of attendance history, so every screen has data from the first sign-in.
+A new install creates three owners and eight US properties, each with a manager, staff, departments, job titles
+and 30 days of attendance history, so every screen has data from the first sign-in.
 
 | Account | Username | Initial password |
 |---|---|---|
 | Super Admin | `alex_admin@shiftdesk` | `Admin@123` |
+| Owners | `richard_owner@shiftdesk`, `priya_owner@shiftdesk`, `michael_owner@shiftdesk` | `Owner@123` |
 | Hotel Managers | e.g. `olivia_manager_seasidegrandhotel@shiftdesk` | `Manager@123` |
-| Employees | e.g. `chloe_employee_seasidegrandhotel@shiftdesk` | `Employee@123` |
 
 > **Change these passwords straight away.** Until you do, ShiftDesk shows a warning banner, and the owner's
 > dashboard lists every account that still uses its initial password.
 
-| Property | City | Time zone | Manager |
-|---|---|---|---|
-| Seaside Grand Hotel | Miami, FL | Eastern | Olivia Bennett |
-| Liberty Square Hotel | New York, NY | Eastern | James Wilson |
-| Pinewood Motor Inn | Austin, TX | Central | Marcus Reed |
-| Lakeshore Lodge | Chicago, IL | Central | David Thompson |
-| Rocky Ridge Inn | Denver, CO | Mountain | Emily Carter |
-| Desert Bloom Motel | Phoenix, AZ | Arizona (no DST) | Carlos Rivera |
-| Golden Gate Suites | San Francisco, CA | Pacific | Hannah Lee |
-| Palm Coast Motel | San Diego, CA | Pacific | Sophia Martinez |
+| Property | City | Time zone | Owner | Manager |
+|---|---|---|---|---|
+| Seaside Grand Hotel | Miami, FL | Eastern | Richard Hayes (Horizon Hospitality Group) | Olivia Bennett |
+| Liberty Square Hotel | New York, NY | Eastern | Richard Hayes (Horizon Hospitality Group) | James Wilson |
+| Golden Gate Suites | San Francisco, CA | Pacific | Richard Hayes (Horizon Hospitality Group) | Hannah Lee |
+| Pinewood Motor Inn | Austin, TX | Central | Priya Shah (Sunbelt Motels LLC) | Marcus Reed |
+| Desert Bloom Motel | Phoenix, AZ | Arizona (no DST) | Priya Shah (Sunbelt Motels LLC) | Carlos Rivera |
+| Palm Coast Motel | San Diego, CA | Pacific | Priya Shah (Sunbelt Motels LLC) | Sophia Martinez |
+| Lakeshore Lodge | Chicago, IL | Central | Michael Grant (Mountain & Lake Lodging) | David Thompson |
+| Rocky Ridge Inn | Denver, CO | Mountain | Michael Grant (Mountain & Lake Lodging) | Emily Carter |
 
-To give any other staff member a sign-in, open their profile and select **Give sign-in access**.
+**Upgrading an existing database** keeps all its data. If it has the demo hotels, the demo owners, subscriptions,
+invoices, announcements and audit history are added automatically the first time the new version starts. Otherwise
+create owners under **Owners** and tick their hotels, or run `npm run reset-database` to start again with the full demo.
 
 ## Features
 
@@ -72,39 +79,54 @@ To give any other staff member a sign-in, open their profile and select **Give s
 
 | Module | What it does |
 |---|---|
-| **Dashboard** | Platform figures (properties, managers, employees, sign-ins, monthly subscriptions), live attendance, a health card per property, alerts and recent platform activity. |
-| **Properties / Hotels** | Register, edit, activate and deactivate properties, and monitor each one. Deactivating a property signs out its users and blocks their sign-in. New properties get default departments and a 30-day trial. |
-| **Managers** | Create manager accounts, assign their property, reset passwords and 2-step verification, turn access on or off, and see their activity. |
-| **All Employees** | Every employee across all properties, filterable by property, department and status, with full profiles. |
-| **Reports & Analytics** | Platform reports (property registrations, workforce statistics, platform activity) plus hours & payroll, with CSV export. |
-| **Notifications & Announcements** | Send announcements to all properties or selected ones, and see live alerts. |
-| **Audit Logs** | Admin activity, account changes, security events, properties, attendance, billing and system changes. |
-| **Roles & Permissions** | Choose what managers and employees are allowed to do. |
-| **Platform Settings** | Branding, regional defaults, security policies (require 2-step for managers or admins, session length), attendance rules and break allowances. |
-| **Subscriptions & Billing** | Plans, each property's subscription, invoices and payment status. ShiftDesk keeps the records; it does not charge cards. |
+| **Dashboard** | Owners (each as a card with their hotels, plan and status), money collected and outstanding, a 6-month chart of payments, alerts (initial passwords, overdue invoices, hotels without an owner) and recent owner activity. |
+| **Owners** | Every owner. Create an owner with their company and contact details and tick the hotels they own. **Select an owner** to see their details, hotels, subscription, invoices and recent activity: add or edit a hotel, change the subscription, record a payment, reset the owner's password or 2-step verification, or disable the owner (which signs out everyone at their hotels). |
+| **Reports & Analytics** | About owners only: hotels and managers per owner, plans, hotel registrations, money collected, subscriptions by status and owner sign-ins, with CSV, Excel and PDF export. |
+| **Notifications & Announcements** | Send announcements to all owners or chosen owners, and see live platform alerts. |
+| **Audit Logs** | What owners did: sign-ins, hotel changes, announcements and account changes. |
+| **Roles & Permissions** | Read-only: what each role does, and the default permissions a new owner starts with. Each owner changes them for their own hotels. |
+| **Platform Settings** | Branding, the platform time zone and security policies (require 2-step for owners, managers or super admins; session length). |
+| **Subscriptions & Billing** | One subscription per owner, priced **per hotel per month** (3 active hotels on the $99 plan = $297). Plans, owner subscriptions, monthly invoices and payments. ShiftDesk keeps the records; it does not charge cards. |
 | **System Health & Backups** | Application status, database integrity and size, disk space, recent errors, and backups (automatic daily copies, newest 14 kept, plus manual backup and download). |
 | **My Profile** | Profile details, password, 2-step verification and recent sign-in activity. |
 
-Hourly rates and pay figures are visible **only to the Super Admin**.
+The server enforces this split: the Super Admin's account is refused by every hotel endpoint (staff, attendance,
+shifts, breaks, leave, departments, reports).
+
+### Owner panel
+- **Dashboard**: all of the owner's hotels today: attendance, late arrivals, hours worked today and this week, alerts about managers and manager activity.
+- **My Hotels**: each hotel on its own. Open a hotel to see who manages it (working now, hours today and this week, on-time rate), today's figures, departments, a 7-day hours chart and a simple employee list.
+- **Managers**: every manager with their hotel, whether they are working now, and hours today, this week and over 30 days. Select a manager for their check-ins, check-outs, hours chart and full history. Create manager accounts, edit them, reset passwords and 2-step verification.
+- **All Employees**: names, job titles, departments, hotels and employment status. Contact details, pay and attendance stay with the manager.
+  **Share** lets someone also work at another of the owner's hotels: that hotel's manager can check them in and out, but only their own manager can edit them.
+- **Manager attendance**: which manager worked at which hotel, when they checked in and out, breaks and hours, with CSV, Excel and PDF export.
+  **Correction requests** from managers about their own times are approved or rejected here.
+- **Reports & Analytics**: hotel comparison, hours, punctuality, workforce by department and role, and usage.
+- **Notifications & Announcements**: an inbox of messages from the platform, and announcements sent to the managers of all or chosen hotels.
+- **Audit Logs**: what the managers at their hotels did, with the hotel for each entry.
+- **Settings**: attendance rules (late grace, overtime, alerts), break allowances, which breaks count as work time, and what managers may do (including whether they may edit the hotel's phone and address), for all of the owner's hotels.
+- Owners don't run daily operations (they can't check people in or approve leave) and have no billing. An owner can never see another owner's hotels, managers or employees; the server checks this on every request.
 
 ### Hotel Manager
 - **Dashboard** with live alerts: breaks ending or overdue, no-shows, missed check-outs, approaching overtime,
-  and waiting break requests and leave applications.
-- **Time clock**: check staff in and out and record breaks. Every punch uses the server clock.
+  emergency/medical breaks to review and leave waiting for a decision.
+- **Time clock**: check staff in and out and record breaks (Lunch, Tea/Coffee, Emergency, Medical, Personal, Other). Every punch uses the server clock.
 - **One check-in per shift**: once someone has checked in and out, their shift is complete and they cannot check in again until their next scheduled shift. Overnight shifts count as the day they started.
-- **Breaks**: approve or decline employees' break requests. A request that isn't answered within 60 minutes expires.
-- **Shifts**: the weekly roster by department; change anyone's shift times and working days.
-- **Leave**: approve or reject leave applications, or record leave directly. Approved leave shows on the roster and
+- **Breaks**: who is on break now, the break log with allowances (whether each break counts as work time), and emergency/medical breaks to mark as reviewed.
+- **Shifts**: the weekly roster by department; change anyone's shift times and working days. **Split shifts** (two parts in one day, e.g. 7–11 AM and 4–8 PM) are supported.
+- **Leave** (Annual, Sick, Casual, Emergency, Unpaid, Other): record leave as approved or waiting for a decision, then approve or reject. Approved leave shows on the roster and
   stops absence alerts for those days.
-- **Departments**: create, rename and remove departments and see who is working in each.
+- **Departments**: create, rename and remove departments, manage each department's **job titles**, and see who is working in each.
 - **My Profile**: managers must add a contact number.
-- **Staff profiles**: role and department at the property, sign-in access, contact details, schedule, leave, hours,
+- **Staff**: a table with photo, employee ID, department and job title, hotel, employment status (Active, Probation,
+  Seasonal, Suspended, Inactive), shift and contact details, with CSV, Excel and PDF export.
+- **Staff profiles**: photo, role and department, employment status, contact details, schedule, leave, hours,
   on-time rate, chart and full attendance history.
-- **Attendance logs** with corrections that need a reason (the original time is kept), and **reports**.
-
-### Employee portal
-- **My day**: today's status, request a break (and end it early), today's shift and hours this week. Employees cannot check themselves in or out; their manager records both.
-- **My shifts**, **My leave** (apply and cancel) and **My attendance** history.
+- **Attendance logs** with corrections that need a reason (the original time is kept). A manager can't correct their own entries: they **ask the owner**, who approves or rejects.
+- **Reports**: today, this week, this month or the last 30 days, by employee (hours worked, counted hours, overtime, breaks, late and early, absences, leave), by department, by day, breaks and leave. Every report exports to CSV, Excel or PDF.
+- **My attendance**: the manager's own check-ins, check-outs, hours and history.
+- **My audit log**: everything the manager did.
+- **Announcements** (read-only) from the owner, and **Hotel settings**: the hotel's details and the rules the owner set (read-only).
 
 **Everyone:** light and dark themes, a notification bell, US time zones (each property shows its own local time),
 keyboard accessible and fully responsive from 320px phones to wide desktops.
@@ -115,34 +137,43 @@ With 2-step verification on, signing in needs the password **and** a 6-digit cod
 person's phone. Someone who learns another person's password still cannot sign in as them.
 It works with Google Authenticator, Microsoft Authenticator, Authy, 1Password and any other app that supports TOTP codes.
 
-**To turn it on (My Profile → 2-step verification)**, for Super Admins and managers:
+**To turn it on (My Profile → 2-step verification)**, for Super Admins, owners and managers:
 1. Install Google Authenticator from Google Play or the App Store.
 2. Switch on **2-step verification for my account**.
 3. In the app tap **+** → **Scan a QR code** and scan the code ShiftDesk shows. If scanning isn't possible, use **Enter a setup key** with the key shown instead.
 4. Type the 6-digit code from the app and select **Turn on**.
 
 **Policies (Platform Settings → Security policies):**
-- **Require 2-step verification for managers**: any manager who hasn't set it up is taken through setup at their
+- **Require 2-step verification for owners** and **for managers**: any owner or manager who hasn't set it up is taken through setup at their
   next sign-in and can't use ShiftDesk until it's done.
 - **Require 2-step verification for admins**: the same for Super Admin accounts. You must have it on for your own
   account before you can require it.
-- **Reset 2-step** (Managers, or an employee's profile) helps someone who lost or replaced their phone. Confirm you're
+- **Reset 2-step** (an owner's page for the Super Admin, or Managers for an owner) helps someone who lost or replaced their phone. Confirm you're
   really talking to that person first.
 
 How it's protected:
 - Codes are checked by the server (RFC 6238, 30-second steps, one step of clock drift allowed), and a used code can't be reused.
 - 5 wrong codes end that sign-in attempt and lock sign-in for 15 minutes.
 - The QR code is drawn in the browser, so the secret is never sent to a third-party service.
+- Turning it on gives **10 recovery codes** (format `XXXX-XXXX`). Each works once instead of a phone code. My Profile shows how many are left and makes a new set.
 - Turning it off needs the password and a current code.
+- The authenticator secrets are stored **encrypted** (AES-256-GCM).
 - Every event (turned on, turned off, reset, failed code) goes to the audit log.
 
 ## Deploying
 
 - Serve it over **HTTPS** behind a reverse proxy (nginx, Caddy, IIS), and set `NODE_ENV=production` to add the `Secure` flag to the session cookie.
+- Behind a reverse proxy, also set `TRUST_PROXY=1` and have the proxy send `X-Forwarded-For` (nginx:
+  `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`). Otherwise every visitor looks like the proxy's
+  address: the sign-in lock would lock everyone out together and the audit log would show only the proxy's IP.
+  Don't set it without a proxy, or visitors could fake their address.
 - Set `SHIFTDESK_DATA_DIR` to keep the database outside the app folder, e.g. `SHIFTDESK_DATA_DIR=/var/lib/shiftdesk`.
 - **Back up regularly**:
   - ShiftDesk makes an automatic copy every day (newest 14 kept). **System Health & Backups** makes and downloads copies on demand.
   - `npm run reset-database` always saves a copy to `data/backups/` before it wipes anything.
+  - `npm run restore-database -- <file>` checks the backup, saves the current database, then puts the backup in place.
+  - **Also back up `data/secret.key`.** It decrypts the 2-step secrets; without it, everyone with 2-step on needs a reset.
+    Alternatively set `SHIFTDESK_SECRET_KEY` to a long random value in the environment and keep that safe instead.
 - Run it under a process manager, such as systemd, pm2 or a Windows service, so it restarts automatically.
 
 ## Security
@@ -151,11 +182,13 @@ How it's protected:
   - A temporary password must be changed at first sign-in.
   - Accounts still on their initial password are flagged.
 - **Sessions:** random tokens, stored hashed, in **HttpOnly, SameSite=Strict** cookies that expire after 8 hours (adjustable in Platform Settings).
+  **My Profile → Where you're signed in** lists each device and can sign out one or all others. HSTS is sent when served over HTTPS.
 - **Access control:**
-  - Every API route checks the user's role, permissions and property: managers can't reach another property, and employees see only their own records.
-  - Pay data is removed from every response a manager receives.
+  - Every API route checks the user's role, permissions and property: managers can't reach another property, and owners can't reach another owner's hotels.
+  - Pay features are switched off: hourly rates are never sent to anyone (saved rates stay in the database).
 - **2-step verification:** optional, or required by the owner for every manager, using an authenticator app (see above).
 - **Sign-in lockout:** 5 failed attempts (wrong passwords or wrong codes) lock that account and IP address for 15 minutes.
+- **Forced password change:** after an owner or admin sets someone's password, the server refuses every request except changing it (or signing out) until they choose their own.
 - **Browser protections:**
   - A strict **Content-Security-Policy**, `X-Frame-Options: DENY`, `nosniff` and `no-referrer`.
   - Writes must be JSON from the same origin, as a CSRF defence.

@@ -7,7 +7,8 @@
   "engines": { "node": ">=22.13" },
   "scripts": {
     "start": "node --no-warnings=ExperimentalWarning server.js",
-    "reset-database": "node --no-warnings=ExperimentalWarning server.js --reset"
+    "reset-database": "node --no-warnings=ExperimentalWarning server.js --reset",
+    "restore-database": "node --no-warnings=ExperimentalWarning server.js --restore"
   },
   "license": "UNLICENSED",
   "private": true
