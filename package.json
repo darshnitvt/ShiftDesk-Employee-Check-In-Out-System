@@ -1,0 +1,14 @@
+{
+  "name": "shiftdesk",
+  "version": "1.0.0",
+  "description": "Multi-property staff check-in / check-out system for hotels and motels",
+  "type": "module",
+  "main": "server.js",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node --no-warnings=ExperimentalWarning server.js",
+    "reset": "node --no-warnings=ExperimentalWarning server.js --reset"
+  },
+  "license": "UNLICENSED",
+  "private": true
+}
