@@ -1,3 +1,21 @@
+/* Manrope (variable, 200-800) - self-hosted, SIL OFL 1.1, see /fonts/OFL-Manrope.txt */
+@font-face {
+  font-family: "Manrope";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 200 800;
+  src: url("/fonts/manrope-latin-wght-normal.woff2") format("woff2-variations"), url("/fonts/manrope-latin-wght-normal.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Manrope";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 200 800;
+  src: url("/fonts/manrope-latin-ext-wght-normal.woff2") format("woff2-variations"), url("/fonts/manrope-latin-ext-wght-normal.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
 /* ShiftDesk design tokens ------------------------------------------------
    Palette "Harbor Teal & Brass": deep teal brand, warm brass accent,
    cool slate neutrals. Status colours are reserved and always paired
@@ -35,7 +53,7 @@
   --shadow-lg: 0 12px 40px rgba(15, 27, 42, .18);
   --radius: 14px;
   --radius-sm: 10px;
-  --font: "Inter", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font: "Manrope", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif;
 }
 [data-theme="dark"] {
   color-scheme: dark;
@@ -68,7 +86,7 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; }
-body { font-family: var(--font); font-size: 14px; line-height: 1.5; color: var(--text); background: var(--bg); -webkit-font-smoothing: antialiased; }
+body { font-family: var(--font); font-weight: 400; font-size: 14px; line-height: 1.5; color: var(--text); background: var(--bg); -webkit-font-smoothing: antialiased; }
 a { color: var(--brand-ink); text-decoration: none; }
 button, input, select, textarea { font: inherit; color: inherit; }
 h1, h2, h3, h4 { margin: 0; line-height: 1.25; letter-spacing: -.01em; }
@@ -118,7 +136,7 @@ svg { flex-shrink: 0; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-sm); }
 .card-pad { padding: 20px; }
 .card-head { display: flex; align-items: center; gap: 12px; padding: 16px 20px; border-bottom: 1px solid var(--border); }
-.card-head h3 { font-size: 15px; font-weight: 650; }
+.card-head h3 { font-size: 15px; font-weight: 600; }
 .card-head .sub { font-size: 12.5px; color: var(--text-2); }
 .section-head { display: flex; align-items: flex-end; gap: 12px; margin: 0 0 16px; flex-wrap: wrap; }
 .section-head h2 { font-size: 22px; font-weight: 700; }
@@ -144,7 +162,7 @@ svg { flex-shrink: 0; }
 .btn-out:hover { background: color-mix(in srgb, var(--critical) 18%, var(--surface)); }
 
 .field { display: flex; flex-direction: column; gap: 6px; }
-.field label, .label { font-size: 12.5px; font-weight: 600; color: var(--text-2); }
+.field label, .label { font-size: 12.5px; font-weight: 500; color: var(--text-2); }
 .input, .select, .textarea { width: 100%; height: 40px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--border-strong); background: var(--surface); transition: border-color .15s, box-shadow .15s; }
 .textarea { height: auto; min-height: 84px; padding: 10px 12px; resize: vertical; }
 .input:focus, .select:focus, .textarea:focus { outline: none; border-color: var(--brand); box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 22%, transparent); }
@@ -201,9 +219,9 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 /* ---------- stat tiles ---------- */
 .tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-bottom: 20px; }
 .tile { padding: 18px 20px; }
-.tile .t-label { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); font-weight: 500; }
+.tile .t-label { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); font-weight: 400; }
 .tile .t-label .dot { width: 8px; height: 8px; border-radius: 50%; }
-.tile .t-value { font-size: 30px; font-weight: 650; letter-spacing: -.02em; margin-top: 6px; }
+.tile .t-value { font-size: 30px; font-weight: 700; letter-spacing: -.02em; margin-top: 6px; }
 .tile .t-sub { font-size: 12.5px; color: var(--text-2); margin-top: 2px; }
 .tile-icon { margin-left: auto; width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; background: var(--surface-2); color: var(--text-2); }
 .tile-icon svg { width: 18px; height: 18px; }
@@ -242,7 +260,7 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 [data-theme="dark"] .hero-time { background: linear-gradient(135deg, #0F5E57 0%, #0B2A33 100%); }
 .hero-time::after { content: ""; position: absolute; right: -60px; top: -60px; width: 220px; height: 220px; border-radius: 50%; border: 28px solid rgba(255, 255, 255, .07); }
 .hero-time .day { font-size: 14px; opacity: .85; font-weight: 500; }
-.hero-time .big { font-size: 52px; font-weight: 650; letter-spacing: -.03em; line-height: 1.1; margin: 4px 0; }
+.hero-time .big { font-size: 52px; font-weight: 800; letter-spacing: -.03em; line-height: 1.1; margin: 4px 0; }
 .hero-time .big small { font-size: 20px; opacity: .8; font-weight: 600; margin-left: 4px; }
 .hero-time .meta { font-size: 13px; opacity: .85; display: flex; gap: 14px; flex-wrap: wrap; }
 .my-card { padding: 22px; display: flex; flex-direction: column; gap: 14px; }
@@ -261,7 +279,7 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .staff-card.on_break { border-left: 3px solid var(--warning); }
 .staff-card .top { display: flex; gap: 12px; align-items: center; }
 .staff-card .who { min-width: 0; flex: 1; }
-.staff-card .who .n { font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.staff-card .who .n { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .staff-card .who .p { font-size: 12.5px; color: var(--text-2); }
 .staff-card .info { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-size: 12.5px; }
 .staff-card .info .k { color: var(--text-2); font-size: 11.5px; }
@@ -280,19 +298,19 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .prop-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
 .prop-stats div { padding: 8px 10px; border-radius: 10px; background: var(--surface-2); }
 .prop-stats .k { font-size: 11.5px; color: var(--text-2); }
-.prop-stats .v { font-weight: 650; font-size: 16px; }
+.prop-stats .v { font-weight: 700; font-size: 16px; }
 
 /* ---------- modal ---------- */
 .modal-backdrop { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 16px; background: rgba(6, 12, 18, .55); backdrop-filter: blur(3px); animation: fade .15s ease-out; }
 .modal { width: 100%; max-width: 520px; max-height: calc(100vh - 32px); overflow: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow-lg); animation: pop .18s ease-out; }
 .modal.wide { max-width: 640px; }
 .modal-head { display: flex; align-items: flex-start; gap: 12px; padding: 20px 22px 6px; }
-.modal-head h3 { font-size: 17px; font-weight: 700; }
+.modal-head h3 { font-size: 17px; font-weight: 600; }
 .modal-head p { margin: 2px 0 0; color: var(--text-2); font-size: 13px; }
 .modal-body { padding: 14px 22px; display: flex; flex-direction: column; gap: 14px; }
 .modal-foot { display: flex; justify-content: flex-end; gap: 10px; padding: 14px 22px 20px; }
 .stamp { display: flex; gap: 14px; align-items: center; padding: 14px 16px; border-radius: 12px; background: var(--surface-2); border: 1px dashed var(--border-strong); }
-.stamp .t { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+.stamp .t { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
 .stamp .d { font-size: 13px; color: var(--text-2); }
 @keyframes fade { from { opacity: 0; } }
 @keyframes pop { from { opacity: 0; transform: translateY(8px) scale(.98); } }
@@ -306,7 +324,7 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 /* ---------- login ---------- */
 .login { min-height: 100vh; display: grid; grid-template-columns: 1.05fr 1fr; }
 .login-art { position: relative; overflow: hidden; padding: 48px; display: flex; flex-direction: column; justify-content: space-between; color: #fff; background: radial-gradient(1200px 600px at -10% 110%, rgba(224, 168, 78, .35), transparent 60%), linear-gradient(150deg, #0F766E 0%, #0B4D52 55%, #0A2A36 100%); }
-.login-art h2 { font-size: 40px; font-weight: 700; letter-spacing: -.03em; max-width: 460px; line-height: 1.1; }
+.login-art h2 { font-size: 40px; font-weight: 800; letter-spacing: -.03em; max-width: 460px; line-height: 1.1; }
 .login-art p { font-size: 16px; opacity: .85; max-width: 440px; }
 .login-art ul { list-style: none; padding: 0; margin: 28px 0 0; display: grid; gap: 12px; }
 .login-art li { display: flex; gap: 10px; align-items: center; font-weight: 500; }
@@ -532,4 +550,20 @@ code { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-siz
   .input, .select { height: 44px; }
   .nav a { padding-block: 12px; }
   .check input { width: 20px; height: 20px; }
+}
+
+/* ---------- typography (Manrope) ---------- */
+/* 500 Medium: navigation + table content */
+.table td { font-weight: 500; }
+.table td .hint, .table td .s, .table td.muted, .feed .when, .card-head .sub, .section-head p, .t-sub { font-weight: 400; }
+/* buttons/inputs inherit the family; native controls need it explicitly */
+button, input, select, textarea, .chart-box svg text { font-family: var(--font); }
+/* Manrope runs wide - tighten big display sizes slightly */
+.section-head h2, .topbar h1, .login-form h1 { letter-spacing: -.02em; }
+/* Tabular figures where numbers must align or tick in place (tables, clocks,
+   times, durations, stats). Prose keeps proportional figures - Manrope's
+   tabular "1" is very wide and reads as "1 0 min" inside sentences. */
+.num, .table td, .clock-chip, .hero-time .big, .stamp .t, .staff-card .info .v,
+.prop-stats .v, .tile .t-value, .chart-box .axis-text, .tooltip b, #clock-updated {
+  font-feature-settings: "tnum"; font-variant-numeric: tabular-nums;
 }

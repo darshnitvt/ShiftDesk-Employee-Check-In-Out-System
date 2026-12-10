@@ -81,6 +81,23 @@ public/js/app.js   front-end views (vanilla JS, no build step)
 data/              SQLite database (created on first run)
 ```
 
+## Typography: Manrope
+
+One typeface across the entire app: **Manrope** (variable, weights 200–800). It is self-hosted in
+`public/fonts/`, so it works offline and satisfies the strict Content-Security-Policy, with no Google Fonts request.
+It is licensed under the SIL Open Font License 1.1 (`public/fonts/OFL-Manrope.txt`).
+
+| Weight | Usage |
+|---|---|
+| 400 Regular | Descriptions, labels |
+| 500 Medium | Navigation, table content, form labels |
+| 600 Semibold | Card headings, buttons |
+| 700 Bold | Page titles, statistics |
+| 800 ExtraBold | Live clock, login headline |
+
+Tabular figures (`tnum`) are used where numbers must line up or tick in place: tables, clocks, durations and stats.
+Prose keeps proportional figures, because Manrope's tabular "1" is very wide and makes "10 min" read as "1 0 min".
+
 ## Colour palette — "Harbor Teal & Brass"
 
 | Token | Light | Dark | Use |
