@@ -1,84 +1,121 @@
 # ShiftDesk — Staff Attendance for Hotels & Motels
 
-A multi-property check-in / check-out system. A **Super Admin** runs the whole group;
-each **Property Manager** records attendance (their own and their staff's) for one hotel or motel.
+ShiftDesk tracks attendance across a group of hotels and motels. The **owner (super admin)** runs the whole group:
+properties, manager accounts, pay rates, reports and settings. Each **property manager** records check-ins, breaks and
+check-outs for their own property, including their own.
 
-## Run it
+## Getting started
 
-Requires **Node.js 22.13+** (built-in SQLite). There are **no npm dependencies** to install.
+Requires **Node.js 22.13+** (it uses Node's built-in SQLite). There are **no npm dependencies** to install.
 
 ```bash
-npm start          # http://localhost:3000
-npm run reset      # wipe the database and regenerate 14 days of demo data
+npm start                # http://localhost:3000
+npm run reset-database   # back up the current database to data/backups/, then start from scratch
 ```
 
-> Run `npm run reset` just before a demo so "today" has fresh activity.
-> Use a different port with `PORT=4000 npm start` (PowerShell: `$env:PORT=4000; npm start`).
+Use a different port with `PORT=4000 npm start` (PowerShell: `$env:PORT=4000; npm start`).
 
-| Role | Email | Password |
+### First sign-in
+
+A new install creates eight US properties, a manager for each, their staff, and 30 days of attendance history,
+so every screen has data from the first sign-in.
+
+| Account | Email | Initial password |
 |---|---|---|
-| Super admin | admin@demo.com | Admin@123 |
-| Manager – Seaside Grand Hotel (Miami) | manager.seaside@demo.com | Manager@123 |
-| Manager – Pinewood Motor Inn (Austin) | manager.pinewood@demo.com | Manager@123 |
-| Manager – Royal Palm Residency (Ahmedabad) | manager.royalpalm@demo.com | Manager@123 |
+| Owner (super admin) | `admin@shiftdesk.local` | `Admin@123` |
+| Managers | `<first name>@shiftdesk.local`, e.g. `olivia@shiftdesk.local` | `Manager@123` |
+
+> **Change these passwords straight away.** Until you do, ShiftDesk shows a warning banner, and the owner's
+> overview lists every account that still uses its initial password. Under **Managers → Reset password**, the owner
+> can give each manager their own temporary password, which the manager must change at first sign-in.
+
+| Property | City | Time zone | Manager |
+|---|---|---|---|
+| Seaside Grand Hotel | Miami, FL | Eastern | Olivia Bennett |
+| Liberty Square Hotel | New York, NY | Eastern | James Wilson |
+| Pinewood Motor Inn | Austin, TX | Central | Marcus Reed |
+| Lakeshore Lodge | Chicago, IL | Central | David Thompson |
+| Rocky Ridge Inn | Denver, CO | Mountain | Emily Carter |
+| Desert Bloom Motel | Phoenix, AZ | Arizona (no DST) | Carlos Rivera |
+| Golden Gate Suites | San Francisco, CA | Pacific | Hannah Lee |
+| Palm Coast Motel | San Diego, CA | Pacific | Sophia Martinez |
+
+Rename, edit or deactivate any of these to match your own group, under **Properties** and **Managers**.
 
 ## Features
 
-**Super admin**
-- Group dashboard: on duty / on break / late today / hours, 7-day hours chart, per-property live table
-- Properties: create and edit hotels and motels, each with its own time zone
-- User accounts: create managers (auto-added to that property's staff), edit or disable them, reset passwords
-- Can record attendance and view logs and reports for any property
+**Owner (super admin)**
+- **Overview**: who is working right now, today's attendance rate, late arrivals and labor cost across the group,
+  plus a health card for every property, showing its local time, attendance, alerts and manager
+- **Needs your attention**: missed check-outs, no-shows, overdue breaks, accounts still using their initial password,
+  and properties without a manager
+- **Labor cost by property** for the last 7 days, calculated from recorded hours × hourly rates
+- **Manager activity**: last sign-in and punches in the last 24 hours, to see whether each property is using ShiftDesk
+- Properties, manager accounts, the staff directory and **announcements** to managers (to all properties or one)
+- **Reports & payroll**: hours, breaks, lateness, hourly rate and cost per person, with CSV export
+- Hourly rates and pay figures are visible **only to the owner**
+- Settings: home time zone, late grace period, alert thresholds, break allowances per reason, and a one-click **database backup**
 - Audit log of every sign-in, change, punch and correction
-- Settings: company name, late grace period
 
 **Property manager**
-- Time clock: live clock in the property's time zone, **Check in / Break / End break / Check out**
-  - Every punch stores the **day, date and time** (from the server clock, so the device can't fake it)
-  - Break requires a reason (Lunch, Short break, Emergency, Personal, Other) plus a free-text note,
-    which is required for Emergency and Other
-  - Optional note on check-in and check-out (e.g. "bus delayed")
-- "My attendance" card: managers record their own check-in and check-out too
-- Staff management with scheduled shifts (overnight shifts supported); late arrivals are flagged automatically
-- Attendance logs with filters, **corrections that require a reason** (the original time is kept), and CSV export
-- Reports: hours, days, breaks and lateness per person, with CSV export and print
+- **Dashboard** with live notifications:
+  - a break ends within 5 minutes
+  - a break is overdue
+  - someone hasn't checked in after their shift started
+  - someone is still checked in after their shift ended
+  - someone is approaching overtime
+- **Time clock**:
+  - Check in, Break, End break and Check out. Every punch stores the day, date and time from the server clock.
+  - Each break needs a reason (Lunch, Short break, Emergency, Personal or Other) and can carry a note. The note is required for Emergency and Other.
+  - Running breaks count down against their allowance.
+- **Employee profiles**: select anyone to see their:
+  - phone (tap to call), email, address and emergency contact
+  - schedule and hire date
+  - hours, on-time rate, absences and breaks over 7, 14, 30 or 90 days
+  - hours-per-day chart and full attendance history, with CSV export
+- Attendance logs, with corrections that require a reason (the original time is kept), and reports
 
-**Everyone:** light and dark theme, keyboard accessible, and fully responsive:
+**Everyone:** light and dark themes, a notification bell, US time zones by default (each property shows its own local
+time), keyboard accessible, and fully responsive from 320px phones to wide desktops.
 
-| Screen | Layout |
-|---|---|
-| Wide desktop (≥1600px) | Full sidebar, content centred at 1600px |
-| Laptop / desktop | Full sidebar, 4-up stat tiles |
-| Tablet landscape (861–1100px) | Collapsed icon-rail sidebar |
-| Tablet portrait (≤860px) | Slide-out drawer menu, single-column panels |
-| Phone (≤640px) | Bottom tab bar, tables become stacked cards, dialogs open as bottom sheets |
-| Small phone (≤380px) | Single-column filters, stacked action buttons |
+## Deploying
 
-Touch devices get 44px tap targets. Inputs use 16px text, so iOS doesn't zoom in. Notch and home-bar
-safe areas are respected. Verified with no horizontal overflow on every page at 320, 390, 768, 1024, 1366 and 1920px.
+- Serve it over **HTTPS** behind a reverse proxy (nginx, Caddy, IIS), and set `NODE_ENV=production` to add the `Secure` flag to the session cookie.
+- Set `SHIFTDESK_DATA_DIR` to keep the database outside the app folder, e.g. `SHIFTDESK_DATA_DIR=/var/lib/shiftdesk`.
+- **Back up regularly**:
+  - Owner → Settings → *Download backup* gives a consistent copy of the whole database.
+  - `npm run reset-database` always saves a copy to `data/backups/` before it wipes anything.
+- Run it under a process manager, such as systemd, pm2 or a Windows service, so it restarts automatically.
 
-## Security (demo-grade, but done properly)
-- Passwords hashed with **scrypt** + per-user salt; temporary passwords force a change at first login
-- Random session tokens (stored hashed) in **HttpOnly, SameSite=Strict** cookies, with an 8-hour expiry
-- Role checks + property scoping on **every** API route (a manager cannot touch another property)
-- Login lockout: 5 failed attempts locks that account and IP for 15 minutes
-- Strict **Content-Security-Policy**, X-Frame-Options DENY, nosniff, no-referrer
-- JSON-only, same-origin check on writes (CSRF defence); request size limit
-- Parameterised SQL everywhere; all output HTML-escaped; CSV export guards against formula injection
-- Full audit trail
-
-For production: serve over HTTPS behind a reverse proxy, set `NODE_ENV=production` (adds the `Secure` cookie flag),
-and move to PostgreSQL.
+## Security
+- **Passwords:**
+  - Hashed with **scrypt** and a per-user salt.
+  - A temporary password must be changed at first sign-in.
+  - Accounts still on their initial password are flagged.
+- **Sessions:** random tokens, stored hashed, in **HttpOnly, SameSite=Strict** cookies that expire after 8 hours.
+- **Access control:**
+  - Every API route checks the user's role and property, so a manager can't reach another property.
+  - Pay data is removed from every response a manager receives.
+- **Sign-in lockout:** 5 failed attempts lock that account and IP address for 15 minutes.
+- **Browser protections:**
+  - A strict **Content-Security-Policy**, `X-Frame-Options: DENY`, `nosniff` and `no-referrer`.
+  - Writes must be JSON from the same origin, as a CSRF defence.
+  - Request size is limited.
+- **Data handling:**
+  - Every SQL query is parameterised.
+  - All output is HTML-escaped.
+  - CSV exports guard against formula injection.
+- **Audit trail:** every change is recorded.
 
 ## Project layout
 ```
-server.js          HTTP server, router, auth, all API endpoints
-src/db.js          SQLite schema, password hashing, demo seed
-src/time.js        time-zone maths, late detection, shift/hours calculation
-public/index.html  SPA shell
-public/css/app.css design tokens (light + dark) and components
+server.js          HTTP server, router, auth, API endpoints, notification engine
+src/db.js          SQLite schema, migrations, settings, password hashing, initial data
+src/time.js        time-zone maths, schedules, late detection, shift/hours calculation
+public/index.html  app shell
+public/css/app.css design tokens (light + dark), components, responsive layout
 public/js/app.js   front-end views (vanilla JS, no build step)
-data/              SQLite database (created on first run)
+data/              SQLite database and backups (created on first run)
 ```
 
 ## Typography: Manrope

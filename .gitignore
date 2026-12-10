@@ -4,3 +4,6 @@ data/
 *.db-wal
 *.db-shm
 .env
+
+# local clone of this repo (not part of the project)
+ShiftDesk-Employee-Check-In-Out-System/

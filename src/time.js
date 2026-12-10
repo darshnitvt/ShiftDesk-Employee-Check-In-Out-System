@@ -49,6 +49,18 @@ export function isValidTz(tz) {
 
 export const todayIn = (tz) => localParts(new Date(), tz).date;
 
+/** 0 = Sunday ... 6 = Saturday for a YYYY-MM-DD date. */
+export const weekdayOf = (dateStr) => { const [y, m, d] = dateStr.split('-').map(Number); return new Date(Date.UTC(y, m - 1, d)).getUTCDay(); };
+/** Scheduled shift length in minutes (overnight shifts wrap past midnight). */
+export const shiftMinutes = (s) => ((toMin(s.shift_end) - toMin(s.shift_start) + 1440) % 1440) || 1440;
+/** Is this staff member scheduled to work on that date? work_days = "1,2,3,4,5" */
+export const worksOn = (s, dateStr) => String(s.work_days ?? '0,1,2,3,4,5,6').split(',').includes(String(weekdayOf(dateStr)));
+/** The concrete start/end instants (ms) of a scheduled shift that begins on dateStr. */
+export function shiftInstance(s, dateStr, tz) {
+  const start = zonedToUtc(dateStr, toMin(s.shift_start), tz).getTime();
+  return { date: dateStr, start, end: start + shiftMinutes(s) * 60000 };
+}
+
 /** Minutes late versus the scheduled shift start (0 if within the grace period). */
 export function lateMinutes(date, shiftStart, tz, grace) {
   const lp = localParts(date, tz);
@@ -80,14 +92,18 @@ export function buildShifts(events, now = Date.now()) {
     if (e.type === 'in') {
       if (s) close(s, t);
       s = { staff_id: e.staff_id, property_id: e.property_id, date: e.local_date, start: t, end: null,
-        open: true, breakMs: 0, breakStart: null, breaks: 0, late: e.late_minutes || 0, workedMs: 0 };
+        open: true, breakMs: 0, breakStart: null, breaks: 0, late: e.late_minutes || 0, workedMs: 0,
+        inNote: e.note || '', outNote: '', reasons: [] };
       cur.set(e.staff_id, s); shifts.push(s);
       continue;
     }
     if (!s) continue;
-    if (e.type === 'break_start') { if (s.breakStart == null) { s.breakStart = t; s.breaks++; } }
+    if (e.type === 'break_start') {
+      if (s.breakStart == null) { s.breakStart = t; s.breaks++; }
+      if (e.reason_type) s.reasons.push(e.note ? `${e.reason_type}: ${e.note}` : e.reason_type);
+    }
     else if (e.type === 'break_end') { if (s.breakStart != null) { s.breakMs += t - s.breakStart; s.breakStart = null; } }
-    else if (e.type === 'out') { close(s, t); cur.delete(e.staff_id); }
+    else if (e.type === 'out') { s.outNote = e.note || ''; close(s, t); cur.delete(e.staff_id); }
   }
   for (const s of cur.values()) {
     const openBreak = s.breakStart != null ? now - s.breakStart : 0;
