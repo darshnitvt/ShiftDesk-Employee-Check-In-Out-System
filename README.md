@@ -43,7 +43,19 @@ npm run reset      # wipe the database and regenerate 14 days of demo data
 - Attendance logs with filters, **corrections that require a reason** (the original time is kept), and CSV export
 - Reports: hours, days, breaks and lateness per person, with CSV export and print
 
-**Everyone:** light and dark theme, responsive down to mobile, keyboard accessible.
+**Everyone:** light and dark theme, keyboard accessible, and fully responsive:
+
+| Screen | Layout |
+|---|---|
+| Wide desktop (≥1600px) | Full sidebar, content centred at 1600px |
+| Laptop / desktop | Full sidebar, 4-up stat tiles |
+| Tablet landscape (861–1100px) | Collapsed icon-rail sidebar |
+| Tablet portrait (≤860px) | Slide-out drawer menu, single-column panels |
+| Phone (≤640px) | Bottom tab bar, tables become stacked cards, dialogs open as bottom sheets |
+| Small phone (≤380px) | Single-column filters, stacked action buttons |
+
+Touch devices get 44px tap targets. Inputs use 16px text, so iOS doesn't zoom in. Notch and home-bar
+safe areas are respected. Verified with no horizontal overflow on every page at 320, 390, 768, 1024, 1366 and 1920px.
 
 ## Security (demo-grade, but done properly)
 - Passwords hashed with **scrypt** + per-user salt; temporary passwords force a change at first login
