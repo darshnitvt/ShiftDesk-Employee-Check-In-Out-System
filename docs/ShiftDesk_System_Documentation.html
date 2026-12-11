@@ -1,0 +1,857 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShiftDesk System Documentation</title>
+<style>
+  :root { --text:#0F1B2A; --muted:#4A5B6E; --line:#D5DDE5; --brand:#0F766E; --brand-soft:#E3F2F0; --accent:#B7791F; --head:#F0F3F6; }
+  * { box-sizing: border-box; }
+  @page { size: A4; margin: 16mm 15mm 18mm; }
+  html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  body { margin: 0; color: var(--text); font: 10.5pt/1.5 "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif; background: #fff; }
+  main { max-width: 180mm; margin: 0 auto; }
+  h1, h2, h3, h4 { line-height: 1.25; color: var(--text); }
+  h2 { font-size: 18pt; margin: 0 0 4mm; padding-bottom: 2mm; border-bottom: 2px solid var(--brand); break-after: avoid; margin-top: 9mm; }
+  h2 .num { color: var(--brand); margin-right: 3mm; }
+  h3 { font-size: 13pt; margin: 5mm 0 1.5mm; color: var(--brand); break-after: avoid; }
+  h4 { font-size: 11pt; margin: 5mm 0 1.5mm; break-after: avoid; }
+  p { margin: 0 0 3mm; }
+  ul, ol { margin: 0 0 3mm; padding-left: 6mm; }
+  li { margin: 0.6mm 0; }
+  code { font-family: Consolas, "Cascadia Mono", monospace; font-size: 9pt; background: var(--head); padding: 0 1.2mm; border-radius: 1mm; }
+  table { width: 100%; border-collapse: collapse; margin: 2mm 0 5mm; font-size: 9.5pt; }
+  th, td { border: 1px solid var(--line); padding: 1.6mm 2.2mm; text-align: left; vertical-align: top; }
+  th { background: var(--head); font-weight: 600; }
+  tr { break-inside: avoid; }
+  td.k { font-weight: 600; white-space: nowrap; }
+  .lead { font-size: 11.5pt; color: var(--muted); }
+  .note { border-left: 3px solid var(--accent); background: #FBF6EC; padding: 2mm 3mm; margin: 3mm 0 4mm; font-size: 9.5pt; }
+  figure { margin: 2mm 0 5mm; break-inside: avoid; }
+  figure .chart { border: 1px solid var(--line); border-radius: 2mm; padding: 2mm; text-align: center; background: #fff; }
+  figure .chart svg { display: block; margin: 0 auto; max-width: 100% !important; height: auto; }
+  .keep { break-inside: avoid; }
+  td code { word-break: break-all; }
+  .side { display: grid; grid-template-columns: 58mm 1fr; gap: 6mm; align-items: start; break-inside: avoid; }
+  .side h3 { margin-top: 3mm; }
+  .side table { font-size: 9pt; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 6mm; align-items: start; break-inside: avoid; }
+  .pair h3 { margin-top: 3mm; margin-bottom: 1mm; font-size: 11.5pt; }
+  .pair figure { margin: 1mm 0 1mm; }
+  .pair figcaption { font-size: 8.5pt; line-height: 1.35; }
+  .pair figure .chart { padding: 1.5mm; }
+  figcaption { font-size: 9pt; color: var(--muted); margin-top: 1.5mm; text-align: center; }
+  figcaption b { color: var(--text); }
+  pre.mermaid { display: none; }
+  .legend { display: flex; flex-wrap: wrap; gap: 3mm 6mm; font-size: 9pt; color: var(--muted); margin: 0 0 4mm; }
+  .legend span::before { content: ""; display: inline-block; width: 3.5mm; height: 3.5mm; border-radius: 0.8mm; margin-right: 1.5mm; vertical-align: -0.6mm; border: 1px solid #0F766E; }
+  .legend .l-term::before { background: #0F766E; }
+  .legend .l-step::before { background: #E3F2F0; }
+  .legend .l-dec::before { background: #FFF4DB; border-color: #B7791F; clip-path: polygon(25% 0, 75% 0, 100% 50%, 75% 100%, 25% 100%, 0 50%); }
+  .legend .l-bad::before { background: #FDE8E8; border-color: #DC3C3D; }
+  .legend .l-good::before { background: #E6F6E9; border-color: #0AAC23; }
+
+  /* cover */
+  .cover { break-after: page; height: 255mm; display: flex; flex-direction: column; justify-content: space-between; padding: 20mm 4mm 8mm; }
+  .cover .brand { font-size: 12pt; font-weight: 700; color: var(--brand); letter-spacing: 0.5mm; text-transform: uppercase; }
+  .cover h1 { font-size: 34pt; margin: 6mm 0 4mm; }
+  .cover .sub { font-size: 14pt; color: var(--muted); max-width: 140mm; }
+  .cover .bar { height: 3mm; width: 40mm; background: var(--accent); margin: 10mm 0; border-radius: 2mm; }
+  .cover table { width: 120mm; font-size: 10pt; }
+  .cover td { border: none; border-bottom: 1px solid var(--line); padding: 2mm 0; }
+  .cover td:first-child { color: var(--muted); width: 40mm; }
+
+  /* contents */
+  .toc { break-after: page; columns: 2; column-gap: 10mm; font-size: 10pt; }
+  .toc ol { margin: 0; padding-left: 5mm; }
+  .toc > ol > li { font-weight: 600; margin-top: 2mm; break-inside: avoid; }
+  .toc ol ol { font-weight: 400; color: var(--muted); padding-left: 5mm; }
+  .toc > ol { list-style: none; padding-left: 0; counter-reset: c; }
+  .toc > ol > li { counter-increment: c; }
+  .toc > ol > li::before { content: counter(c) ". "; color: var(--brand); }
+  .toc ol ol { list-style: none; counter-reset: s; }
+  .toc ol ol li { counter-increment: s; }
+  .toc ol ol li::before { content: counter(c) "." counter(s) "  "; }
+
+  @media screen { body { background: #EEF1F4; } main { background: #fff; padding: 15mm; margin: 10mm auto; box-shadow: 0 1mm 4mm rgba(0,0,0,.08); } .cover { height: auto; min-height: 240mm; } }
+</style>
+</head>
+<body>
+<main>
+
+<!-- ============================================================ COVER -->
+<section class="cover">
+  <div>
+    <div class="brand">ShiftDesk</div>
+    <h1>System Documentation</h1>
+    <p class="sub">Staff attendance and workforce control for hotels and motels: users, modules, use cases, process flowcharts, data model, rules and security.</p>
+    <div class="bar"></div>
+  </div>
+  <table>
+    <tr><td>Product</td><td>ShiftDesk, version 2.0</td></tr>
+    <tr><td>Document</td><td>System documentation and process flowcharts</td></tr>
+    <tr><td>Date</td><td>11 December 2026</td></tr>
+    <tr><td>Status</td><td>Reflects the code on the <code>main</code> branch</td></tr>
+  </table>
+</section>
+
+<!-- ============================================================ CONTENTS -->
+<h2 style="margin-top:0">Contents</h2>
+<div class="toc">
+<ol>
+  <li>Introduction<ol><li>Purpose</li><li>Scope</li><li>Definitions</li></ol></li>
+  <li>Users and roles<ol><li>Role hierarchy</li><li>What each role can see</li><li>Role responsibilities</li></ol></li>
+  <li>Technology and architecture<ol><li>Technology stack</li><li>Architecture</li><li>How a request is handled</li></ol></li>
+  <li>Modules<ol><li>Super Admin modules</li><li>Owner modules</li><li>Hotel Manager modules</li><li>Shared modules</li><li>Module map</li></ol></li>
+  <li>Use cases<ol><li>Super Admin</li><li>Owner</li><li>Hotel Manager</li><li>Employee</li></ol></li>
+  <li>Process flowcharts<ol><li>Sign-in</li><li>2-step verification setup</li><li>Password reset</li><li>Onboarding a hotel group</li><li>Setting up staff and shifts</li><li>Check-in</li><li>Breaks</li><li>Check-out</li><li>Live alerts</li><li>Leave</li><li>Attendance corrections</li><li>Sharing an employee</li><li>Billing cycle</li><li>Backup and restore</li></ol></li>
+  <li>Business rules</li>
+  <li>Settings and permissions</li>
+  <li>Data model</li>
+  <li>Security</li>
+  <li>Testing</li>
+</ol>
+</div>
+
+<!-- ============================================================ 1 -->
+<h2><span class="num">1</span>Introduction</h2>
+<h3>1.1 Purpose</h3>
+<p>ShiftDesk records when hotel and motel staff start work, take breaks and finish work, across one or many hotels.
+It replaces paper sign-in sheets and spreadsheets with one system that:</p>
+<ul>
+  <li>records every check-in, break and check-out with the server's clock, so times can't be typed in by hand;</li>
+  <li>warns managers straight away about late arrivals, no-shows, long breaks, missed check-outs and overtime;</li>
+  <li>keeps shifts, leave and departments in one place, and produces hours and punctuality reports;</li>
+  <li>gives each hotel group's owner a view across all their hotels, and lets the platform operator bill each owner.</li>
+</ul>
+<h3>1.2 Scope</h3>
+<p>This document describes the system as built: who uses it, what every module does, the main use cases, a flowchart for each
+business process, the rules the system enforces, its settings, its data and its security. It is written for the project
+team, reviewers and anyone taking over or extending the system.</p>
+<h3>1.3 Definitions</h3>
+<table>
+  <tr><th style="width:38mm">Term</th><th>Meaning</th></tr>
+  <tr><td class="k">Platform</td><td>The ShiftDesk service as a whole, run by the Super Admin.</td></tr>
+  <tr><td class="k">Hotel / property</td><td>One hotel, motel, inn, lodge, resort or suites building. Each has its own address and time zone.</td></tr>
+  <tr><td class="k">Owner</td><td>A person or company that owns one or more hotels on the platform.</td></tr>
+  <tr><td class="k">Staff member</td><td>Anyone who works at a hotel, including its manager. Employees are staff members who don't sign in.</td></tr>
+  <tr><td class="k">Shift</td><td>A staff member's scheduled working time, e.g. 07:00 to 15:00, on chosen days of the week.</td></tr>
+  <tr><td class="k">Overnight shift</td><td>A shift that ends the next morning, e.g. 23:00 to 07:00. It belongs to the day it started.</td></tr>
+  <tr><td class="k">Split shift</td><td>A working day in two parts, e.g. 07:00 to 11:00 and 16:00 to 20:00.</td></tr>
+  <tr><td class="k">Punch</td><td>One attendance entry: check-in, start of break, end of break or check-out.</td></tr>
+  <tr><td class="k">Grace period</td><td>Minutes after the shift start before an arrival counts as late (default 10).</td></tr>
+  <tr><td class="k">Paid break</td><td>A break that counts as working time. Other breaks are taken off the hours worked.</td></tr>
+  <tr><td class="k">Correction</td><td>A change to a recorded time. It always needs a reason, and the original time is kept.</td></tr>
+  <tr><td class="k">Correction request</td><td>A manager's request to change their own recorded time. Their owner approves or rejects it.</td></tr>
+  <tr><td class="k">Shared employee</td><td>A staff member who also works at another hotel of the same owner.</td></tr>
+  <tr><td class="k">2-step verification</td><td>Signing in with a password plus a 6-digit code from an authenticator app (TOTP).</td></tr>
+  <tr><td class="k">Recovery code</td><td>One of 10 single-use codes that replace the phone code if the phone is lost.</td></tr>
+  <tr><td class="k">Audit log</td><td>The permanent record of who did what, when and from which address.</td></tr>
+</table>
+
+<!-- ============================================================ 2 -->
+<h2><span class="num">2</span>Users and roles</h2>
+<p>Three roles sign in. Employees do not sign in: their manager records everything for them. Each role sees only the level
+directly below it, and the server checks this on every request.</p>
+<div class="side"><div><h3>2.1 Role hierarchy</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart TD
+  SA["&lt;b&gt;Super Admin&lt;/b&gt;&lt;br/&gt;runs the platform"]:::term
+  OW["&lt;b&gt;Owner&lt;/b&gt;&lt;br/&gt;owns one or more hotels"]:::step
+  H1["Hotel A"]:::soft
+  H2["Hotel B"]:::soft
+  M1["&lt;b&gt;Hotel Manager&lt;/b&gt;&lt;br/&gt;runs Hotel A"]:::step
+  M2["&lt;b&gt;Hotel Manager&lt;/b&gt;&lt;br/&gt;runs Hotel B"]:::step
+  E1["Employees&lt;br/&gt;of Hotel A"]:::soft
+  E2["Employees&lt;br/&gt;of Hotel B"]:::soft
+  SA --&gt;|creates, bills| OW
+  OW --&gt;|owns| H1
+  OW --&gt;|owns| H2
+  H1 --- M1
+  H2 --- M2
+  M1 --&gt;|records attendance for| E1
+  M2 --&gt;|records attendance for| E2
+  E1 -. "shared by the owner" .-&gt; M2
+  classDef term fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+  classDef soft fill:#fff,stroke:#9DAEBE,color:#0F1B2A
+</pre></div><figcaption><b>Figure 1.</b> Who creates and looks after whom. A shared employee can also be checked in at another hotel of the same owner.</figcaption></figure>
+
+</div><div><h3>2.2 What each role can see</h3>
+<table>
+  <tr><th>Information</th><th>Super Admin</th><th>Owner</th><th>Hotel Manager</th></tr>
+  <tr><td>Owners, subscriptions, invoices</td><td>All</td><td>No</td><td>No</td></tr>
+  <tr><td>Hotels</td><td>All (details only)</td><td>Their own</td><td>Their own one</td></tr>
+  <tr><td>Managers</td><td>No</td><td>At their hotels</td><td>Themselves</td></tr>
+  <tr><td>Employees</td><td>No</td><td>Names, job titles, departments</td><td>Full records at their hotel</td></tr>
+  <tr><td>Attendance of employees</td><td>No</td><td>Totals only</td><td>Full detail</td></tr>
+  <tr><td>Attendance of managers</td><td>No</td><td>Full detail</td><td>Their own</td></tr>
+  <tr><td>Audit log</td><td>Owners' actions</td><td>Their managers' actions</td><td>Their own actions</td></tr>
+  <tr><td>Pay rates</td><td colspan="3">Switched off for every role. Saved rates stay in the database, unseen.</td></tr>
+</table></div></div>
+
+<h3>2.3 Role responsibilities</h3>
+<table>
+  <tr><th style="width:28mm">Role</th><th style="width:15mm">Signs in</th><th>Responsibility</th><th style="width:46mm">Example username</th></tr>
+  <tr><td class="k">Super Admin</td><td>Yes</td><td>Runs the platform: creates owners, registers their hotels, bills owners, sets security policies, keeps the system healthy and backed up.</td><td><code>alex_admin@shiftdesk</code></td></tr>
+  <tr><td class="k">Owner</td><td>Yes</td><td>Owns hotels: creates and follows managers, sets attendance rules and permissions, approves corrections to a manager's own times, shares employees between hotels.</td><td><code>richard_owner@shiftdesk</code></td></tr>
+  <tr><td class="k">Hotel Manager</td><td>Yes</td><td>Runs one hotel day to day: time clock, breaks, shifts, leave, departments, staff records, corrections and reports.</td><td><code>olivia_manager_seasidegrandhotel@shiftdesk</code></td></tr>
+  <tr><td class="k">Employee</td><td>No</td><td>Works the shifts. Their manager checks them in and out and records breaks and leave.</td><td>none</td></tr>
+</table>
+
+<!-- ============================================================ 3 -->
+<h2><span class="num">3</span>Technology and architecture</h2>
+<h3>3.1 Technology stack</h3>
+<table>
+  <tr><th style="width:36mm">Layer</th><th>Technology</th><th>Notes</th></tr>
+  <tr><td class="k">Runtime</td><td>Node.js 22.13 or later</td><td>One process serves the web pages and the API.</td></tr>
+  <tr><td class="k">Web server and API</td><td>Node's built-in <code>http</code> module</td><td>A small hand-written router; no framework.</td></tr>
+  <tr><td class="k">Database</td><td>SQLite through Node's built-in <code>node:sqlite</code></td><td>One file, <code>data/shiftdesk.db</code>, in write-ahead-log mode.</td></tr>
+  <tr><td class="k">Front end</td><td>Plain JavaScript modules, HTML, CSS</td><td>A single-page app; no build step and no framework.</td></tr>
+  <tr><td class="k">Look and feel</td><td>Hand-written CSS, light and dark themes</td><td>Self-hosted Manrope font; responsive from 320 px phones to wide screens.</td></tr>
+  <tr><td class="k">Charts, QR codes, exports</td><td>Written in the app itself</td><td>SVG charts, QR code for 2-step setup, CSV, Excel and PDF export.</td></tr>
+  <tr><td class="k">Security</td><td>Node's built-in <code>crypto</code></td><td>scrypt passwords, random session tokens, TOTP codes, AES-256-GCM for 2-step secrets.</td></tr>
+  <tr><td class="k">Tests</td><td>Node's built-in test runner</td><td>Unit tests and an end-to-end smoke test (<code>npm test</code>).</td></tr>
+  <tr><td class="k">Dependencies</td><td>None</td><td>Nothing to install from npm.</td></tr>
+</table>
+
+<h3>3.2 Architecture</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart LR
+  subgraph B["Web browser"]
+    UI["ShiftDesk app&lt;br/&gt;screens for each role"]
+  end
+  subgraph S["ShiftDesk server (Node.js)"]
+    R["Router and&lt;br/&gt;security checks"]
+    API["API modules&lt;br/&gt;auth, hotels, staff,&lt;br/&gt;attendance, leave,&lt;br/&gt;billing, reports"]
+    N["Alert engine"]
+    BK["Backup job&lt;br/&gt;daily"]
+  end
+  subgraph D["data folder"]
+    DB[("shiftdesk.db&lt;br/&gt;SQLite")]
+    KEY["secret.key"]
+    BAK[("backups")]
+  end
+  UI -- "HTTPS, JSON" --&gt; R --&gt; API --&gt; DB
+  API --&gt; N --&gt; UI
+  BK --&gt; BAK
+  DB --&gt; BK
+  API -. "decrypts 2-step secrets" .-&gt; KEY
+</pre></div><figcaption><b>Figure 2.</b> The parts of the system and how they connect.</figcaption></figure>
+
+<h3>3.3 How a request is handled</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart TD
+  A(["Request from the browser"]):::term --&gt; B{{"Web page or&lt;br/&gt;API call?"}}:::dec
+  B --&gt;|page| P["Send the file from public/&lt;br/&gt;(never anything outside it)"]:::good
+  B --&gt;|API| C{{"A change, from&lt;br/&gt;this site, as JSON?"}}:::dec
+  C --&gt;|no| X1["Refuse: 403 or 415"]:::bad
+  C --&gt;|yes, or a read| D{{"Signed in?"}}:::dec
+  D --&gt;|no| X2["Refuse: 401 Please sign in"]:::bad
+  D --&gt;|yes| E{{"Role allowed&lt;br/&gt;for this route?"}}:::dec
+  E --&gt;|no| X3["Refuse: 403"]:::bad
+  E --&gt;|yes| F{{"Must change password&lt;br/&gt;or set up 2-step first?"}}:::dec
+  F --&gt;|yes| X4["Only those steps allowed"]:::bad
+  F --&gt;|no| G{{"Hotel and permission&lt;br/&gt;in scope?"}}:::dec
+  G --&gt;|no| X5["Refuse: 403 or 404"]:::bad
+  G --&gt;|yes| H["Do the work and&lt;br/&gt;write the audit log"]:::step --&gt; I(["Reply with JSON"]):::term
+  classDef term fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+  classDef dec fill:#FFF4DB,stroke:#B7791F,color:#0F1B2A
+  classDef bad fill:#FDE8E8,stroke:#DC3C3D,color:#0F1B2A
+  classDef good fill:#E6F6E9,stroke:#0AAC23,color:#0F1B2A
+</pre></div><figcaption><b>Figure 3.</b> The checks every request passes before any data is read or changed.</figcaption></figure>
+
+<!-- ============================================================ 4 -->
+<h2><span class="num">4</span>Modules</h2>
+<p>Each role has its own panel. This section names every module and defines what it does.</p>
+
+
+<h3>4.1 Super Admin modules</h3>
+<table>
+  <tr><th style="width:44mm">Module</th><th>Definition</th></tr>
+  <tr><td class="k">Dashboard</td><td>Every owner as a card with their hotels, plan and status; money collected and outstanding; a 6-month payments chart; alerts (initial passwords, overdue invoices, hotels without an owner); recent owner activity.</td></tr>
+  <tr><td class="k">Owners</td><td>Create an owner with company and contact details and choose the hotels they own. An owner's page shows their hotels, subscription, invoices and activity, and lets the Super Admin add or edit a hotel, change the subscription, record a payment, reset the password or 2-step verification, or disable the owner.</td></tr>
+  <tr><td class="k">Reports and Analytics</td><td>Figures about owners only: hotels and managers per owner, plans, registrations, money collected, subscriptions by status, owner sign-ins. Export to CSV, Excel or PDF.</td></tr>
+  <tr><td class="k">Notifications and Announcements</td><td>Send an announcement to all owners or chosen owners; see live platform alerts.</td></tr>
+  <tr><td class="k">Audit Logs</td><td>What owners did: sign-ins, hotel changes, announcements, account changes, decisions.</td></tr>
+  <tr><td class="k">Roles and Permissions</td><td>Read-only: what each role does and the default permissions a new owner starts with.</td></tr>
+  <tr><td class="k">Platform Settings</td><td>Platform name, company name, default time zone, session length, and policies requiring 2-step verification for owners, managers or Super Admins.</td></tr>
+  <tr><td class="k">Subscriptions and Billing</td><td>Plans priced per hotel per month; each owner's subscription; monthly invoices; payments. Records only: no card payments.</td></tr>
+  <tr><td class="k">System Health and Backups</td><td>Application status, uptime and memory; database integrity, size and row counts; disk space; failed sign-ins and locked accounts; recent errors; automatic and manual backups with download.</td></tr>
+</table>
+
+<h3>4.2 Owner modules</h3>
+<table>
+  <tr><th style="width:44mm">Module</th><th>Definition</th></tr>
+  <tr><td class="k">Dashboard</td><td>All the owner's hotels today: who is working, attendance rate, late arrivals, hours today and this week, alerts and manager activity.</td></tr>
+  <tr><td class="k">My Hotels</td><td>One hotel at a time: its manager (working now, hours, on-time rate), today's figures, departments, a 7-day hours chart and a simple employee list.</td></tr>
+  <tr><td class="k">Managers</td><td>Every manager with their hotel and hours. Create, edit and disable manager accounts, reset passwords and 2-step verification, open a manager's full attendance history.</td></tr>
+  <tr><td class="k">All Employees</td><td>Names, job titles, departments, hotels and employment status across all the owner's hotels. Share an employee with another hotel, or stop sharing.</td></tr>
+  <tr><td class="k">Manager Attendance</td><td>Which manager worked where and when, breaks and hours, with export. Approve or reject managers' correction requests here.</td></tr>
+  <tr><td class="k">Reports and Analytics</td><td>Hotel comparison: hours, punctuality, workforce by department and job title, usage.</td></tr>
+  <tr><td class="k">Notifications and Announcements</td><td>Messages from the platform, and announcements to the managers of all or chosen hotels.</td></tr>
+  <tr><td class="k">Audit Logs</td><td>What the managers at the owner's hotels did, with the hotel for each entry.</td></tr>
+  <tr><td class="k">Settings</td><td>Attendance rules (grace period, overtime, alert timings), break allowances, which breaks are paid, and what managers may do.</td></tr>
+</table>
+
+<h3>4.3 Hotel Manager modules</h3>
+<table>
+  <tr><th style="width:44mm">Module</th><th>Definition</th></tr>
+  <tr><td class="k">Dashboard</td><td>Today at the hotel: staff on duty and on break, scheduled versus present, who hasn't arrived, late arrivals, hours today, a 7-day chart, recent activity, people on leave, and live alerts.</td></tr>
+  <tr><td class="k">Time Clock</td><td>A card for every staff member with their status and the buttons available right now: Check in, Break, End break, Check out.</td></tr>
+  <tr><td class="k">Breaks</td><td>Who is on break now; the break log with allowance, time over and whether each break is paid; emergency and medical breaks to mark as reviewed.</td></tr>
+  <tr><td class="k">Shifts</td><td>The weekly roster by department: scheduled days, leave and hours worked. Change anyone's shift times, working days and split shifts.</td></tr>
+  <tr><td class="k">Leave</td><td>Record leave (Annual, Sick, Casual, Emergency, Unpaid, Other) as approved or waiting; approve, reject or cancel it.</td></tr>
+  <tr><td class="k">Departments</td><td>Create, rename and remove departments and their job titles; see who works in each and who is working now.</td></tr>
+  <tr><td class="k">Staff</td><td>Every staff member with photo, employee ID, department, job title, employment status, shift and contacts; add and edit records; export.</td></tr>
+  <tr><td class="k">Staff profile</td><td>One person's details, schedule, leave, statistics (hours, on-time rate, absences), daily hours chart and full attendance history.</td></tr>
+  <tr><td class="k">Attendance Logs</td><td>Every punch with filters by person, date, action and lateness. Correct another person's entry with a reason.</td></tr>
+  <tr><td class="k">My Attendance</td><td>The manager's own punches and hours. Ask the owner to correct one of them.</td></tr>
+  <tr><td class="k">Reports</td><td>Today, this week, this month or the last 30 days: by employee (hours, counted hours, overtime, breaks, late, early, absences, leave), by department, by day, breaks and leave. Export to CSV, Excel or PDF.</td></tr>
+  <tr><td class="k">Announcements</td><td>Read the owner's announcements.</td></tr>
+  <tr><td class="k">My Audit Log</td><td>Everything the manager did.</td></tr>
+  <tr><td class="k">Hotel Settings</td><td>The hotel's details and the rules the owner set (read-only). If the owner allows it, the manager can update the hotel's phone and address.</td></tr>
+</table>
+
+<h3>4.4 Shared modules (every role)</h3>
+<table>
+  <tr><th style="width:44mm">Module</th><th>Definition</th></tr>
+  <tr><td class="k">Sign in</td><td>Username and password, then a 6-digit code when 2-step verification is on.</td></tr>
+  <tr><td class="k">My Profile</td><td>Name, email and contact number (required for managers), password change, 2-step verification and recovery codes, recent sign-in activity.</td></tr>
+  <tr><td class="k">Signed-in devices</td><td>Every device signed in to the account; sign out one or all others.</td></tr>
+  <tr><td class="k">Notification bell</td><td>Live alerts for the role, refreshed every 30 seconds; each can be dismissed.</td></tr>
+  <tr><td class="k">Theme</td><td>Light or dark, remembered per browser.</td></tr>
+</table>
+
+<h3>4.5 Module map</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart TB
+  SA["&lt;b&gt;Super Admin panel&lt;/b&gt;&lt;br/&gt;&lt;br/&gt;Dashboard&lt;br/&gt;Owners&lt;br/&gt;Reports and Analytics&lt;br/&gt;Notifications and Announcements&lt;br/&gt;Audit Logs&lt;br/&gt;Roles and Permissions&lt;br/&gt;Platform Settings&lt;br/&gt;Subscriptions and Billing&lt;br/&gt;System Health and Backups"]:::p1
+  OW["&lt;b&gt;Owner panel&lt;/b&gt;&lt;br/&gt;&lt;br/&gt;Dashboard&lt;br/&gt;My Hotels&lt;br/&gt;Managers&lt;br/&gt;All Employees&lt;br/&gt;Manager Attendance&lt;br/&gt;Reports and Analytics&lt;br/&gt;Notifications and Announcements&lt;br/&gt;Audit Logs&lt;br/&gt;Settings"]:::p2
+  MG["&lt;b&gt;Hotel Manager panel&lt;/b&gt;&lt;br/&gt;&lt;br/&gt;Dashboard&lt;br/&gt;Time Clock&lt;br/&gt;Breaks&lt;br/&gt;Shifts&lt;br/&gt;Leave&lt;br/&gt;Departments&lt;br/&gt;Staff&lt;br/&gt;Attendance Logs&lt;br/&gt;My Attendance&lt;br/&gt;Reports&lt;br/&gt;Announcements&lt;br/&gt;My Audit Log&lt;br/&gt;Hotel Settings"]:::p3
+  ALL["&lt;b&gt;Every role&lt;/b&gt;&lt;br/&gt;&lt;br/&gt;Sign in and sign out&lt;br/&gt;My Profile&lt;br/&gt;Password&lt;br/&gt;2-step verification&lt;br/&gt;Signed-in devices&lt;br/&gt;Notification bell&lt;br/&gt;Light and dark theme"]:::p4
+  SA --&gt; ALL
+  OW --&gt; ALL
+  MG --&gt; ALL
+  classDef p1 fill:#0F766E,stroke:#0F766E,color:#fff,text-align:left
+  classDef p2 fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+  classDef p3 fill:#FFF4DB,stroke:#B7791F,color:#0F1B2A
+  classDef p4 fill:#fff,stroke:#9DAEBE,color:#0F1B2A
+</pre></div><figcaption><b>Figure 4.</b> The modules in each panel.</figcaption></figure>
+
+<!-- ============================================================ 5 -->
+<h2><span class="num">5</span>Use cases</h2>
+<p>Each diagram shows one user (left) and the tasks they carry out in the system (right).</p>
+
+<div class="pair"><div><h3>5.1 Super Admin</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart LR
+  A(("Super&lt;br/&gt;Admin")):::actor
+  A --- U1(["Create and edit owners"]):::uc
+  A --- U2(["Register hotels and give them to owners"]):::uc
+  A --- U3(["Activate or deactivate a hotel or owner"]):::uc
+  A --- U4(["Set plan prices and subscriptions"]):::uc
+  A --- U5(["Generate invoices and record payments"]):::uc
+  A --- U6(["Send announcements to owners"]):::uc
+  A --- U7(["Review owners' audit log"]):::uc
+  A --- U8(["Reset an owner's password or 2-step"]):::uc
+  A --- U9(["Set platform security policies"]):::uc
+  A --- U10(["Check system health, make and download backups"]):::uc
+  classDef actor fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef uc fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+</pre></div><figcaption><b>Figure 5.</b> Super Admin use cases.</figcaption></figure></div><div><h3>5.2 Owner</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart LR
+  A(("Owner")):::actor
+  A --- U1(["See all hotels at a glance"]):::uc
+  A --- U2(["Open one hotel's figures"]):::uc
+  A --- U3(["Create, edit and disable managers"]):::uc
+  A --- U4(["Reset a manager's password or 2-step"]):::uc
+  A --- U5(["Follow managers' hours and attendance"]):::uc
+  A --- U6(["Approve or reject a manager's correction request"]):::uc
+  A --- U7(["Share an employee with another hotel"]):::uc
+  A --- U8(["Set attendance rules, breaks and permissions"]):::uc
+  A --- U9(["Send announcements to managers"]):::uc
+  A --- U10(["Compare hotels in reports"]):::uc
+  classDef actor fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef uc fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+</pre></div><figcaption><b>Figure 6.</b> Owner use cases.</figcaption></figure></div></div>
+
+<div class="pair"><div><h3>5.3 Hotel Manager</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart LR
+  A(("Hotel&lt;br/&gt;Manager")):::actor
+  A --- U1(["Check staff in and out"]):::uc
+  A --- U2(["Record and end breaks"]):::uc
+  A --- U3(["Act on live alerts"]):::uc
+  A --- U4(["Review emergency and medical breaks"]):::uc
+  A --- U5(["Plan shifts, including split shifts"]):::uc
+  A --- U6(["Record, approve, reject and cancel leave"]):::uc
+  A --- U7(["Manage departments and job titles"]):::uc
+  A --- U8(["Add and edit staff records and photos"]):::uc
+  A --- U9(["Correct a staff member's entry"]):::uc
+  A --- U10(["Ask the owner to correct own entry"]):::uc
+  A --- U11(["Run and export reports"]):::uc
+  A --- U12(["Keep contact number up to date"]):::uc
+  classDef actor fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef uc fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+</pre></div><figcaption><b>Figure 7.</b> Hotel Manager use cases.</figcaption></figure></div><div><h3>5.4 Employee</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart LR
+  E(("Employee")):::actor
+  M(("Hotel&lt;br/&gt;Manager")):::actor2
+  E --- U1(["Start a shift"]):::uc
+  E --- U2(["Take a break"]):::uc
+  E --- U3(["End a shift"]):::uc
+  E --- U4(["Take leave"]):::uc
+  U1 -. recorded by .- M
+  U2 -. recorded by .- M
+  U3 -. recorded by .- M
+  U4 -. recorded by .- M
+  classDef actor fill:#fff,stroke:#0F766E,color:#0F1B2A
+  classDef actor2 fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef uc fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+</pre></div><figcaption><b>Figure 8.</b> Employees don't sign in. Their manager records each of these for them.</figcaption></figure></div></div>
+
+<!-- ============================================================ 6 -->
+<div class="keep"><h2><span class="num">6</span>Process flowcharts</h2>
+<p>Each business process from start to finish. Colours used in every flowchart:</p>
+<div class="legend"><span class="l-term">Start or end</span><span class="l-step">Step</span><span class="l-dec">Decision</span><span class="l-bad">Refused or alert</span><span class="l-good">Successful result</span></div></div>
+
+<div class="pair"><div><h3>6.1 Sign-in</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart TD
+  A(["Open ShiftDesk"]):::term --&gt; B["Enter username&lt;br/&gt;and password"]:::step
+  B --&gt; C{{"Locked after 5 failures&lt;br/&gt;in 15 minutes?"}}:::dec
+  C --&gt;|yes| C1["Wait 15 minutes"]:::bad
+  C --&gt;|no| D{{"Password right and&lt;br/&gt;account active?"}}:::dec
+  D --&gt;|no| D1["Invalid username or password&lt;br/&gt;failure counted"]:::bad
+  D --&gt;|yes| E{{"Hotel or owner&lt;br/&gt;disabled?"}}:::dec
+  E --&gt;|yes| E1["Sign-in refused"]:::bad
+  E --&gt;|no| F{{"2-step verification on?"}}:::dec
+  F --&gt;|yes| G["Enter the 6-digit code&lt;br/&gt;or a recovery code"]:::step
+  G --&gt; G1{{"Code right?"}}:::dec
+  G1 --&gt;|no| D1
+  G1 --&gt;|yes| H
+  F --&gt;|no| H["Session created&lt;br/&gt;(8 hours by default)"]:::good
+  H --&gt; I(["Open the panel for the role"]):::term
+  classDef term fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+  classDef dec fill:#FFF4DB,stroke:#B7791F,color:#0F1B2A
+  classDef bad fill:#FDE8E8,stroke:#DC3C3D,color:#0F1B2A
+  classDef good fill:#E6F6E9,stroke:#0AAC23,color:#0F1B2A
+</pre></div><figcaption><b>Figure 9.</b> Signing in. A used code can't be used again, and each recovery code works once.</figcaption></figure></div><div><h3>6.2 2-step verification setup</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart TD
+  A(["My Profile: turn on 2-step"]):::term --&gt; B["Server creates a secret&lt;br/&gt;and shows it as a QR code"]:::step
+  B --&gt; C["Scan the QR code with&lt;br/&gt;Google Authenticator or similar"]:::step
+  C --&gt; D["Type the 6-digit code&lt;br/&gt;shown in the app"]:::step
+  D --&gt; E{{"Code right?"}}:::dec
+  E --&gt;|no| E1["Try again: check the&lt;br/&gt;phone's clock is automatic"]:::bad --&gt; D
+  E --&gt;|yes| F["2-step on; secret stored encrypted;&lt;br/&gt;other devices signed out"]:::good
+  F --&gt; G["10 recovery codes shown once:&lt;br/&gt;keep them somewhere safe"]:::step
+  G --&gt; H(["Every sign-in now asks for a code"]):::term
+  classDef term fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+  classDef dec fill:#FFF4DB,stroke:#B7791F,color:#0F1B2A
+  classDef bad fill:#FDE8E8,stroke:#DC3C3D,color:#0F1B2A
+  classDef good fill:#E6F6E9,stroke:#0AAC23,color:#0F1B2A
+</pre></div><figcaption><b>Figure 10.</b> Turning on 2-step verification. If a policy requires it, the user is taken through these steps at sign-in and can do nothing else first.</figcaption></figure></div></div>
+
+<div class="pair"><div><h3>6.3 Password reset and forced change</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart TD
+  A(["Someone forgot their password"]):::term --&gt; B{{"Who are they?"}}:::dec
+  B --&gt;|Owner| C["Super Admin sets a&lt;br/&gt;temporary password"]:::step
+  B --&gt;|Manager| D["Their owner sets a&lt;br/&gt;temporary password"]:::step
+  C --&gt; E["All their devices&lt;br/&gt;signed out"]:::step
+  D --&gt; E
+  E --&gt; F["They sign in with the&lt;br/&gt;temporary password"]:::step
+  F --&gt; G["Server blocks everything except&lt;br/&gt;changing the password or signing out"]:::bad
+  G --&gt; H["They choose their own password:&lt;br/&gt;8+ characters, a letter and a number"]:::step
+  H --&gt; I(["Full access restored"]):::term
+  classDef term fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+  classDef dec fill:#FFF4DB,stroke:#B7791F,color:#0F1B2A
+  classDef bad fill:#FDE8E8,stroke:#DC3C3D,color:#0F1B2A
+</pre></div><figcaption><b>Figure 11.</b> Resetting a password. New owners and managers follow the same forced change at their first sign-in.</figcaption></figure></div><div><h3>6.4 Onboarding a hotel group</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart TD
+  A(["A hotel group joins"]):::term --&gt; B["Super Admin registers&lt;br/&gt;each hotel: name, type,&lt;br/&gt;address, time zone"]:::step
+  B --&gt; C["Super Admin creates the owner&lt;br/&gt;and ticks their hotels"]:::step
+  C --&gt; D["30-day trial subscription&lt;br/&gt;starts automatically"]:::step
+  C --&gt; E["Owner signs in and&lt;br/&gt;chooses their own password"]:::step
+  E --&gt; F["Owner sets attendance rules,&lt;br/&gt;break allowances, permissions"]:::step
+  F --&gt; G["Owner creates a manager&lt;br/&gt;for each hotel"]:::step
+  G --&gt; H["Manager signs in, chooses a password,&lt;br/&gt;adds a contact number"]:::step
+  H --&gt; I(["Hotel ready: manager adds staff"]):::term
+  classDef term fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+</pre></div><figcaption><b>Figure 12.</b> From a new hotel group to a working hotel. Each new hotel gets default departments.</figcaption></figure></div></div>
+
+<h3>6.5 Setting up staff and shifts</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart TD
+  A(["New staff member"]):::term --&gt; B["Manager adds them: name, job title,&lt;br/&gt;contacts, emergency contact"]:::step
+  B --&gt; C["Choose a department&lt;br/&gt;and employment status"]:::step
+  C --&gt; D["Set shift times and working days"]:::step
+  D --&gt; E{{"Split shift?"}}:::dec
+  E --&gt;|yes| F["Add the second part:&lt;br/&gt;must start after the first ends"]:::step
+  E --&gt;|no| G
+  F --&gt; G["Saved and written&lt;br/&gt;to the audit log"]:::good
+  G --&gt; H{{"Status Active, Probation&lt;br/&gt;or Seasonal?"}}:::dec
+  H --&gt;|yes| I(["Appears on the time clock&lt;br/&gt;and roster"]):::term
+  H --&gt;|"Suspended or Inactive"| J["Kept on record but can't&lt;br/&gt;be checked in"]:::bad
+  classDef term fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+  classDef dec fill:#FFF4DB,stroke:#B7791F,color:#0F1B2A
+  classDef bad fill:#FDE8E8,stroke:#DC3C3D,color:#0F1B2A
+  classDef good fill:#E6F6E9,stroke:#0AAC23,color:#0F1B2A
+</pre></div><figcaption><b>Figure 13.</b> Adding a staff member and their shift.</figcaption></figure>
+
+<h3>6.6 Check-in</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart TD
+  A(["Staff member arrives"]):::term --&gt; B["Manager taps Check in&lt;br/&gt;on the Time Clock"]:::step
+  B --&gt; C{{"Status allows&lt;br/&gt;checking in?"}}:::dec
+  C --&gt;|no| C1["Refused: suspended or inactive"]:::bad
+  C --&gt;|yes| D{{"Already checked in&lt;br/&gt;somewhere?"}}:::dec
+  D --&gt;|yes| D1["Refused: already on duty"]:::bad
+  D --&gt;|no| E{{"Already checked in and out&lt;br/&gt;for this shift?"}}:::dec
+  E --&gt;|yes| E1["Refused: shift complete;&lt;br/&gt;next check-in at the next shift"]:::bad
+  E --&gt;|no| F["Time taken from the server clock"]:::step
+  F --&gt; G{{"Later than shift start&lt;br/&gt;plus grace period?"}}:::dec
+  G --&gt;|yes| H["Marked late, with minutes"]:::bad
+  G --&gt;|no| I["On time"]:::good
+  H --&gt; J(["On duty"]):::term
+  I --&gt; J
+  classDef term fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+  classDef dec fill:#FFF4DB,stroke:#B7791F,color:#0F1B2A
+  classDef bad fill:#FDE8E8,stroke:#DC3C3D,color:#0F1B2A
+  classDef good fill:#E6F6E9,stroke:#0AAC23,color:#0F1B2A
+</pre></div><figcaption><b>Figure 14.</b> Checking someone in. For a split shift, lateness is measured against the nearer of the two start times.</figcaption></figure>
+
+<h3>6.7 Breaks</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart TD
+  A(["On duty"]):::term --&gt; B["Manager taps Break and&lt;br/&gt;chooses the reason"]:::step
+  B --&gt; C{{"Reason is Other?"}}:::dec
+  C --&gt;|"yes, no note"| C1["Refused: describe the reason"]:::bad
+  C --&gt;|no, or note given| D["On break; allowance for&lt;br/&gt;that reason starts"]:::step
+  D --&gt; E{{"5 minutes or less left?"}}:::dec
+  E --&gt;|yes| E1["Alert: break ends soon"]:::bad
+  D --&gt; F{{"Allowance used up?"}}:::dec
+  F --&gt;|yes| F1["Alert: break overdue"]:::bad
+  D --&gt; G["Manager taps End break"]:::step
+  G --&gt; H{{"Emergency or Medical?"}}:::dec
+  H --&gt;|yes| H1["Listed under Breaks&lt;br/&gt;to mark as reviewed"]:::step
+  H --&gt;|no| I
+  H1 --&gt; I(["Back on duty"]):::term
+  classDef term fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+  classDef dec fill:#FFF4DB,stroke:#B7791F,color:#0F1B2A
+  classDef bad fill:#FDE8E8,stroke:#DC3C3D,color:#0F1B2A
+</pre></div><figcaption><b>Figure 15.</b> Recording a break. Reasons: Lunch, Tea/Coffee, Emergency, Medical, Personal, Other.</figcaption></figure>
+
+<h3>6.8 Check-out</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart TD
+  A(["On duty or on break"]):::term --&gt; B["Manager taps Check out"]:::step
+  B --&gt; C{{"Checked in at&lt;br/&gt;this hotel?"}}:::dec
+  C --&gt;|no| C1["Refused: only the hotel where they&lt;br/&gt;checked in can check them out"]:::bad
+  C --&gt;|yes| D{{"On a break?"}}:::dec
+  D --&gt;|yes| E["Break ended automatically&lt;br/&gt;at the check-out time"]:::step
+  D --&gt;|no| F
+  E --&gt; F["Hours worked = time on duty&lt;br/&gt;minus unpaid breaks"]:::step
+  F --&gt; G["Shift marked complete"]:::good
+  G --&gt; H(["Next check-in allowed at the next&lt;br/&gt;scheduled shift"]):::term
+  classDef term fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+  classDef dec fill:#FFF4DB,stroke:#B7791F,color:#0F1B2A
+  classDef bad fill:#FDE8E8,stroke:#DC3C3D,color:#0F1B2A
+  classDef good fill:#E6F6E9,stroke:#0AAC23,color:#0F1B2A
+</pre></div><figcaption><b>Figure 16.</b> Checking someone out. Overnight shifts count as the day they started.</figcaption></figure>
+
+<h3>6.9 Live alerts</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart LR
+  T(["Every 30 seconds&lt;br/&gt;the browser asks"]):::term --&gt; S["Server checks each staff&lt;br/&gt;member against the rules"]:::step
+  S --&gt; A1["Not checked in 30 min&lt;br/&gt;after shift start: no-show"]:::bad
+  S --&gt; A2["Checked in late"]:::bad
+  S --&gt; A3["Break ends within 5 min&lt;br/&gt;or is overdue"]:::bad
+  S --&gt; A4["Within 30 min of overtime,&lt;br/&gt;or in overtime"]:::bad
+  S --&gt; A5["Still on duty 30 min&lt;br/&gt;after shift end: missed check-out"]:::bad
+  S --&gt; A6["Emergency or medical&lt;br/&gt;break to review"]:::bad
+  S --&gt; A7["Leave waiting, correction&lt;br/&gt;request waiting"]:::bad
+  S --&gt; A8["Announcements"]:::step
+  A1 &amp; A2 &amp; A3 &amp; A4 &amp; A5 &amp; A6 &amp; A7 &amp; A8 --&gt; B(["Bell and dashboard,&lt;br/&gt;most urgent first"]):::term
+  classDef term fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+  classDef bad fill:#FDE8E8,stroke:#DC3C3D,color:#0F1B2A
+</pre></div><figcaption><b>Figure 17.</b> Alerts for managers and owners, using each owner's own timings. Approved leave stops absence alerts. The Super Admin gets platform alerts instead: initial passwords, overdue invoices, hotels without an owner.</figcaption></figure>
+
+<div class="pair"><div><h3>6.10 Leave</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart TD
+  A(["Staff member needs time off"]):::term --&gt; B["Manager records the leave:&lt;br/&gt;type, first day, last day, reason"]:::step
+  B --&gt; C{{"Real dates, end on or after start,&lt;br/&gt;60 days or less?"}}:::dec
+  C --&gt;|no| C1["Refused"]:::bad
+  C --&gt;|yes| D{{"Overlaps leave already&lt;br/&gt;approved or waiting?"}}:::dec
+  D --&gt;|yes| C1
+  D --&gt;|no| E{{"Approve now?"}}:::dec
+  E --&gt;|yes| F["Approved"]:::good
+  E --&gt;|later| G["Waiting for a decision"]:::step
+  G --&gt; H{{"Manager decides"}}:::dec
+  H --&gt;|approve| F
+  H --&gt;|"reject, with a reason"| I["Rejected"]:::bad
+  F --&gt; J(["On the roster; no absence alerts&lt;br/&gt;on those days; can be cancelled"]):::term
+  classDef term fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+  classDef dec fill:#FFF4DB,stroke:#B7791F,color:#0F1B2A
+  classDef bad fill:#FDE8E8,stroke:#DC3C3D,color:#0F1B2A
+  classDef good fill:#E6F6E9,stroke:#0AAC23,color:#0F1B2A
+</pre></div><figcaption><b>Figure 18.</b> Leave types: Annual, Sick, Casual, Emergency, Unpaid, Other.</figcaption></figure></div><div><h3>6.11 Attendance corrections</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart TD
+  A(["A recorded time is wrong"]):::term --&gt; B{{"Whose entry?"}}:::dec
+  B --&gt;|"a staff member's"| C["Manager enters the right&lt;br/&gt;date and time and a reason"]:::step
+  B --&gt;|"the manager's own"| D["Manager sends a correction&lt;br/&gt;request to the owner"]:::step
+  C --&gt; E{{"Not in the future, and between the&lt;br/&gt;person's previous and next entries?"}}:::dec
+  E --&gt;|no| E1["Refused"]:::bad
+  E --&gt;|yes| F["Time changed; original kept;&lt;br/&gt;lateness recalculated; audit log"]:::good
+  D --&gt; G{{"Owner decides"}}:::dec
+  G --&gt;|approve| E
+  G --&gt;|"reject, with a reason"| H["Time unchanged;&lt;br/&gt;manager sees why"]:::bad
+  classDef term fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+  classDef dec fill:#FFF4DB,stroke:#B7791F,color:#0F1B2A
+  classDef bad fill:#FDE8E8,stroke:#DC3C3D,color:#0F1B2A
+  classDef good fill:#E6F6E9,stroke:#0AAC23,color:#0F1B2A
+</pre></div><figcaption><b>Figure 19.</b> Managers can't change their own times: their owner decides.</figcaption></figure></div></div>
+
+<div class="pair"><div><h3>6.12 Sharing an employee between hotels</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart TD
+  A(["Hotel B is short of staff"]):::term --&gt; B["Owner opens All Employees&lt;br/&gt;and selects Share"]:::step
+  B --&gt; C{{"Employee and Hotel B&lt;br/&gt;belong to this owner?&lt;br/&gt;Not a manager?"}}:::dec
+  C --&gt;|no| C1["Refused"]:::bad
+  C --&gt;|yes| D["Employee also appears on&lt;br/&gt;Hotel B's time clock"]:::good
+  D --&gt; E["Hotel B's manager checks&lt;br/&gt;them in and out there"]:::step
+  E --&gt; F["Only their home hotel's manager&lt;br/&gt;can edit their record"]:::step
+  F --&gt; G["Owner stops sharing when done&lt;br/&gt;(not while checked in at Hotel B)"]:::step
+  G --&gt; H(["Past shifts at Hotel B are kept"]):::term
+  classDef term fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+  classDef dec fill:#FFF4DB,stroke:#B7791F,color:#0F1B2A
+  classDef bad fill:#FDE8E8,stroke:#DC3C3D,color:#0F1B2A
+  classDef good fill:#E6F6E9,stroke:#0AAC23,color:#0F1B2A
+</pre></div><figcaption><b>Figure 20.</b> A shared employee can be on duty at only one hotel at a time.</figcaption></figure></div><div><h3>6.13 Billing cycle</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart TD
+  A(["Owner on a plan"]):::term --&gt; B["Monthly amount = plan price&lt;br/&gt;x number of active hotels"]:::step
+  B --&gt; C["Super Admin selects&lt;br/&gt;Generate invoices for this month"]:::step
+  C --&gt; D["One invoice per active or past-due&lt;br/&gt;owner; due in 15 days"]:::step
+  D --&gt; E{{"Paid?"}}:::dec
+  E --&gt;|yes| F["Record payment:&lt;br/&gt;date, method, reference"]:::good
+  E --&gt;|"not by the due date"| G["Shown as overdue;&lt;br/&gt;dashboard alert"]:::bad
+  E --&gt;|"issued by mistake"| H["Void the invoice"]:::step
+  F --&gt; I(["Counted in money collected"]):::term
+  classDef term fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+  classDef dec fill:#FFF4DB,stroke:#B7791F,color:#0F1B2A
+  classDef bad fill:#FDE8E8,stroke:#DC3C3D,color:#0F1B2A
+  classDef good fill:#E6F6E9,stroke:#0AAC23,color:#0F1B2A
+</pre></div><figcaption><b>Figure 21.</b> Plans: Starter $49, Professional $99, Enterprise $199 per hotel per month. ShiftDesk keeps the records; it does not charge cards.</figcaption></figure></div></div>
+
+<h3>6.14 Backup and restore</h3>
+<figure><div class="chart"><pre class="mermaid">
+flowchart TD
+  A(["Server running"]):::term --&gt; B{{"Last automatic backup&lt;br/&gt;more than 23 hours old?"}}:::dec
+  B --&gt;|yes| C["Make a backup copy"]:::step
+  C --&gt; D["Keep the newest 14&lt;br/&gt;automatic copies"]:::step
+  B --&gt;|no| E["Check again in an hour"]:::step
+  F(["Super Admin: Back up now"]):::term --&gt; G["Manual copy; can be downloaded"]:::good
+  H(["Something went wrong"]):::term --&gt; I["npm run restore-database&lt;br/&gt;with the backup file"]:::step
+  I --&gt; J["Backup checked; current&lt;br/&gt;database saved first"]:::step
+  J --&gt; K(["Backup put in place"]):::term
+  classDef term fill:#0F766E,stroke:#0F766E,color:#fff
+  classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
+  classDef dec fill:#FFF4DB,stroke:#B7791F,color:#0F1B2A
+  classDef good fill:#E6F6E9,stroke:#0AAC23,color:#0F1B2A
+</pre></div><figcaption><b>Figure 22.</b> Backups. Keep <code>data/secret.key</code> with the backups: without it, 2-step verification has to be reset for everyone.</figcaption></figure>
+
+<!-- ============================================================ 7 -->
+<h2><span class="num">7</span>Business rules</h2>
+<table>
+  <tr><th style="width:48mm">Rule</th><th>What the system does</th></tr>
+  <tr><td class="k">Server clock only</td><td>Every check-in, break and check-out takes the server's time. Nobody types a time when punching.</td></tr>
+  <tr><td class="k">Allowed actions</td><td>Off duty: check in. On duty: break or check out. On break: end break or check out.</td></tr>
+  <tr><td class="k">One check-in per shift</td><td>After checking in and out, nobody can check in again until their next scheduled shift (or the second part of a split shift).</td></tr>
+  <tr><td class="k">Overnight shifts</td><td>Belong to the day they started, so a 07:00 check-out doesn't block that evening's 23:00 check-in.</td></tr>
+  <tr><td class="k">Lateness</td><td>Late if more than the grace period after shift start and within 4 hours of it; further off is treated as an extra shift.</td></tr>
+  <tr><td class="k">Hours worked</td><td>Time on duty minus breaks that aren't paid. A shift left open for more than 16 hours is flagged and capped at 16.</td></tr>
+  <tr><td class="k">Break reasons</td><td>A reason is required. "Other" also needs a note. Emergency and Medical breaks are listed for review.</td></tr>
+  <tr><td class="k">Check-out during a break</td><td>The break ends automatically at the check-out time.</td></tr>
+  <tr><td class="k">Employment status</td><td>Only Active, Probation and Seasonal staff can be checked in. A person on duty must be checked out before being suspended or made inactive.</td></tr>
+  <tr><td class="k">Split shifts</td><td>The second part must start after the first ends; the first part can't run overnight.</td></tr>
+  <tr><td class="k">Leave</td><td>Real dates only; the last day on or after the first; at most 60 days at a time; no overlap with approved or waiting leave. Rejecting needs a reason.</td></tr>
+  <tr><td class="k">Corrections</td><td>Need a reason; can't be in the future; must stay between the person's previous and next entries; the original time is kept.</td></tr>
+  <tr><td class="k">Own corrections</td><td>A manager can't correct their own entries; they send a request to their owner.</td></tr>
+  <tr><td class="k">Shared employees</td><td>Only within one owner's hotels; never managers; on duty at one hotel at a time; edited only by their home hotel.</td></tr>
+  <tr><td class="k">Hotel deactivated</td><td>Its manager is signed out at once and can't sign in until it is activated again. History is kept.</td></tr>
+  <tr><td class="k">Owner disabled</td><td>The owner and everyone at their hotels are signed out and can't sign in.</td></tr>
+  <tr><td class="k">Managers' contact number</td><td>Required, and must look like a phone number (at least 7 digits).</td></tr>
+  <tr><td class="k">Reports</td><td>"From" must be on or before "To", and a range can be at most one year.</td></tr>
+  <tr><td class="k">Staff photos</td><td>JPEG or PNG, at most 250 KB.</td></tr>
+  <tr><td class="k">Audit trail</td><td>Every change is written to the audit log with who, what, when and from which address.</td></tr>
+</table>
+
+<!-- ============================================================ 8 -->
+<h2><span class="num">8</span>Settings and permissions</h2>
+<h3>8.1 Attendance rules (set by each owner for their hotels)</h3>
+<table>
+  <tr><th>Setting</th><th style="width:28mm">Default</th><th style="width:28mm">Allowed</th><th>Effect</th></tr>
+  <tr><td class="k">Grace period</td><td>10 min</td><td>0 to 120 min</td><td>How late someone can arrive before being marked late.</td></tr>
+  <tr><td class="k">Overtime threshold</td><td>8 hours</td><td>4 to 16 hours</td><td>When the overtime alert starts (a warning comes 30 minutes before).</td></tr>
+  <tr><td class="k">No-show alert</td><td>30 min</td><td>5 to 240 min</td><td>How long after shift start to raise "hasn't checked in".</td></tr>
+  <tr><td class="k">Missed check-out alert</td><td>30 min</td><td>5 to 480 min</td><td>How long after shift end to raise "hasn't checked out".</td></tr>
+  <tr><td class="k">Break allowances</td><td colspan="2">Lunch 30, Tea/Coffee 15, Emergency 30, Medical 30, Personal 20, Other 15 min (each 5 to 120)</td><td>When a break counts as overdue.</td></tr>
+  <tr><td class="k">Paid breaks</td><td colspan="2">Tea/Coffee</td><td>Breaks counted as working time; others are taken off hours.</td></tr>
+</table>
+<h3>8.2 Platform settings (Super Admin)</h3>
+<table>
+  <tr><th>Setting</th><th style="width:40mm">Default</th><th>Effect</th></tr>
+  <tr><td class="k">Platform and company name</td><td>ShiftDesk</td><td>Shown in the app.</td></tr>
+  <tr><td class="k">Default time zone</td><td>America/New_York</td><td>Used where no hotel time zone applies. Each hotel has its own.</td></tr>
+  <tr><td class="k">Session length</td><td>8 hours (1 to 24)</td><td>How long a sign-in lasts.</td></tr>
+  <tr><td class="k">Require 2-step for owners / managers / Super Admins</td><td>Off</td><td>Anyone without it is taken through setup at their next sign-in. A Super Admin must have it on themselves before requiring it for Super Admins.</td></tr>
+</table>
+<h3>8.3 Manager permissions (set by each owner)</h3>
+<table>
+  <tr><th style="width:56mm">Permission</th><th style="width:16mm">Default</th><th>Allows the manager to</th></tr>
+  <tr><td class="k">Add and edit staff</td><td>On</td><td>Create staff records and edit details, contacts, job titles and photos.</td></tr>
+  <tr><td class="k">Manage shifts</td><td>On</td><td>Change shift times, split shifts and working days.</td></tr>
+  <tr><td class="k">Correct attendance entries</td><td>On</td><td>Fix wrong check-in, break and check-out times (always audited).</td></tr>
+  <tr><td class="k">Approve leave</td><td>On</td><td>Record leave and approve, reject or cancel it.</td></tr>
+  <tr><td class="k">Review emergency and medical breaks</td><td>On</td><td>Mark those breaks as reviewed.</td></tr>
+  <tr><td class="k">Manage departments</td><td>On</td><td>Create, rename and remove departments and job titles.</td></tr>
+  <tr><td class="k">View reports</td><td>On</td><td>See and export reports.</td></tr>
+  <tr><td class="k">Edit hotel details</td><td>Off</td><td>Change the hotel's front-desk phone number and address.</td></tr>
+</table>
+
+<!-- ============================================================ 9 -->
+<h2><span class="num">9</span>Data model</h2>
+<p>All data is in one SQLite database. The diagrams show the main tables and how they relate
+(<code>||--o{</code> reads "one to many").</p>
+<h3>9.1 Hotels, staff and attendance</h3>
+<figure><div class="chart"><pre class="mermaid">
+erDiagram
+  PROPERTIES ||--o{ STAFF : "employs"
+  PROPERTIES ||--o{ DEPARTMENTS : "has"
+  DEPARTMENTS ||--o{ DESIGNATIONS : "has job titles"
+  DEPARTMENTS ||--o{ STAFF : "groups"
+  STAFF ||--o{ EVENTS : "punches"
+  STAFF ||--o{ LEAVE_REQUESTS : "takes"
+  STAFF ||--o{ STAFF_ASSIGNMENTS : "shared via"
+  PROPERTIES ||--o{ STAFF_ASSIGNMENTS : "receives"
+  EVENTS ||--o| BREAK_REVIEWS : "reviewed by"
+  EVENTS ||--o{ CORRECTION_REQUESTS : "change asked in"
+  PROPERTIES ||--o{ EVENTS : "recorded at"
+</pre></div><figcaption><b>Figure 23.</b> Hotel and attendance data.</figcaption></figure>
+
+<h3>9.2 Accounts, security and billing</h3>
+<figure><div class="chart"><pre class="mermaid">
+erDiagram
+  SESSIONS }o--|| USERS : "belong to"
+  RECOVERY_CODES }o--|| USERS : "belong to"
+  AUDIT }o--|| USERS : "performed by"
+  ANNOUNCEMENTS }o--|| USERS : "sent by"
+  USERS ||--o{ PROPERTIES : "owner owns"
+  USERS ||--o| STAFF : "manager is"
+  USERS ||--o| OWNER_SETTINGS : "owner sets"
+  USERS ||--o| OWNER_SUBSCRIPTIONS : "owner subscribes"
+  USERS ||--o{ OWNER_INVOICES : "owner is billed"
+  PLANS ||--o{ OWNER_SUBSCRIPTIONS : "prices"
+</pre></div><figcaption><b>Figure 24.</b> Account, security and billing data.</figcaption></figure>
+
+<h3>9.3 Table definitions</h3>
+<table>
+  <tr><th style="width:44mm">Table</th><th>Holds</th></tr>
+  <tr><td class="k">users</td><td>Everyone who signs in: name, username, role, hotel (managers), company (owners), password hash, 2-step settings, active flag.</td></tr>
+  <tr><td class="k">properties</td><td>Hotels: name, type, address, city, phone, time zone, owner, active flag.</td></tr>
+  <tr><td class="k">staff</td><td>Everyone who works at a hotel: job title, department, contacts, emergency contact, shift and split shift, working days, hire date, employment status, photo.</td></tr>
+  <tr><td class="k">events</td><td>Every punch: who, where, type, break reason and note, time, local date, minutes late, who recorded it, and any correction with its reason and original time.</td></tr>
+  <tr><td class="k">departments, designations</td><td>Departments of each hotel and the job titles inside each department.</td></tr>
+  <tr><td class="k">leave_requests</td><td>Leave: type, dates, reason, status, who decided, when and why.</td></tr>
+  <tr><td class="k">break_reviews</td><td>Which emergency and medical breaks were reviewed, by whom and with what note.</td></tr>
+  <tr><td class="k">correction_requests</td><td>Managers' requests to change their own times, and the owner's decision.</td></tr>
+  <tr><td class="k">staff_assignments</td><td>Employees shared with another hotel of the same owner.</td></tr>
+  <tr><td class="k">announcements</td><td>Messages from the Super Admin to owners, or from an owner to their managers.</td></tr>
+  <tr><td class="k">owner_settings</td><td>Each owner's attendance rules, break allowances, paid breaks and permissions.</td></tr>
+  <tr><td class="k">plans, owner_subscriptions, owner_invoices</td><td>Price plans, each owner's subscription, and monthly invoices with payments.</td></tr>
+  <tr><td class="k">sessions</td><td>Signed-in devices: hashed token, expiry, address, browser, last seen.</td></tr>
+  <tr><td class="k">recovery_codes</td><td>Hashed single-use 2-step recovery codes.</td></tr>
+  <tr><td class="k">audit</td><td>The audit log: who, action, details, address, time, hotel.</td></tr>
+  <tr><td class="k">settings</td><td>Platform settings and one-time upgrade markers.</td></tr>
+</table>
+<div class="note">Older tables from earlier versions (<code>subscriptions</code>, <code>invoices</code>, <code>break_requests</code>) are kept so old data isn't lost, but the current app doesn't use them.</div>
+
+<!-- ============================================================ 10 -->
+<h2><span class="num">10</span>Security</h2>
+<table>
+  <tr><th style="width:44mm">Area</th><th>Protection</th></tr>
+  <tr><td class="k">Passwords</td><td>Hashed with scrypt and a random salt per user; at least 8 characters with a letter and a number. Temporary passwords must be changed before anything else works. Accounts still on their initial password are flagged.</td></tr>
+  <tr><td class="k">Sign-in lock</td><td>5 wrong passwords or codes within 15 minutes lock sign-in for that username from that address for 15 minutes. Old failures are cleared automatically.</td></tr>
+  <tr><td class="k">Re-entering a password</td><td>Changing a password or turning 2-step off locks for 15 minutes after 5 wrong current passwords.</td></tr>
+  <tr><td class="k">2-step verification</td><td>Authenticator-app codes (RFC 6238), one 30-second step of clock drift allowed, a used code can't be reused, 10 single-use recovery codes, secrets encrypted with AES-256-GCM.</td></tr>
+  <tr><td class="k">Sessions</td><td>Random tokens stored only as hashes, in HttpOnly, SameSite=Strict cookies (Secure over HTTPS); 8 hours by default; each device can be signed out.</td></tr>
+  <tr><td class="k">Access control</td><td>Every API route checks role, permission and hotel. Owners can't reach another owner's hotels; managers can't reach another hotel.</td></tr>
+  <tr><td class="k">Browser protections</td><td>Strict Content-Security-Policy, no framing, no content sniffing, no referrer. Changes must be JSON from the same site. Request size is limited.</td></tr>
+  <tr><td class="k">Data handling</td><td>Every database query is parameterised; all output is escaped; CSV exports guard against spreadsheet formulas; only real calendar dates are accepted; only files inside <code>public/</code> are served.</td></tr>
+  <tr><td class="k">Behind a proxy</td><td>With <code>TRUST_PROXY=1</code>, the visitor's real address is used for locks and the audit log; without it, a faked address header is ignored.</td></tr>
+  <tr><td class="k">Audit trail</td><td>Every change, sign-in and failed sign-in is recorded.</td></tr>
+</table>
+
+<!-- ============================================================ 11 -->
+<h2><span class="num">11</span>Testing</h2>
+<p>The project has automated tests that use Node's built-in test runner, so there is nothing to install. Run them with
+<code>npm test</code> before every commit. Latest result: <b>all 69 tests pass</b>.</p>
+<table>
+  <tr><th style="width:44mm">Suite</th><th style="width:18mm">Tests</th><th>What it checks</th></tr>
+  <tr><td class="k">Time maths</td><td>16</td><td>Dates across months and leap years; time zones including daylight-saving days and Arizona; day, overnight and split shifts; lateness and the grace period; hours worked with breaks; open and stale shifts.</td></tr>
+  <tr><td class="k">2-step codes</td><td>7</td><td>Base32 encoding; the official RFC 6238 test values; clock drift; replayed codes; malformed input.</td></tr>
+  <tr><td class="k">End-to-end smoke test</td><td>46</td><td>Starts a private server with fresh demo data and goes through every role and module: pages and browser protections; sign-in, lockout and sessions; role separation; owners, billing and backups; managers; staff, departments and shifts; time clock and one check-in per shift; breaks; leave; corrections; shared employees; reports; audit log; 2-step verification; password safety; and no server errors.</td></tr>
+</table>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<script>
+(async () => {
+  mermaid.initialize({
+    startOnLoad: false, securityLevel: 'loose', theme: 'base',
+    themeVariables: { fontFamily: 'Segoe UI, Arial, sans-serif', fontSize: '15px', primaryColor: '#E3F2F0', primaryBorderColor: '#0F766E',
+      primaryTextColor: '#0F1B2A', lineColor: '#4A5B6E', secondaryColor: '#FFF4DB', tertiaryColor: '#F0F3F6', edgeLabelBackground: '#ffffff' },
+    flowchart: { htmlLabels: true, curve: 'basis', nodeSpacing: 16, rankSpacing: 18, padding: 6, wrappingWidth: 260, useMaxWidth: true },
+    er: { useMaxWidth: true, minEntityHeight: 44, minEntityWidth: 90, entityPadding: 10 },
+  });
+  // one diagram at a time, so they never interfere with each other
+  const blocks = [...document.querySelectorAll('pre.mermaid')];
+  for (const [i, pre] of blocks.entries()) {
+    const box = pre.parentElement;
+    let done = false;
+    const MM_PER_PX = 0.16; // every diagram at the same scale, so the text is the same size in all of them
+    for (let attempt = 1; attempt <= 3 && !done; attempt++) {
+      try { box.innerHTML = (await mermaid.render(`fig-${i + 1}-${attempt}`, pre.textContent)).svg; done = true;
+        const svg = box.querySelector('svg'); const vb = svg.viewBox.baseVal;
+        svg.removeAttribute('height'); svg.style.maxWidth = '100%'; svg.setAttribute('width', (vb.width * MM_PER_PX).toFixed(1) + 'mm'); }
+      catch (e) { if (attempt === 3) box.textContent = `Diagram ${i + 1} could not be drawn: ${e.message}`; else await new Promise((r) => setTimeout(r, 500)); }
+    }
+  }
+  document.body.dataset.ready = 'yes';
+})();
+</script>
+</body>
+</html>

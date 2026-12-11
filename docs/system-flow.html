@@ -20,7 +20,19 @@
   code { background: #F0F3F6; padding: 1px 5px; border-radius: 4px; font-size: 14px; }
   .mermaid { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 20px; margin: 16px 0 24px; text-align: center; overflow-x: auto; }
   .note { color: var(--muted); font-size: 14px; }
-  @media print { body { background:#fff; } h2 { break-before: auto; } .mermaid { break-inside: avoid; } }
+  .mermaid svg { max-width: 100%; height: auto; }
+  @page { size: A4; margin: 14mm 14mm 16mm; }
+  @media print {
+    body { background:#fff; font-size: 13px; }
+    main { padding: 0; max-width: none; }
+    h1 { font-size: 26px; }
+    h2 { font-size: 19px; margin-top: 28px; break-after: avoid; }
+    h3 { break-after: avoid; }
+    .mermaid { break-inside: avoid; padding: 10px; margin: 8px 0 14px; }
+    .mermaid svg { max-height: 205mm; width: auto; }
+    table, tr { break-inside: avoid; }
+    th, td { padding: 5px 8px; }
+  }
 </style>
 </head>
 <body>
@@ -319,7 +331,17 @@ ShiftDesk keeps the billing records; it does not charge cards.
   };
   document.getElementById('doc').innerHTML = marked.parse(src, { renderer });
   mermaid.initialize({ startOnLoad: false, theme: 'neutral', flowchart: { htmlLabels: true, curve: 'basis' }, securityLevel: 'strict' });
-  await mermaid.run({ querySelector: '.mermaid' });
+  // draw the diagrams one at a time: drawing them all at once can make them interfere with each other
+  const blocks = [...document.querySelectorAll('pre.mermaid')];
+  for (const [i, pre] of blocks.entries()) {
+    const box = document.createElement('div');
+    box.className = 'mermaid';
+    try { box.innerHTML = (await mermaid.render(`diagram-${i + 1}`, pre.textContent)).svg; }
+    catch (e) { box.textContent = `Diagram ${i + 1} could not be drawn: ${e.message}`; }
+    pre.replaceWith(box);
+  }
+  document.title = 'ShiftDesk: how the system works';
+  document.body.dataset.ready = 'yes';
 </script>
 </body>
 </html>
