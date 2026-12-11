@@ -187,7 +187,9 @@ How it's protected:
   - Every API route checks the user's role, permissions and property: managers can't reach another property, and owners can't reach another owner's hotels.
   - Pay features are switched off: hourly rates are never sent to anyone (saved rates stay in the database).
 - **2-step verification:** optional, or required by the owner for every manager, using an authenticator app (see above).
-- **Sign-in lockout:** 5 failed attempts (wrong passwords or wrong codes) lock that account and IP address for 15 minutes.
+- **Sign-in lockout:** 5 failed attempts within 15 minutes (wrong passwords or wrong codes) lock sign-in for that username from that address for 15 minutes.
+  Old failures stop counting after 15 minutes, and the server clears the record of them automatically.
+- **Re-entering your password:** changing your password or turning 2-step off also locks for 15 minutes after 5 wrong current passwords.
 - **Forced password change:** after an owner or admin sets someone's password, the server refuses every request except changing it (or signing out) until they choose their own.
 - **Browser protections:**
   - A strict **Content-Security-Policy**, `X-Frame-Options: DENY`, `nosniff` and `no-referrer`.
@@ -195,6 +197,8 @@ How it's protected:
   - Request size is limited.
 - **Data handling:**
   - Every SQL query is parameterised.
+  - Dates must be real calendar dates (31 February is refused).
+  - Only files inside `public/` are served.
   - All output is HTML-escaped.
   - CSV exports guard against formula injection.
 - **Audit trail:** every change is recorded.
@@ -210,7 +214,24 @@ public/css/app.css design tokens (light + dark), components, responsive layout
 public/js/app.js   front-end views (vanilla JS, no build step)
 public/js/qr.js    QR code generator for the authenticator setup (no third-party service)
 data/              SQLite database and backups (created on first run)
+tests/             unit tests (time maths, 2-step codes) and an end-to-end smoke test
+docs/              SYSTEM_FLOW.md and system-flow.html: users, modules and flowcharts
 ```
+
+## Tests
+
+No packages to install: the tests use Node's built-in test runner.
+
+```bash
+npm test            # everything (about 10 seconds)
+npm run test:unit   # time-zone, shift and 2-step code maths only
+npm run test:smoke  # end-to-end: starts a private server with a fresh demo database
+```
+
+The smoke test signs in as every role and goes through every module over the API: sign-in and lockout, role separation,
+owners and billing, backups, managers, staff, departments, shifts, the time clock, breaks, leave, corrections, shared
+employees, reports, the audit log and 2-step verification. It never touches your own `data/` folder. Run `npm test`
+before every commit.
 
 ## Typography: Manrope
 

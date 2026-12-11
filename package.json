@@ -8,7 +8,10 @@
   "scripts": {
     "start": "node --no-warnings=ExperimentalWarning server.js",
     "reset-database": "node --no-warnings=ExperimentalWarning server.js --reset",
-    "restore-database": "node --no-warnings=ExperimentalWarning server.js --restore"
+    "restore-database": "node --no-warnings=ExperimentalWarning server.js --restore",
+    "test": "node --no-warnings=ExperimentalWarning --test \"tests/*.test.js\"",
+    "test:unit": "node --test tests/time.test.js tests/totp.test.js",
+    "test:smoke": "node --no-warnings=ExperimentalWarning --test tests/smoke.test.js"
   },
   "license": "UNLICENSED",
   "private": true

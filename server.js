@@ -44,6 +44,12 @@ const str = (v, max = 200) => (typeof v === 'string' ? v.trim() : '').slice(0, m
 const need = (v, label) => (v === '' || v == null ? fail(400, `${label} is required`) : v);
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+/** A real calendar date in YYYY-MM-DD form: 2026-02-28 passes, 2026-02-31 and 2026-13-01 do not. */
+const isDate = (v) => {
+  if (typeof v !== 'string' || !DATE.test(v)) return false;
+  const t = Date.parse(`${v}T00:00:00Z`);
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === v;
+};
 const EMAIL = /^[^\s@]{1,64}@[^\s@]+\.[^\s@]{2,}$/;
 const WORK_DAYS = /^[0-6](,[0-6]){0,6}$/;
 const PROPERTY_TYPES = ['Hotel', 'Motel', 'Resort', 'Inn', 'Lodge', 'Suites', 'Other'];
@@ -166,17 +172,29 @@ function staffInScope(user, id, opts = {}) {
 function stripPay(user, row) { if (!seesPay(user)) delete row.hourly_rate; return row; }
 
 // --------------------------------------------------------- login rate limit
-const attempts = new Map();
+// 5 failures within 15 minutes lock that key for 15 minutes. Old entries are cleared out so the map cannot grow forever.
+const LOCK_MS = 15 * 60 * 1000;
+const MAX_FAILS = 5;
+const MAX_TRACKED = 10_000;
+const attempts = new Map(); // key -> { count, first, until }
 function checkLock(key) {
   const a = attempts.get(key);
   if (a?.until && a.until > Date.now()) fail(429, `Too many failed attempts. Try again in ${Math.ceil((a.until - Date.now()) / 60000)} min.`);
 }
 function registerFail(key) {
-  const a = attempts.get(key) || { count: 0, until: 0 };
+  const now = Date.now();
+  let a = attempts.get(key);
+  if (!a || (now - a.first > LOCK_MS && a.until <= now)) a = { count: 0, first: now, until: 0 }; // old failures no longer count
   a.count++;
-  if (a.count >= 5) { a.until = Date.now() + 15 * 60 * 1000; a.count = 0; }
-  attempts.set(key, a);
+  if (a.count >= MAX_FAILS) { a.until = now + LOCK_MS; a.count = 0; a.first = now; }
+  attempts.delete(key); attempts.set(key, a); // re-insert so the map stays ordered oldest-first
+  if (attempts.size > MAX_TRACKED) attempts.delete(attempts.keys().next().value);
 }
+/** Drops entries whose lock has ended and whose failures are too old to count. */
+function pruneAttempts(now = Date.now()) {
+  for (const [k, a] of attempts) if (a.until <= now && now - a.first > LOCK_MS) attempts.delete(k);
+}
+setInterval(pruneAttempts, 5 * 60 * 1000).unref();
 
 // --------------------------------------------------------------- sessions
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
@@ -365,9 +383,12 @@ route('POST', '/api/me/2fa/enable', ANY, ({ user, body, ip }) => {
 route('POST', '/api/me/2fa/disable', ANY, ({ user, body, ip }) => {
   if (!user.totp_enabled) fail(400, '2-step verification is already off');
   if (mustSetup2fa({ ...user, totp_enabled: 0 })) fail(403, `2-step verification is required for every ${user.role === 'superadmin' ? 'super admin' : user.role}, so it cannot be turned off.`);
-  if (!verifyPassword(String(body.password ?? ''), user.password_hash)) fail(400, 'Your password is incorrect');
+  const key = `reauth|${user.id}`;
+  checkLock(key);
+  if (!verifyPassword(String(body.password ?? ''), user.password_hash)) { registerFail(key); fail(400, 'Your password is incorrect'); }
   const step = verifyTotp(user.totp_secret, body.code, user.totp_last_step);
-  if (step == null) fail(400, 'That code is not right. Enter the current 6-digit code from your authenticator app.');
+  if (step == null) { registerFail(key); fail(400, 'That code is not right. Enter the current 6-digit code from your authenticator app.'); }
+  attempts.delete(key);
   clearTwoFactor(user.id);
   audit(user.id, 'user.2fa_disabled', 'self', ip);
   return { user: publicUser({ ...user, totp_enabled: 0 }) };
@@ -403,7 +424,15 @@ route('GET', '/api/me/activity', ANY, ({ user }) => db.prepare(`SELECT action, d
   WHERE user_id=? AND (action LIKE 'auth.%' OR action LIKE 'user.2fa%' OR action='user.password_changed') ORDER BY id DESC LIMIT 15`).all(user.id));
 
 route('POST', '/api/me/password', ANY, ({ user, body, ip }) => {
-  if (!verifyPassword(String(body.current ?? ''), user.password_hash)) fail(400, 'Current password is incorrect');
+  // Someone who got hold of a signed-in session cannot guess the password here without limit.
+  const key = `reauth|${user.id}`;
+  checkLock(key);
+  if (!verifyPassword(String(body.current ?? ''), user.password_hash)) {
+    registerFail(key);
+    audit(user.id, 'auth.reauth_failed', 'change password', ip);
+    fail(400, 'Current password is incorrect');
+  }
+  attempts.delete(key);
   if (!passwordOk(body.next)) fail(400, PASSWORD_RULE);
   db.prepare('UPDATE users SET password_hash=?, must_change_password=0, default_password=0 WHERE id=?').run(hashPassword(body.next), user.id);
   db.prepare('DELETE FROM sessions WHERE user_id=? AND token_hash<>?').run(user.id, user.token_hash);
@@ -906,7 +935,7 @@ function staffInput(body, isAdmin, pid) {
     email: str(body.email, 120).toLowerCase(),
     ...shiftTimes(body),
     work_days: WORK_DAYS.test(String(body.work_days || '')) ? String(body.work_days) : fail(400, 'Choose at least one working day'),
-    hire_date: body.hire_date ? (DATE.test(body.hire_date) ? body.hire_date : fail(400, 'Invalid hire date')) : null,
+    hire_date: body.hire_date ? (isDate(body.hire_date) ? body.hire_date : fail(400, 'Invalid hire date')) : null,
     emergency_name: str(body.emergency_name, 100), emergency_phone: str(body.emergency_phone, 40),
     address: str(body.address, 160), notes: str(body.notes, 1000),
     department_id: body.department_id ? Number(body.department_id) : null,
@@ -1015,8 +1044,8 @@ route('GET', '/api/breaks', MANAGER, ({ user, query }) => {
   const p = db.prepare('SELECT id, timezone, owner_id FROM properties WHERE id=?').get(pids[0]);
   const rules = getRules(p.owner_id);
   const today = todayIn(p.timezone);
-  const from = DATE.test(query.get('from') || '') ? query.get('from') : today;
-  const to = DATE.test(query.get('to') || '') ? query.get('to') : today;
+  const from = isDate(query.get('from') || '') ? query.get('from') : today;
+  const to = isDate(query.get('to') || '') ? query.get('to') : today;
   const evs = db.prepare(`SELECT id, staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events
     WHERE property_id IN ${inList(pids)} AND local_date>=? AND local_date<=? ORDER BY at, id`).all(...pids, addDays(from, -1), addDays(to, 1));
   const names = new Map(db.prepare(`SELECT id, name, position FROM staff WHERE id IN (SELECT DISTINCT staff_id FROM events WHERE property_id IN ${inList(pids)} AND local_date>=?)`).all(...pids, addDays(from, -1)).map((s) => [s.id, s]));
@@ -1070,8 +1099,8 @@ route('POST', '/api/leave', MANAGER, ({ user, body, ip }) => {
   const s = staffInScope(user, Number(body.staff_id));
   const status = body.status === 'pending' ? 'pending' : 'approved';
   const type = LEAVE_TYPES.includes(body.type) ? body.type : fail(400, 'Choose a type of leave');
-  const start = DATE.test(body.start_date || '') ? body.start_date : fail(400, 'Choose the first day of leave');
-  const end = DATE.test(body.end_date || '') ? body.end_date : fail(400, 'Choose the last day of leave');
+  const start = isDate(body.start_date || '') ? body.start_date : fail(400, 'Choose the first day of leave');
+  const end = isDate(body.end_date || '') ? body.end_date : fail(400, 'Choose the last day of leave');
   if (end < start) fail(400, 'The last day must be on or after the first day');
   if ((Date.parse(end) - Date.parse(start)) / 864e5 > 60) fail(400, 'Leave can be at most 60 days at a time');
   const reason = str(body.reason, 500);
@@ -1176,7 +1205,7 @@ route('DELETE', '/api/designations/:id', MANAGER, ({ user, params, ip }) => {
 function rosterFor(pids, weekParam, onlyStaffId) {
   const tz = pids.length === 1 ? db.prepare('SELECT timezone FROM properties WHERE id=?').get(pids[0]).timezone : getSettings().timezone;
   const today = todayIn(tz);
-  const base = DATE.test(weekParam || '') ? weekParam : today;
+  const base = isDate(weekParam || '') ? weekParam : today;
   const start = addDays(base, -((weekdayOf(base) + 6) % 7));
   const end = addDays(start, 6);
   const dates = Array.from({ length: 7 }, (_, i) => addDays(start, i));
@@ -1221,8 +1250,8 @@ route('GET', '/api/events', MANAGER, ({ user, query }) => {
   const sid = Number(query.get('staff_id'));
   if (sid) { where.push('e.staff_id=?'); args.push(sid); }
   const from = query.get('from'); const to = query.get('to');
-  if (from && DATE.test(from)) { where.push('e.local_date>=?'); args.push(from); }
-  if (to && DATE.test(to)) { where.push('e.local_date<=?'); args.push(to); }
+  if (from && isDate(from)) { where.push('e.local_date>=?'); args.push(from); }
+  if (to && isDate(to)) { where.push('e.local_date<=?'); args.push(to); }
   const type = query.get('type');
   if (['in', 'out', 'break_start', 'break_end'].includes(type)) { where.push('e.type=?'); args.push(type); }
   if (query.get('late') === '1') where.push('e.late_minutes>0');
@@ -1257,7 +1286,7 @@ route('PATCH', '/api/events/:id', MANAGER, ({ user, body, params, ip }) => {
   assertProperty(user, e.property_id);
   if (e.staff_user_id === user.id) fail(403, 'You cannot correct your own attendance entries. Send a correction request to your owner instead.');
   const reason = need(str(body.edit_reason, 200), 'A reason for the correction');
-  if (!DATE.test(body.date || '') || !HHMM.test(body.time || '')) fail(400, 'Enter a valid date and time');
+  if (!isDate(body.date || '') || !HHMM.test(body.time || '')) fail(400, 'Enter a valid date and time');
   const at = zonedToUtc(body.date, toMin(body.time), e.timezone);
   applyCorrection(e, at, { by: user.id, reason, note: body.note === undefined ? e.note : str(body.note, 300) });
   audit(user.id, 'event.corrected', `${e.staff_name} ${e.type}: ${e.at} -> ${at.toISOString()} (${reason})`, ip);
@@ -1270,7 +1299,7 @@ route('POST', '/api/corrections', MANAGER, ({ user, body, ip }) => {
   if (e.staff_user_id !== user.id) fail(403, 'Use "Correct" for other people\'s entries. Requests are only for your own attendance.');
   if (db.prepare("SELECT 1 FROM correction_requests WHERE event_id=? AND status='pending'").get(e.id)) fail(409, 'You already asked for this entry to be corrected');
   const reason = need(str(body.reason, 300), 'A reason');
-  if (!DATE.test(body.date || '') || !HHMM.test(body.time || '')) fail(400, 'Enter a valid date and time');
+  if (!isDate(body.date || '') || !HHMM.test(body.time || '')) fail(400, 'Enter a valid date and time');
   const at = zonedToUtc(body.date, toMin(body.time), e.timezone);
   if (at.getTime() > Date.now()) fail(400, 'A corrected time cannot be in the future');
   const id = Number(db.prepare(`INSERT INTO correction_requests (event_id, staff_id, property_id, requested_by, current_at, requested_at, reason, created_at) VALUES (?,?,?,?,?,?,?,?)`)
@@ -1675,8 +1704,8 @@ route('GET', '/api/owner/managers', OWNER, ({ user, query }) => {
 route('GET', '/api/owner/manager-attendance', OWNER, ({ user, query }) => {
   const pids = propsFromQuery(user, query);
   const fallback = todayIn(getSettings().timezone);
-  const from = DATE.test(query.get('from') || '') ? query.get('from') : addDays(fallback, -6);
-  const to = DATE.test(query.get('to') || '') ? query.get('to') : fallback;
+  const from = isDate(query.get('from') || '') ? query.get('from') : addDays(fallback, -6);
+  const to = isDate(query.get('to') || '') ? query.get('to') : fallback;
   if (from > to) fail(400, '"From" must be before "To"');
   const mgr = new Map(db.prepare(`SELECT s.id, s.name, s.position, s.shift_start, s.shift_end, s.split_start, s.split_end, p.name AS property_name, p.timezone FROM staff s
     JOIN users u ON u.id=s.user_id AND u.role='manager' JOIN properties p ON p.id=s.property_id WHERE s.property_id IN ${inList(pids)}`).all(...pids).map((m) => [m.id, m]));
@@ -1736,8 +1765,8 @@ route('GET', '/api/reports', MANAGER, ({ user, query }) => {
   const p = db.prepare('SELECT id, name, timezone, owner_id FROM properties WHERE id=?').get(pids[0]);
   const rules = getRules(p.owner_id);
   const today = todayIn(p.timezone);
-  const from = DATE.test(query.get('from') || '') ? query.get('from') : addDays(today, -6);
-  const to = DATE.test(query.get('to') || '') ? query.get('to') : today;
+  const from = isDate(query.get('from') || '') ? query.get('from') : addDays(today, -6);
+  const to = isDate(query.get('to') || '') ? query.get('to') : today;
   if (from > to) fail(400, '"From" must be before "To"');
   if ((Date.parse(to) - Date.parse(from)) / 864e5 > 366) fail(400, 'Choose at most one year');
   const evs = db.prepare(`SELECT id, staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events
@@ -2039,7 +2068,7 @@ route('PUT', '/api/billing/owners/:id', ADMIN, ({ user, body, params, ip }) => {
   const o = db.prepare("SELECT id, name, company FROM users WHERE id=? AND role='owner'").get(params.id) || fail(404, 'Owner not found');
   const plan = db.prepare('SELECT * FROM plans WHERE id=?').get(Number(body.plan_id)) || fail(400, 'Choose a plan');
   const status = SUB_STATUSES.includes(body.status) ? body.status : fail(400, 'Choose a status');
-  const renews = body.renews_on ? (DATE.test(body.renews_on) ? body.renews_on : fail(400, 'Invalid renewal date')) : null;
+  const renews = body.renews_on ? (isDate(body.renews_on) ? body.renews_on : fail(400, 'Invalid renewal date')) : null;
   const now = new Date().toISOString();
   db.prepare(`INSERT INTO owner_subscriptions (owner_id, plan_id, status, started_on, renews_on, notes, updated_at) VALUES (?,?,?,?,?,?,?)
     ON CONFLICT(owner_id) DO UPDATE SET plan_id=excluded.plan_id, status=excluded.status, renews_on=excluded.renews_on, notes=excluded.notes, updated_at=excluded.updated_at`)
@@ -2067,7 +2096,7 @@ route('POST', '/api/billing/invoices/:id', ADMIN, ({ user, body, params, ip }) =
   const inv = db.prepare('SELECT * FROM owner_invoices WHERE id=?').get(params.id) || fail(404, 'Invoice not found');
   if (body.status === 'paid') {
     if (inv.status !== 'due') fail(409, `This invoice is ${inv.status}`);
-    const paidOn = DATE.test(body.paid_on || '') ? body.paid_on : new Date().toISOString().slice(0, 10);
+    const paidOn = isDate(body.paid_on || '') ? body.paid_on : new Date().toISOString().slice(0, 10);
     db.prepare("UPDATE owner_invoices SET status='paid', paid_on=?, method=?, reference=? WHERE id=?").run(paidOn, str(body.method, 40), str(body.reference, 80), inv.id);
     audit(user.id, 'billing.invoice_paid', `${inv.number} $${inv.amount} ${str(body.method, 40)}`, ip);
   } else if (body.status === 'void') {
@@ -2229,8 +2258,11 @@ function serveStatic(req, res, url) {
   if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); return res.end(); }
   let rel;
   try { rel = decodeURIComponent(url.pathname); } catch { res.writeHead(400); return res.end(); }
+  if (rel.includes('\0')) { res.writeHead(400); return res.end(); }
   let file = path.normalize(path.join(PUBLIC, rel));
-  if (!file.startsWith(PUBLIC)) { res.writeHead(403); return res.end(); }
+  // must be inside public/ itself: a plain prefix check would also accept a sibling folder such as public-old/
+  const inside = path.relative(PUBLIC, file);
+  if (inside === '..' || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside)) { res.writeHead(403); return res.end(); }
   if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(PUBLIC, 'index.html'); // SPA fallback
   const ext = path.extname(file);
   res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Cache-Control': 'no-cache' });

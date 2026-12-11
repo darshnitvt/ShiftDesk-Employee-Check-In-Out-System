@@ -1,0 +1,281 @@
+# ShiftDesk: how the system works
+
+ShiftDesk records staff attendance for hotels and motels. Three kinds of people sign in, each with their own panel.
+Employees don't sign in: their hotel manager records their attendance for them.
+
+This document shows the system as simple flowcharts: who uses it, what each module does, and how the main tasks
+flow from start to finish. The diagrams display on GitHub. To see them locally, open
+[system-flow.html](system-flow.html) in a browser (it needs an internet connection to draw the diagrams).
+
+---
+
+## 1. Users
+
+| User | Signs in? | In one sentence |
+|---|---|---|
+| **Super Admin** | Yes | Runs the ShiftDesk platform: creates owners, bills them, keeps the system healthy. Never sees hotel staff or attendance. |
+| **Owner** | Yes | Owns one or more hotels: follows their managers, sets the attendance rules, approves corrections to a manager's own times. |
+| **Hotel Manager** | Yes | Runs one hotel day to day: checks staff in and out, breaks, shifts, leave, departments, staff records. |
+| **Employee** | No | Works the shifts. Their manager records everything for them. |
+
+Each level only sees the level directly below it:
+
+```mermaid
+flowchart TD
+    SA["Super Admin<br/>runs the platform"] -->|creates and bills| OW["Owner<br/>owns hotels"]
+    OW -->|creates and follows| MG["Hotel Manager<br/>runs one hotel"]
+    MG -->|records attendance for| EM["Employee<br/>does not sign in"]
+```
+
+---
+
+## 2. System overview
+
+```mermaid
+flowchart LR
+    subgraph People
+        SA[Super Admin]
+        OW[Owner]
+        MG[Hotel Manager]
+    end
+    People -->|web browser| UI["ShiftDesk web app<br/>screens for each role"]
+    UI -->|secure API calls| SV["ShiftDesk server<br/>checks role and hotel on every request"]
+    SV --> DB[("Database<br/>hotels, people, attendance,<br/>leave, billing, audit log")]
+    SV --> BK[("Daily backups<br/>newest 14 kept")]
+    SV --> AL["Live alerts<br/>breaks, no-shows,<br/>missed check-outs, overtime"]
+    AL --> UI
+```
+
+---
+
+## 3. Signing in
+
+Everyone signs in with a username such as `olivia_manager_seasidegrandhotel@shiftdesk`.
+
+```mermaid
+flowchart TD
+    A([Open ShiftDesk]) --> B[Enter username and password]
+    B --> C{5 wrong tries<br/>in 15 minutes?}
+    C -->|Yes| C1[Locked for 15 minutes] --> B
+    C -->|No| D{Password right?}
+    D -->|No| D1[Invalid username or password] --> B
+    D -->|Yes| E{Hotel or owner<br/>account disabled?}
+    E -->|Yes| E1[Sign-in refused] --> Z([End])
+    E -->|No| F{2-step verification on?}
+    F -->|Yes| G[Enter 6-digit code from the<br/>authenticator app, or a recovery code]
+    G --> G1{Code right?}
+    G1 -->|No, 5 times| B
+    G1 -->|No| G
+    G1 -->|Yes| H
+    F -->|No| H{Password set by someone else?}
+    H -->|Yes| H1[Must choose a new password<br/>before anything else works] --> I
+    H -->|No| I{2-step required for<br/>this role but not set up?}
+    I -->|Yes| I1[Set up the authenticator app first] --> J
+    I -->|No| J([Open the panel for their role])
+```
+
+---
+
+## 4. Modules: who can reach what
+
+```mermaid
+flowchart TB
+    subgraph SAP["Super Admin panel"]
+        direction TB
+        SA1[Dashboard]
+        SA2[Owners and their hotels]
+        SA3[Subscriptions and billing]
+        SA4[Reports and analytics]
+        SA5[Announcements to owners]
+        SA6[Audit log of owners]
+        SA7[Roles and permissions, read-only]
+        SA8[Platform settings and security policies]
+        SA9[System health and backups]
+    end
+    subgraph OWP["Owner panel"]
+        direction TB
+        OW1[Dashboard of all their hotels]
+        OW2[My hotels]
+        OW3[Managers: accounts, hours, attendance]
+        OW4[All employees: names and roles, share between hotels]
+        OW5[Manager attendance and correction requests]
+        OW6[Reports and analytics]
+        OW7[Announcements to managers]
+        OW8[Audit log of their managers]
+        OW9[Settings: attendance rules, breaks, permissions]
+    end
+    subgraph MGP["Hotel Manager panel"]
+        direction TB
+        MG1[Dashboard with live alerts]
+        MG2[Time clock: check in, breaks, check out]
+        MG3[Breaks]
+        MG4[Shifts: weekly roster, split shifts]
+        MG5[Leave]
+        MG6[Departments and job titles]
+        MG7[Staff records and profiles]
+        MG8[Attendance logs and corrections]
+        MG9[Reports]
+        MG10[My attendance and my audit log]
+        MG11[Announcements and hotel settings, read-only]
+    end
+    ALL["Every role: My Profile, password,<br/>2-step verification, signed-in devices,<br/>notification bell, light and dark theme"]
+    SAP --- ALL
+    OWP --- ALL
+    MGP --- ALL
+```
+
+---
+
+## 5. A working day: attendance
+
+The manager records every action on the time clock. The server's clock is used for every entry, so times can't be
+typed in by hand.
+
+```mermaid
+flowchart TD
+    A([Employee arrives]) --> B{On approved leave today?}
+    B -->|Yes| B1[No check-in expected,<br/>no absence alert]
+    B -->|No| C{Already checked in and out<br/>for this shift?}
+    C -->|Yes| C1[Refused: shift completed,<br/>next check-in at the next shift]
+    C -->|No| D[Manager taps Check in]
+    D --> E{Later than the grace period?}
+    E -->|Yes| E1[Marked late, by how many minutes]
+    E -->|No| F[On duty]
+    E1 --> F
+    F --> G{Break?}
+    G -->|Yes| H[Manager records the break and its reason:<br/>Lunch, Tea/Coffee, Emergency, Medical, Personal, Other]
+    H --> I{Break longer than allowed?}
+    I -->|Yes| I1[Alert: break overdue]
+    I -->|No| J[Manager taps End break]
+    I1 --> J
+    J --> F
+    G -->|No| K[Manager taps Check out]
+    K --> L[Hours worked = time on duty minus unpaid breaks]
+    L --> M([Shift complete])
+    F -.->|still checked in long after the shift ends| N[Alert: missed check-out]
+    A -.->|not checked in after the shift starts| O[Alert: no-show]
+    F -.->|close to or past the overtime limit| P[Alert: overtime]
+```
+
+Emergency and medical breaks are also listed for the manager to mark as reviewed.
+
+---
+
+## 6. Fixing a wrong time (corrections)
+
+```mermaid
+flowchart TD
+    A([A check-in or check-out time is wrong]) --> B{Whose entry is it?}
+    B -->|A staff member's| C[Manager corrects it and gives a reason]
+    C --> D[New time saved, original time kept,<br/>written to the audit log]
+    B -->|The manager's own| E[Manager sends a correction request to the owner]
+    E --> F{Owner decides}
+    F -->|Approve| D
+    F -->|Reject, with a reason| G[Time stays as it was,<br/>manager sees the reason]
+```
+
+---
+
+## 7. Leave
+
+```mermaid
+flowchart TD
+    A([Employee asks for time off]) --> B[Manager records the leave:<br/>Annual, Sick, Casual, Emergency, Unpaid or Other]
+    B --> C{Overlaps leave already<br/>approved or waiting?}
+    C -->|Yes| C1[Refused]
+    C -->|No| D{Approve now?}
+    D -->|Yes| E[Approved]
+    D -->|Later| F[Waiting for a decision] --> G{Manager decides}
+    G -->|Approve| E
+    G -->|Reject, with a reason| H[Rejected]
+    E --> I[Shows on the weekly roster,<br/>no absence alerts on those days]
+    E --> J[Can still be cancelled by the manager]
+```
+
+---
+
+## 8. Owners, hotels and billing (Super Admin)
+
+```mermaid
+flowchart TD
+    A([New hotel group signs up]) --> B[Super Admin creates the owner<br/>and ticks the hotels they own]
+    B --> C[Owner gets a temporary password,<br/>must change it at first sign-in]
+    B --> D[Subscription: price per hotel per month]
+    D --> E[Each month: generate invoices]
+    E --> F{Paid?}
+    F -->|Yes| G[Record the payment:<br/>date, method, reference]
+    F -->|Not by the due date| H[Shown as overdue,<br/>alert on the dashboard]
+    C --> I[Owner creates a manager for each hotel]
+    I --> J[Manager adds staff, sets shifts<br/>and starts recording attendance]
+```
+
+ShiftDesk keeps the billing records; it does not charge cards.
+
+---
+
+## 9. Use cases by user
+
+### Super Admin
+| Use case | Where |
+|---|---|
+| Create, edit and disable owners; give them hotels | Owners |
+| Register a hotel, activate or deactivate it | Owners → owner page |
+| Set plan prices, change an owner's subscription | Subscriptions & Billing |
+| Generate monthly invoices, record payments, void unpaid invoices | Subscriptions & Billing |
+| Send announcements to all or chosen owners | Notifications & Announcements |
+| See what owners did | Audit Logs |
+| Reset an owner's password or 2-step verification | Owners → owner page |
+| Set security policies: require 2-step, session length | Platform Settings |
+| Check system health, make and download backups | System Health & Backups |
+
+### Owner
+| Use case | Where |
+|---|---|
+| See today's attendance, lateness and hours across all hotels | Dashboard |
+| Open one hotel: its manager, figures, departments, employees | My Hotels |
+| Create managers, edit them, reset their password or 2-step | Managers |
+| Follow a manager's hours and attendance history | Managers, Manager attendance |
+| Approve or reject a manager's request to correct their own time | Manager attendance |
+| Let an employee also work at another of their hotels | All Employees → Share |
+| Set attendance rules, break allowances, paid breaks and manager permissions | Settings |
+| Send announcements to their managers | Notifications & Announcements |
+| Compare hotels: hours, punctuality, workforce | Reports & Analytics |
+
+### Hotel Manager
+| Use case | Where |
+|---|---|
+| Check staff in and out, record and end breaks | Time clock |
+| Act on live alerts: overdue breaks, no-shows, missed check-outs, overtime | Dashboard, bell |
+| Review emergency and medical breaks | Breaks |
+| Set shift times and working days, including split shifts | Shifts |
+| Record leave, approve or reject it, cancel it | Leave |
+| Create departments and job titles | Departments |
+| Add and edit staff, photo, employment status | Staff |
+| Correct a staff member's entry with a reason | Attendance logs |
+| Ask the owner to correct their own entry | My attendance |
+| Run and export reports: CSV, Excel, PDF | Reports |
+| Keep their contact number up to date | My Profile |
+
+### Employee
+| Use case | How |
+|---|---|
+| Start and end a shift | The manager checks them in and out |
+| Take a break | The manager records it |
+| Take leave | The manager records it |
+
+---
+
+## 10. Rules the system enforces
+
+| Rule | What happens |
+|---|---|
+| One check-in per shift | After checking in and out, no new check-in until the next scheduled shift. Overnight shifts count as the day they started. |
+| Server clock only | Check-in and check-out times come from the server, never from a typed time. |
+| Corrections keep a trail | Every changed time keeps the original and needs a reason. |
+| Managers can't correct their own times | They send a request; the owner decides. |
+| Each role sees only its own level | Super Admin: owners. Owner: their own hotels and managers. Manager: their own hotel. |
+| No pay or payroll | Pay rates are switched off for every role. Saved rates stay in the database, unseen. |
+| Sign-in lock | 5 wrong passwords or codes lock that sign-in for 15 minutes. Wrong current passwords when changing a password are limited the same way. |
+| Temporary passwords | Must be changed before anything else works. |
+| Real dates only | Dates such as 31 February are refused. |
+| Everything is logged | Every change goes to the audit log. |
