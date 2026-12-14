@@ -1,18 +1,30 @@
 {
   "name": "shiftdesk",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "description": "Multi-property staff check-in / check-out system for hotels and motels",
   "type": "module",
   "main": "server.js",
-  "engines": { "node": ">=22.13" },
+  "engines": {
+    "node": ">=22.13"
+  },
   "scripts": {
-    "start": "node --no-warnings=ExperimentalWarning server.js",
-    "reset-database": "node --no-warnings=ExperimentalWarning server.js --reset",
-    "restore-database": "node --no-warnings=ExperimentalWarning server.js --restore",
-    "test": "node --no-warnings=ExperimentalWarning --test \"tests/*.test.js\"",
+    "start": "node --env-file-if-exists=.env server.js",
+    "db:migrate": "node --env-file-if-exists=.env scripts/migrate.js",
+    "db:import-sqlite": "node --no-warnings=ExperimentalWarning --env-file-if-exists=.env scripts/import-sqlite.js",
+    "db:backup": "node --env-file-if-exists=.env scripts/backup.js",
+    "db:restore": "node --env-file-if-exists=.env scripts/restore.js",
+    "test": "node --test --test-concurrency=1 \"tests/*.test.js\"",
     "test:unit": "node --test tests/time.test.js tests/totp.test.js",
-    "test:smoke": "node --no-warnings=ExperimentalWarning --test tests/smoke.test.js"
+    "test:smoke": "node --test tests/smoke.test.js"
   },
   "license": "UNLICENSED",
-  "private": true
+  "private": true,
+  "dependencies": {
+    "@supabase/server": "^1.10.0",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3",
+    "@electric-sql/pglite-socket": "^0.3.4"
+  }
 }

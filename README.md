@@ -14,13 +14,19 @@ leave. (The employee portal was removed on purpose and may come back later; the 
 
 ## Getting started
 
-Requires **Node.js 22.13+** (it uses Node's built-in SQLite). There are **no npm dependencies** to install.
+Requires **Node.js 22.13+** and a **PostgreSQL** database (Supabase in production). Settings go in a `.env` file:
+copy `.env.example` to `.env` and fill it in (`.env` is never committed).
 
 ```bash
-npm start                # http://localhost:3000
-npm run reset-database   # back up the current database to data/backups/, then start from scratch
-npm run restore-database -- data/backups/<file>.db   # put a backup back (the current database is saved first)
+npm install
+npm run db:migrate          # create the tables; on an empty database also adds the demo data (--no-seed to skip)
+npm start                   # http://localhost:3000
+npm run db:backup           # save a backup (Supabase Storage, or data/backups/ locally)
+npm run db:restore -- <file or backup name> [--replace]   # put a backup back (--replace saves the current data first)
+npm run db:import-sqlite    # one-off: copy the old data/shiftdesk.db into PostgreSQL
 ```
+
+**Going live on Vercel:** follow [docs/DEPLOY_VERCEL.md](docs/DEPLOY_VERCEL.md) step by step.
 
 Use a different port with `PORT=4000 npm start` (PowerShell: `$env:PORT=4000; npm start`).
 
@@ -71,7 +77,7 @@ and 30 days of attendance history, so every screen has data from the first sign-
 
 **Upgrading an existing database** keeps all its data. If it has the demo hotels, the demo owners, subscriptions,
 invoices, announcements and audit history are added automatically the first time the new version starts. Otherwise
-create owners under **Owners** and tick their hotels, or run `npm run reset-database` to start again with the full demo.
+create owners under **Owners** and tick their hotels, or run `npm run db:migrate` on an empty database to start again with the full demo.
 
 ## Features
 
@@ -87,7 +93,7 @@ create owners under **Owners** and tick their hotels, or run `npm run reset-data
 | **Roles & Permissions** | Read-only: what each role does, and the default permissions a new owner starts with. Each owner changes them for their own hotels. |
 | **Platform Settings** | Branding, the platform time zone and security policies (require 2-step for owners, managers or super admins; session length). |
 | **Subscriptions & Billing** | One subscription per owner, priced **per hotel per month** (3 active hotels on the $99 plan = $297). Plans, owner subscriptions, monthly invoices and payments. ShiftDesk keeps the records; it does not charge cards. |
-| **System Health & Backups** | Application status, database integrity and size, disk space, recent errors, and backups (automatic daily copies, newest 14 kept, plus manual backup and download). |
+| **System Health & Backups** | Application status, database health and size, recent errors, and backups (automatic copies from the scheduled job: all from the last 2 days, then one a day for 30 days; plus manual backup and download). |
 | **My Profile** | Profile details, password, 2-step verification and recent sign-in activity. |
 
 The server enforces this split: the Super Admin's account is refused by every hotel endpoint (staff, attendance,
@@ -162,18 +168,22 @@ How it's protected:
 
 ## Deploying
 
+**Vercel + Supabase (recommended):** see [docs/DEPLOY_VERCEL.md](docs/DEPLOY_VERCEL.md). On Vercel the web page is served from `public/`,
+the API runs as one function (`api/index.js`), sessions, sign-in locks and 2-step tickets live in the database, and a scheduled job
+(`/api/cron/maintenance`, protected by `CRON_SECRET`) makes the automatic backups into a private Supabase Storage bucket.
+
+**Your own server:**
 - Serve it over **HTTPS** behind a reverse proxy (nginx, Caddy, IIS), and set `NODE_ENV=production` to add the `Secure` flag to the session cookie.
 - Behind a reverse proxy, also set `TRUST_PROXY=1` and have the proxy send `X-Forwarded-For` (nginx:
   `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`). Otherwise every visitor looks like the proxy's
   address: the sign-in lock would lock everyone out together and the audit log would show only the proxy's IP.
   Don't set it without a proxy, or visitors could fake their address.
-- Set `SHIFTDESK_DATA_DIR` to keep the database outside the app folder, e.g. `SHIFTDESK_DATA_DIR=/var/lib/shiftdesk`.
+- The server runs the clean-up and backup job itself every hour (set `SHIFTDESK_NO_MAINTENANCE=1` to turn that off).
 - **Back up regularly**:
-  - ShiftDesk makes an automatic copy every day (newest 14 kept). **System Health & Backups** makes and downloads copies on demand.
-  - `npm run reset-database` always saves a copy to `data/backups/` before it wipes anything.
-  - `npm run restore-database -- <file>` checks the backup, saves the current database, then puts the backup in place.
-  - **Also back up `data/secret.key`.** It decrypts the 2-step secrets; without it, everyone with 2-step on needs a reset.
-    Alternatively set `SHIFTDESK_SECRET_KEY` to a long random value in the environment and keep that safe instead.
+  - **System Health & Backups** makes and downloads copies on demand; `npm run db:backup` does the same from the command line.
+  - `npm run db:restore -- <file> --replace` saves the current data first, then puts the backup in place.
+  - **Keep the secret key safe** (`SHIFTDESK_SECRET_KEY_HEX`, or `data/secret.key` in development). It decrypts the 2-step secrets;
+    without it, everyone with 2-step on needs a reset. It is not inside the backups.
 - Run it under a process manager, such as systemd, pm2 or a Windows service, so it restarts automatically.
 
 ## Security
@@ -206,31 +216,36 @@ How it's protected:
 ## Project layout
 ```
 server.js          HTTP server, router, auth, API endpoints, notification engine
-src/db.js          SQLite schema, migrations, settings, password hashing, initial data
+src/db.js          PostgreSQL connection, transactions, settings, password hashing, initial data
+src/schema.sql     the database tables (applied by npm run db:migrate; safe to run again)
+src/backup.js      backups: export / import, Supabase Storage or a local folder
+api/index.js       Vercel entry point (the whole API is one function)
+scripts/           db:migrate, db:import-sqlite, db:backup, db:restore, and the Vercel build check
 src/time.js        time-zone maths, schedules, late detection, shift/hours calculation
 src/totp.js        authenticator-app codes for 2-step verification (RFC 6238)
 public/index.html  app shell
 public/css/app.css design tokens (light + dark), components, responsive layout
 public/js/app.js   front-end views (vanilla JS, no build step)
 public/js/qr.js    QR code generator for the authenticator setup (no third-party service)
-data/              SQLite database and backups (created on first run)
+data/              development only: local backups and secret.key (never committed)
 tests/             unit tests (time maths, 2-step codes) and an end-to-end smoke test
-docs/              SYSTEM_FLOW.md and system-flow.html: users, modules and flowcharts
+docs/              system flow and documentation, VERCEL_MIGRATION_PLAN.md, DEPLOY_VERCEL.md
 ```
 
 ## Tests
 
-No packages to install: the tests use Node's built-in test runner.
+The tests use Node's built-in test runner and an embedded PostgreSQL (PGlite), so no database server or Supabase account is needed.
 
 ```bash
-npm test            # everything (about 10 seconds)
+npm test            # everything (about 40 seconds)
 npm run test:unit   # time-zone, shift and 2-step code maths only
 npm run test:smoke  # end-to-end: starts a private server with a fresh demo database
 ```
 
 The smoke test signs in as every role and goes through every module over the API: sign-in and lockout, role separation,
 owners and billing, backups, managers, staff, departments, shifts, the time clock, breaks, leave, corrections, shared
-employees, reports, the audit log and 2-step verification. It never touches your own `data/` folder. Run `npm test`
+employees, reports, the audit log and 2-step verification. `tests/serverless.test.js` checks the serverless behaviour: two server instances sharing one database (sessions, lockout, 2-step
+tickets), the scheduled job, backup and restore, and importing an old SQLite file. Tests never touch your own database. Run `npm test`
 before every commit.
 
 ## Typography: Manrope

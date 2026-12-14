@@ -1,6 +1,9 @@
-// Test helpers: start a private ShiftDesk server on a free port with a throwaway database,
-// and a tiny API client that keeps its own session cookie (one client = one signed-in browser).
+// Test helpers: start a private ShiftDesk server on a free port with a throwaway PostgreSQL database
+// (PGlite: real Postgres running inside the test process, nothing to install), and a tiny API client that keeps its
+// own session cookie (one client = one signed-in browser). Tests never touch the database in your .env file.
 import { spawn } from 'node:child_process';
+import { PGlite } from '@electric-sql/pglite';
+import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,13 +19,47 @@ const freePort = () => new Promise((resolve, reject) => {
   srv.listen(0, '127.0.0.1', () => { const { port } = srv.address(); srv.close(() => resolve(port)); });
 });
 
-/** Starts the server with a fresh database (the demo data is created on first start). */
-export async function startServer() {
+/** A new, empty Postgres database reachable at the returned url. */
+export async function startDatabase({ maxConnections = 1 } = {}) {
+  const pg = await PGlite.create();
+  // PGlite serves one connection at a time; more are multiplexed (fine for requests sent one after another)
+  const server = new PGLiteSocketServer({ db: pg, port: 0, host: '127.0.0.1', maxConnections });
+  await server.start();
+  const { port } = server.server.address();
+  return { url: `postgres://postgres:postgres@127.0.0.1:${port}/postgres`, async stop() { await server.stop(); await pg.close(); } };
+}
+
+export const CRON_SECRET = 'test-cron-secret-0123456789';
+/** Environment for the app: only the test database; production settings from the shell are left out. */
+function testEnv(extra) {
+  const env = { ...process.env };
+  for (const k of ['DATABASE_URL_DIRECT', 'DATABASE_CA', 'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_BACKUP_BUCKET', 'VERCEL', 'VERCEL_ENV',
+    'SHIFTDESK_SECRET_KEY', 'SHIFTDESK_SECRET_KEY_HEX', 'NODE_OPTIONS']) delete env[k];
+  // one connection: PGlite is a single-connection database
+  return { ...env, NODE_ENV: 'test', TRUST_PROXY: '', PG_POOL_MAX: '1', CRON_SECRET, SHIFTDESK_NO_MAINTENANCE: '1', ...extra };
+}
+/** Runs a script from scripts/ against a database. Resolves with its output; rejects if it fails. */
+export function runScript(script, args, env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--no-warnings=ExperimentalWarning', path.join('scripts', script), ...args], { cwd: ROOT, env: testEnv(env), stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { out += d; });
+    child.on('exit', (code) => (code === 0 ? resolve(out) : reject(Object.assign(new Error(`${script} failed (${code}):\n${out}`), { out, code }))));
+  });
+}
+
+/** Starts the server with a fresh database holding the demo data (unless options.database is given: then that one is used as it is). */
+export async function startServer(options = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shiftdesk-test-'));
+  const database = options.database ?? await startDatabase();
+  const ownDb = !options.database;
+  const env = { DATABASE_URL: database.url, SHIFTDESK_DATA_DIR: dataDir, ...options.env };
+  if (ownDb) await runScript('migrate.js', [], env);
   const port = await freePort();
   const child = spawn(process.execPath, ['--no-warnings=ExperimentalWarning', 'server.js'], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(port), SHIFTDESK_DATA_DIR: dataDir, NODE_ENV: 'test', TRUST_PROXY: '' },
+    env: testEnv({ ...env, PORT: String(port) }),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let log = '';
@@ -37,11 +74,12 @@ export async function startServer() {
     await new Promise((r) => setTimeout(r, 150));
   }
   return {
-    base, dataDir,
+    base, dataDir, database,
     log: () => log,
     async stop() {
       child.kill();
       await new Promise((r) => (child.exitCode != null ? r() : child.once('exit', r)));
+      if (ownDb) await database.stop();
       fs.rmSync(dataDir, { recursive: true, force: true });
     },
   };

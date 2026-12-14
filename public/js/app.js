@@ -3056,10 +3056,9 @@ async function viewSystem(el) {
   const draw = async () => {
     const d = await api('GET', '/api/admin/health');
     const tz = S.settings.timezone;
-    const st = { healthy: ['on_duty', 'All systems healthy', 'The application is running and the database passed its integrity check.'],
-      degraded: ['on_break', 'Running with recent errors', 'The database is fine, but the server reported errors in the last hour. See "Recent errors" below.'],
-      error: ['late', 'Database problem', 'The database integrity check failed. Download a backup and contact support.'] }[d.status];
-    const disk = d.storage.disk;
+    const st = { healthy: ['on_duty', 'All systems healthy', 'The application is running and the database answered its health check.'],
+      degraded: ['on_break', 'Running with recent errors', 'The database is fine, but the server reported errors in the last hour or the last backup failed. See below.'],
+      error: ['late', 'Database problem', 'The database did not answer its health check. Check the database service, then try again.'] }[d.status];
     const kv = (k, v) => `<div class="kv-row"><span>${k}</span><b>${v}</b></div>`;
     el.innerHTML = `
       ${pageHead({ title: 'System Health & Backups', sub: 'Application status, database health, storage, errors and backup copies.',
@@ -3067,8 +3066,8 @@ async function viewSystem(el) {
       <div class="health-banner ${d.status}">${pill(st[0], st[1])}<span class="grow">${st[2]}</span><span class="faint">Checked ${esc(fTime(new Date(), tz))}</span></div>
       <div class="tiles">
         ${tile('Uptime', fUptime(d.app.uptime_s), `Since ${fDateTime(d.app.started_at, tz)}`, 'good', 'activity')}
-        ${tile('Database size', fBytes(d.database.size + d.database.wal), `Integrity check ${d.database.integrity === 'ok' ? 'passed' : 'FAILED'} in ${d.database.check_ms} ms`, d.database.integrity === 'ok' ? null : 'critical', 'database')}
-        ${tile('Free disk space', disk ? fBytes(disk.free) : '—', disk ? `${Math.round((disk.free / disk.total) * 100)}% of ${fBytes(disk.total)} free` : 'Not available on this system', disk && disk.free / disk.total < 0.1 ? 'warning' : null, 'server')}
+        ${tile('Database size', fBytes(d.database.size), `Health check ${d.database.integrity === 'ok' ? 'passed' : 'FAILED'} in ${d.database.check_ms} ms`, d.database.integrity === 'ok' ? null : 'critical', 'database')}
+        ${tile('Backups', d.backups.length, d.storage.error ? 'Last backup check failed' : `${fBytes(d.storage.backups_size)} in ${esc(d.storage.location)}`, d.storage.error ? 'warning' : null, 'archive')}
         ${tile('Active sessions', d.security.active_sessions, `${d.security.failed_24h} failed sign-ins in 24h · ${d.security.locked_now} locked now`, d.security.locked_now ? 'warning' : null, 'lock')}
       </div>
       <div class="grid-2 even">
@@ -3076,19 +3075,19 @@ async function viewSystem(el) {
           ${kv('Status', esc(st[1]))}${kv('Node.js', esc(d.app.node))}${kv('Platform', esc(d.app.platform))}${kv('Memory in use', `${fBytes(d.app.memory_rss)} <span class="faint">(heap ${fBytes(d.app.heap_used)})</span>`)}
           ${kv('Requests since start', d.app.requests.toLocaleString())}${kv('Started', esc(fDateTime(d.app.started_at, tz)))}</div></div>
         <div class="card"><div class="card-head"><div class="grow"><h3>${icon('database', 'h-ic')}Database</h3></div></div><div class="card-pad kv-list">
-          ${kv('Integrity check', d.database.integrity === 'ok' ? pill('on_duty', 'OK') : pill('late', esc(d.database.integrity)))}${kv('SQLite version', esc(d.database.sqlite))}
-          ${kv('Database file', fBytes(d.database.size))}${kv('Write-ahead log', fBytes(d.database.wal))}${kv('Data folder', `<code class="mono-sm">${esc(d.storage.data_dir)}</code>`)}</div>
+          ${kv('Health check', d.database.integrity === 'ok' ? pill('on_duty', 'OK') : pill('late', esc(d.database.integrity)))}${kv('Engine', esc(d.database.engine))}
+          ${kv('Database size', fBytes(d.database.size))}${kv('Backup storage', esc(d.storage.location))}</div>
           <div class="table-wrap"><table class="table compact"><thead><tr><th>Table</th><th class="right">Rows</th></tr></thead><tbody>${d.database.tables.map((t) => `<tr><td><code>${esc(t.name)}</code></td><td class="right num">${t.rows.toLocaleString()}</td></tr>`).join('')}</tbody></table></div></div>
       </div>
       <div class="grid-2 even">
-        <div class="card"><div class="card-head"><div class="grow"><h3>${icon('archive', 'h-ic')}Backups</h3><div class="sub">An automatic copy is made every day (the newest 14 are kept) · ${fBytes(d.storage.backups_size)} in total</div></div>
+        <div class="card"><div class="card-head"><div class="grow"><h3>${icon('archive', 'h-ic')}Backups</h3><div class="sub">Automatic copies are made by the scheduled job (all from the last 2 days, then one a day for 30 days) · ${fBytes(d.storage.backups_size)} in total</div></div>
           <a class="btn btn-sm" href="/api/admin/backup" download>${icon('download')}Download a fresh copy</a></div>
           ${d.backups.length ? `<div class="table-wrap"><table class="table compact"><thead><tr><th>Backup</th><th>Type</th><th class="right">Size</th><th></th></tr></thead><tbody>${d.backups.slice(0, 30).map((b) => `<tr><td><span class="n2">${esc(fDateTime(b.created_at, tz))}</span><span class="s mono-sm">${esc(b.name)}</span></td>
             <td>${esc(b.kind)}</td><td class="right num">${fBytes(b.size)}</td><td class="right"><a class="btn btn-sm btn-ghost" href="/api/admin/backups/file?name=${encodeURIComponent(b.name)}" download>${icon('download')}Download</a></td></tr>`).join('')}</tbody></table></div>`
     : emptyState('No backups yet', 'archive', 'Select "Back up now" to make the first one.')}
-          <p class="hint card-pad">${icon('alert')} Backups are stored on this server. Download one regularly and keep it somewhere else, so a server failure can't take both.</p></div>
-        <div class="card"><div class="card-head"><div class="grow"><h3>${icon('alert', 'h-ic')}Recent errors</h3><div class="sub">Server errors since the last restart</div></div>${d.errors.length ? pill('late', `${d.errors.length}`) : pill('on_duty', 'None')}</div>
-          ${d.errors.length ? `<ul class="feed">${d.errors.map((e) => `<li><span class="ic out">${icon('alert')}</span><div class="grow"><div class="what"><code>${esc(e.where)}</code></div><div class="when">${esc(fDateTime(e.at, tz))} · ${esc(e.message)}</div></div></li>`).join('')}</ul>` : emptyState('No errors', 'check', 'The server has not reported any errors since it started.')}
+          ${d.storage.error ? `<p class="hint card-pad">${icon('alert')} Backup storage problem: ${esc(d.storage.error)}</p>` : ''}<p class="hint card-pad">${icon('alert')} Backups are compressed .json.gz files. Download one now and then and keep it somewhere else as well.</p></div>
+        <div class="card"><div class="card-head"><div class="grow"><h3>${icon('alert', 'h-ic')}Recent errors</h3><div class="sub">The latest server errors (the newest 200 are kept)</div></div>${d.errors.length ? pill('late', `${d.errors.length}`) : pill('on_duty', 'None')}</div>
+          ${d.errors.length ? `<ul class="feed">${d.errors.map((e) => `<li><span class="ic out">${icon('alert')}</span><div class="grow"><div class="what"><code>${esc(e.where)}</code></div><div class="when">${esc(fDateTime(e.at, tz))} · ${esc(e.message)}</div></div></li>`).join('')}</ul>` : emptyState('No errors', 'check', 'The server has not reported any errors.')}
           <div class="card-head"><h3>Security measures</h3></div>
           <ul class="sec-list pad">${[['lock', 'Passwords hashed with scrypt and a per-user salt'], ['key', `Sign-in sessions expire after ${S.settings.session_hours} hours`], ['shield', 'Managers see only their own property; employees only their own records'],
     ['alert', 'Sign-in locks for 15 minutes after 5 failed attempts'], ['clock', 'Punch times come from the server clock, not the device'], ['history', 'Every change and correction is recorded in the audit logs']]
