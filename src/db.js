@@ -191,6 +191,7 @@ export const PERMISSIONS = {
   manager: [
     ['staff_manage', 'Add and edit staff', 'Create staff records and edit their details, contacts and positions'],
     ['shifts_manage', 'Manage shifts', 'Change shift times, split shifts and working days on the weekly roster'],
+    ['tasks_manage', 'Assign tasks', 'Give tasks to employees at their hotel and follow whether they are done'],
     ['attendance_correct', 'Correct attendance entries', 'Fix wrong check-in, break and check-out times (always written to the audit log)'],
     ['leave_approve', 'Approve leave', 'Record leave for staff and approve or reject leave waiting for a decision'],
     ['breaks_review', 'Review emergency and medical breaks', 'Mark emergency and medical breaks as reviewed after they happen'],
@@ -200,7 +201,6 @@ export const PERMISSIONS = {
     ['property_edit', 'Edit hotel details', 'Change the hotel\'s front-desk phone number and address'],
   ],
   employee: [
-    ['self_clock', 'Check themselves in and out', 'Record their own check-in, breaks and check-out (one check-in per shift, server time only)'],
     ['leave_apply', 'Apply for leave', 'Send leave applications to the manager, who approves or rejects them'],
     ['history_view', 'See their attendance history', 'Their own hours, breaks, late arrivals and absences'],
   ],

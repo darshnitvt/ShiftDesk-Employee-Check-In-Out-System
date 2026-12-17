@@ -1,5 +1,6 @@
 // ShiftDesk front-end - vanilla JS single-page app (no build step).
 import { qrSvg } from './qr.js';
+import { loginArt, setArtClock } from './login-art.js';
 // Every piece of user-supplied text goes through esc() before it reaches innerHTML.
 
 /* ============================================================ utilities */
@@ -184,12 +185,17 @@ function toast(msg, kind = 'ok') {
 
 function setTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme);
-  try { localStorage.setItem('sd-theme', theme); } catch { /* ignore */ }
+  $('.sd-art')?.setAttribute('data-theme', theme);
   $$('[data-theme-toggle]').forEach((b) => { b.innerHTML = icon(theme === 'dark' ? 'sun' : 'moon'); b.setAttribute('aria-label', `Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`); });
 }
 const curTheme = () => document.documentElement.getAttribute('data-theme');
 const themeBtn = (cls = 'btn btn-ghost btn-icon') => `<button class="${cls}" type="button" data-theme-toggle aria-label="Toggle theme">${icon(curTheme() === 'dark' ? 'sun' : 'moon')}</button>`;
-document.addEventListener('click', (e) => { if (e.target.closest('[data-theme-toggle]')) setTheme(curTheme() === 'dark' ? 'light' : 'dark'); });
+document.addEventListener('click', (e) => { if (!e.target.closest('[data-theme-toggle]')) return;
+  setTheme(curTheme() === 'dark' ? 'light' : 'dark');
+  try { sessionStorage.setItem('sd-theme', curTheme()); } catch { /* ignore */ } // for this tab only
+});
+// the device switches between light and dark (by hand or at sunset): follow it, and forget a choice made with the button
+window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (e) => { try { sessionStorage.removeItem('sd-theme'); } catch { /* ignore */ } setTheme(e.matches ? 'dark' : 'light'); });
 
 /** Modal dialog wrapping a form. onSubmit(form, close) may throw - the message is shown inline. */
 function openModal({ title, sub = '', body, submit = 'Save', submitClass = 'btn-primary', wide = false, onSubmit, onOpen, cancel = 'Cancel', dismissable = true }) {
@@ -352,7 +358,7 @@ function setMeters(root = document) { $$('.meter-fill[data-w]', root).forEach((m
 const N = { list: [], loaded: false, toasted: new Set(), dismissed: new Set(JSON.parse(localStorage.getItem('sd-dismissed') || '[]')) };
 const NOTE_ICON = { break_overdue: 'coffee', break_ending: 'coffee', missing_checkout: 'logout', not_checked_in: 'clock', overtime: 'timer', overtime_soon: 'timer',
   late: 'alert', security: 'lock', no_manager: 'building', announcement: 'megaphone', break_request: 'coffee', break_review: 'heart', leave_request: 'plane', billing: 'card',
-  correction_request: 'edit', document: 'note', shift_soon: 'clock', shift_changed: 'calendar', shift_notice: 'calendar', no_location: 'pin' };
+  correction_request: 'edit', document: 'note', shift_soon: 'clock', shift_changed: 'calendar', shift_notice: 'calendar', task: 'check', department: 'layers', no_location: 'pin' };
 const visibleNotes = (pid) => N.list.filter((n) => !N.dismissed.has(n.id) && (!pid || n.property_id === Number(pid)));
 function saveDismissed() { localStorage.setItem('sd-dismissed', JSON.stringify([...N.dismissed])); }
 
@@ -379,7 +385,7 @@ async function pollNotifications() {
 
 function noteItem(n) {
   const href = isEmployee() || n.id.startsWith('n:') ? n.link : isOwner() && n.staff_id ? `#/managers/${n.staff_id}` : isMulti() && ['break_request', 'leave_request'].includes(n.type) ? `#/properties/${n.property_id}`
-    : ['break_request', 'break_review', 'leave_request', 'correction_request'].includes(n.type) ? n.link : n.staff_id ? `#/staff/${n.staff_id}` : n.link || '';
+    : ['break_request', 'break_review', 'leave_request', 'correction_request', 'task'].includes(n.type) ? n.link : n.staff_id ? `#/staff/${n.staff_id}` : n.link || '';
   return `<li class="note-item ${n.severity}">
     <span class="note-ic">${icon(NOTE_ICON[n.type] || 'bell')}</span>
     <${href ? `a href="${href}"` : 'div'} class="note-body">
@@ -441,7 +447,8 @@ const ROUTES = {
   properties: { title: 'My Hotels', icon: 'building', roles: ['owner'], render: viewProperties, detail: viewOwnerHotel },
   managers: { title: 'Managers', icon: 'shield', roles: ['owner'], render: viewOwnerManagers, detail: (el, id) => viewProfile(el, id) },
   staff: { title: () => (isOwner() ? 'All Employees' : 'Staff'), icon: 'users', roles: ['owner', 'manager'], render: (el) => (isOwner() ? viewOwnerEmployees(el) : viewStaff(el)), detail: viewProfile },
-  clock: { title: 'Time clock', icon: 'clock', roles: ['manager'], render: viewClock },
+  tasks: { title: () => (isEmployee() ? 'My tasks' : 'Tasks'), icon: 'check', roles: ['manager', 'employee'], render: (el) => (isEmployee() ? viewMyTasks(el) : viewTasks(el)) },
+  clock: { title: 'Live attendance', icon: 'clock', roles: ['manager'], render: viewClock },
   breaks: { title: 'Breaks', icon: 'coffee', roles: ['manager'], render: viewBreaks },
   shifts: { title: () => (isEmployee() ? 'My shifts' : 'Shifts'), icon: 'calendar', roles: ['manager', 'employee'], render: (el) => (isEmployee() ? viewMyShifts(el) : viewShifts(el)) },
   leave: { title: () => (isEmployee() ? 'My leave' : 'Leave'), icon: 'plane', roles: ['manager', 'employee'], render: (el) => (isEmployee() ? viewMyLeave(el) : viewLeave(el)) },
@@ -501,9 +508,9 @@ function navGroups() {
   const groups = isAdmin() ? [['Overview', ['dashboard', 'owners']], ['Analytics & Control', ['reports', 'announcements', 'audit', 'roles']],
     ['Platform Management', ['settings', 'billing', 'system', 'profile']]]
     : isOwner() ? [['Overview', ['dashboard', 'properties', 'managers', 'staff']], ['Insights', ['logs', 'reports', 'announcements', 'audit']], ['Account', ['settings', 'profile']]]
-    : isManager() ? [['Daily operations', ['dashboard', 'clock', 'breaks', 'shifts', 'leave', 'logs']], ['Team', ['staff', 'departments']], ['Insights', ['reports', 'audit']],
+    : isManager() ? [['Daily operations', ['dashboard', 'clock', 'shifts', 'tasks', 'leave', 'breaks', 'logs']], ['Team', ['staff', 'departments']], ['Insights', ['reports', 'audit']],
       ['From the owner', ['announcements', 'settings']], ['Account', ['mytime', 'profile']]]
-    : [['My work', ['dashboard', 'attendance', 'shifts', 'leave']], ['My record', ['documents', 'notifications', 'profile']]];
+    : [['My work', ['dashboard', 'tasks', 'attendance', 'shifts', 'leave']], ['My record', ['documents', 'notifications', 'profile']]];
   return groups.map(([l, keys]) => [l, keys.filter(routeAllowed)]).filter(([, keys]) => keys.length);
 }
 function setCrumbs(list) { S.crumbs = list; renderCrumbs(); }
@@ -520,8 +527,8 @@ function renderShell(active) {
     `<a href="#/${k}" title="${esc(routeTitle(k))}" class="${k === active ? 'active' : ''}" ${k === active ? 'aria-current="page"' : ''}>${icon(ROUTES[k].icon)}<span>${esc(routeTitle(k))}</span></a>`).join('')}`).join('');
   const bottom = (isAdmin() ? [['dashboard', 'Home'], ['owners', 'Owners'], ['reports', 'Reports'], ['billing', 'Billing']]
     : isOwner() ? [['dashboard', 'Home'], ['properties', 'Hotels'], ['managers', 'Managers'], ['logs', 'Attendance']]
-    : isEmployee() ? [['dashboard', 'Home'], ['attendance', 'Attendance'], ['leave', 'Leave'], ['notifications', 'Alerts']]
-    : [['dashboard', 'Home'], ['clock', 'Clock'], ['breaks', 'Breaks'], ['leave', 'Leave']]).filter(([k]) => routeAllowed(k));
+    : isEmployee() ? [['dashboard', 'Home'], ['tasks', 'Tasks'], ['leave', 'Leave'], ['notifications', 'Alerts']]
+    : [['dashboard', 'Home'], ['clock', 'Live'], ['tasks', 'Tasks'], ['shifts', 'Shifts']]).filter(([k]) => routeAllowed(k));
   $('#app').className = '';
   $('#app').innerHTML = `
   <div class="layout">
@@ -703,41 +710,21 @@ function viewLogin() {
   $('#app').className = '';
   $('#app').innerHTML = `
   <div class="login">
-    <section class="login-art">
-      <div class="ring"></div><div class="ring ring-2"></div>
-      <div class="row"><span class="brand-mark">${icon('clock')}</span><b class="login-brand">ShiftDesk</b></div>
-      <div>
-        <h2>Every shift,<br>accounted for.</h2>
-        <p>One platform for owners, hotel managers and their teams - attendance, shifts, breaks and leave, each in its property's own time zone.</p>
-        <ul>
-          <li>${icon('check')}Employees check in, take breaks and apply for leave from any device</li>
-          <li>${icon('check')}Alerts when breaks run over or someone misses a shift</li>
-          <li>${icon('check')}Late arrivals and overtime flagged automatically</li>
-          <li>${icon('check')}Hours, overtime, breaks and leave reports with CSV, Excel and PDF export</li>
-        </ul>
-      </div>
-      <small class="login-foot">© ${new Date().getFullYear()} ShiftDesk</small>
-    </section>
-    <section class="login-form-wrap">
+    <div class="login-art">${loginArt(curTheme())}</div>
+    <main class="login-form-wrap">
       <div class="theme-float">${themeBtn()}</div>
       <form class="login-form" id="login-form" novalidate>
-        <span class="brand-mark lg">${icon('clock')}</span>
-        <div><h1>Sign in</h1><p class="muted">Welcome back.</p></div>
-        <div class="field"><label for="l-user">Username</label><input class="input input-lg" id="l-user" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="name_manager_hotel@shiftdesk" required></div>
+        <div class="login-head"><h1>Sign in</h1><p class="muted">Welcome back. Sign in to manage attendance.</p></div>
+        <div class="field"><label for="l-user">Username</label><input class="input input-lg" id="l-user" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="Enter your username" required></div>
         <div class="field"><label for="l-pw">Password</label>
-          <div class="input-group"><input class="input input-lg" id="l-pw" name="password" type="password" autocomplete="current-password" required>
+          <div class="pw-field"><input class="input input-lg" id="l-pw" name="password" type="password" autocomplete="current-password" required>
           <button class="btn btn-ghost btn-icon" type="button" id="l-show" aria-label="Show password">${icon('eye')}</button></div></div>
         <div class="error-box hidden" id="l-err" role="alert"></div>
         <button class="btn btn-primary btn-lg" type="submit" id="l-submit">Sign in ${icon('login')}</button>
-        <div class="login-help"><b>Your username</b>
-          <span>Super admin: <code>firstname_admin@shiftdesk</code></span>
-          <span>Owner: <code>firstname_owner@shiftdesk</code></span>
-          <span>Manager: <code>firstname_manager_hotelname@shiftdesk</code></span>
-          <span>Employee: <code>firstname_employee_hotelname@shiftdesk</code></span></div>
-        <p class="hint center">Forgot your password? Employees ask their manager; managers ask their owner; owners ask the ShiftDesk super admin.</p>
       </form>
-    </section>
+    </main>
   </div>`;
+  setArtClock($('.sd-art')); every(20000, () => { const art = $('.sd-art'); if (art) setArtClock(art); });
   const f = $('#login-form');
   $('#l-show').onclick = () => { const show = f.password.type === 'password'; f.password.type = show ? 'text' : 'password'; $('#l-show').setAttribute('aria-label', show ? 'Hide password' : 'Show password'); };
   f.addEventListener('submit', async (e) => {
@@ -960,6 +947,7 @@ const ACTION_LABEL = { 'auth.login': 'signed in', 'auth.login_failed': 'failed s
   'billing.plan_updated': 'changed a plan price', 'billing.invoice_void': 'voided an invoice', 'break.request_cancelled': 'cancelled a break request', 'auth.logout': 'signed out',
   'punch.in': 'recorded a check-in', 'punch.out': 'recorded a check-out', 'punch.break_start': 'recorded a break', 'punch.break_end': 'recorded a break end',
   'punch.refused': 'tried to record attendance away from the hotel', 'self.refused': 'tried to check in or out away from the hotel', 'shift.notified': 'sent shift messages', 'property.location_updated': 'changed a hotel\'s check-in location',
+  'task.assigned': 'assigned a task', 'task.updated': 'changed a task', 'task.deleted': 'deleted a task', 'task.done': 'finished a task', 'task.reopened': 'opened a task again', 'staff.department_changed': 'changed a department',
   'self.in': 'checked in', 'self.out': 'checked out', 'self.break_start': 'started a break', 'self.break_end': 'ended a break',
   'break.reviewed': 'reviewed an emergency/medical break', 'correction.requested': 'asked the owner to correct an entry', 'correction.approved': 'approved a correction request',
   'correction.rejected': 'rejected a correction request', 'correction.cancelled': 'cancelled a correction request', 'designation.created': 'added a job title', 'designation.deleted': 'removed a job title',
@@ -1006,7 +994,7 @@ async function viewPropertyDashboard(el, pid) {
     title: isMulti() ? esc(p.name) : `${greeting(tz)}, ${esc(firstName(S.me.name))}`,
     sub: `${esc(p.type)} · ${esc(p.city)}${isMulti() ? '' : ' · here is your property today'}`,
     actions: isMulti() ? `<a class="btn" href="#/staff" id="pd-staff">${icon('users')}<span>Staff</span></a><a class="btn" href="#/reports" id="pd-rep">${icon('chart')}<span>Reports</span></a>`
-      : `<a class="btn" href="#/staff">${icon('users')}<span>Staff</span></a><a class="btn btn-primary" href="#/clock">${icon('clock')}<span>Open time clock</span></a>` })}
+      : `<a class="btn" href="#/staff">${icon('users')}<span>Staff</span></a><a class="btn btn-primary" href="#/clock">${icon('clock')}<span>Live attendance</span></a>` })}
     ${d.announcements.map((a) => `<div class="banner ${a.priority === 'high' ? 'warn' : 'info'}">${icon('megaphone')}<span><b>${esc(a.title)}</b>${a.body ? ` — ${esc(a.body)}` : ''}<span class="faint"> · ${esc(a.author || 'Owner')}, ${esc(timeAgo(a.created_at))}</span></span></div>`).join('')}
     ${!isMulti() && (d.pending.breaks || d.pending.leave) ? `<div class="banner warn">${icon('bell')}<span class="grow"><b>Waiting for you:</b> ${[d.pending.breaks ? `${d.pending.breaks} emergency/medical break${d.pending.breaks > 1 ? 's' : ''} to review` : '', d.pending.leave ? `${d.pending.leave} leave application${d.pending.leave > 1 ? 's' : ''}` : ''].filter(Boolean).join(' · ')}</span>
       ${d.pending.breaks ? `<a class="btn btn-sm" href="#/breaks">Breaks</a>` : ''}${d.pending.leave ? `<a class="btn btn-sm" href="#/leave">Leave</a>` : ''}</div>` : ''}
@@ -1042,13 +1030,13 @@ function workingRow(s, tz) {
   return `<li><a class="person" href="#/staff/${s.id}">${avatar(s.name, 'sm')}<span class="grow"><span class="n">${esc(s.name)}</span><span class="s">${esc(s.position)}</span></span>${right}</a></li>`;
 }
 
-/* ============================================================ time clock (managers) */
+/* ============================================================ live attendance (managers): own check-in, and the team to look at */
 async function viewClock(el) {
   const pid = S.me.property_id;
   const tz = S.me.timezone;
   let board = []; let filter = 'all'; let search = ''; let fetchedAt = new Date();
   el.innerHTML = `
-    ${pageHead({ title: 'Time clock', sub: 'Record check-ins, breaks and check-outs. The time is taken from the server clock when you confirm.' })}
+    ${pageHead({ title: 'Live attendance', sub: 'Check yourself in and out, and see who on your team is working now. Employees check in and out on their own dashboard.' })}
     <div class="clock-hero">
       <div class="card hero-time">
         <div class="day" id="hc-day"></div>
@@ -1100,7 +1088,7 @@ async function viewClock(el) {
   };
   const card = (s) => `<div class="card staff-card ${s.busy_elsewhere ? 'off' : s.status}">
       <div class="top"><a href="#/staff/${s.id}" class="who-link">${staffAvatar(s)}<span class="who"><span class="n">${esc(s.name)}</span><span class="p">${esc(s.position || 'Staff')}${s.assigned_from ? ` · from ${esc(s.assigned_from)}` : ''}</span></span></a>${s.busy_elsewhere ? pill('off', 'Elsewhere') : pill(s.status)}</div>
-      <div class="info">${infoFor(s)}</div>${noteFor(s)}<div class="actions">${actionsFor(s)}</div></div>`;
+      <div class="info">${infoFor(s)}</div>${noteFor(s)}${s.user_id || s.status !== 'off' ? '' : `<div class="note">${icon('key')} No sign-in yet, so they cannot check in. Create one on their page.</div>`}</div>`;
   const draw = () => {
     const mine = board.find((s) => s.id === S.me.staff_id);
     $('#my-card').innerHTML = mine ? `<div class="row">${staffAvatar(mine, 'lg')}<div class="grow"><div class="eyebrow">My attendance</div><h3>${esc(mine.name)}</h3><div class="hint">${esc(mine.position)} · ${esc(fSchedule(mine, false))}</div></div>${pill(mine.status)}</div>
@@ -1345,7 +1333,7 @@ async function viewProfile(el, id) {
     const mine = !isMulti() && s.id === S.me.staff_id;
     setCrumbs(isOwner() ? [['Managers', '#/managers'], [s.name]] : mine ? [[S.me.property_name], ['My attendance']] : [[S.me.property_name], ['Staff', '#/staff'], [s.name]]);
     const tel = (n) => (n ? `tel:${n.replace(/[^\d+]/g, '')}` : '');
-    const canPunch = !isMulti() && s.active;
+    const canPunch = mine && s.active; // employees check themselves in and out
     const actionsFor = () => {
       if (!canPunch) return '';
       if (s.busy_elsewhere) return `<span class="pill brand">${icon('building', 'pill-ic')}Working at ${esc(s.busy_elsewhere)}</span>`;
@@ -2194,7 +2182,7 @@ async function viewOwnerEmployees(el) {
       : emptyState('Nobody matches', 'users');
     $$('[data-share]', el).forEach((b) => b.addEventListener('click', () => shareModal(all.find((x) => x.id === Number(b.dataset.share)))));
     $$('[data-unassign]', el).forEach((b) => b.addEventListener('click', () => confirmModal(`Stop sharing ${b.dataset.who}?`,
-      `${b.dataset.who} will no longer appear on the time clock at ${b.dataset.where}. Their past shifts there are kept.`, 'Stop sharing', async () => {
+      `${b.dataset.who} will no longer work at ${b.dataset.where}. Their past shifts there are kept.`, 'Stop sharing', async () => {
         await api('DELETE', `/api/owner/assignments/${b.dataset.unassign}`); toast('Done'); await load();
       })));
   };
@@ -2326,7 +2314,7 @@ async function viewOwnerSettings(el) {
         ${permCard('manager', 'What managers may do', 'Daily operations at their own hotel', 'shield')}
         ${permCard('employee', 'What employees may do', 'In the Employee Portal, for their own record only', 'user')}
       </div>
-      <div class="banner info card-gap">${icon('shield')}<span><b>Always true:</b> a manager only sees their own hotel, and an employee only their own record. Managers can record attendance and leave for everyone, also for people without a sign-in.</span></div>
+      <div class="banner info card-gap">${icon('shield')}<span><b>Always true:</b> a manager only sees their own hotel, and an employee only their own record. Employees record their own attendance, so each one needs a sign-in; their manager creates it.</span></div>
       <div class="save-bar"><div class="error-box hidden grow" id="os-err" role="alert"></div><button class="btn btn-primary" type="submit">${icon('check')}Save settings</button></div>
     </form>`;
   $('#os-form').addEventListener('submit', async (e) => {
@@ -2797,7 +2785,7 @@ async function viewShifts(el) {
         <a class="cell-person" href="#/staff/${r.id}">${avatar(r.name, 'sm')}<span><span class="n">${esc(r.name)}</span><span class="s">${esc(r.position || '-')}${r.split_start ? ' · split shift' : ''}${r.is_manager ? ' · set by the owner' : ''}</span></span></a></td>${r.days.map((x) => cell(r, x)).join('')}</tr>`;
     }).join('');
     el.innerHTML = `
-      ${pageHead({ title: 'Shifts', sub: `Weekly roster for ${esc(S.me.property_name)}.${can('shifts_manage') ? ' Select a person to change their shift times, split shift or working days. They are told automatically.' : ''}`,
+      ${pageHead({ title: 'Shifts', sub: `Weekly roster for ${esc(S.me.property_name)}.${can('shifts_manage') ? ' Select a person to change their shift, working days or department. They are told automatically.' : ''}`,
         actions: can('shifts_manage') ? `<button class="btn btn-primary" id="rs-tell">${icon('bell')}<span>Notify team</span></button>` : '' })}
       <div class="toolbar"><div class="seg"><button class="seg-btn" id="rs-prev" aria-label="Previous week">${icon('back')}</button><button class="seg-btn" id="rs-now">This week</button><button class="seg-btn" id="rs-next" aria-label="Next week">${icon('chevron')}</button></div>
         <b>${esc(fRange(d.start, d.end))}</b><div class="grow"></div>
@@ -2833,7 +2821,8 @@ function notifyShiftModal({ team = null, manager = null }) {
   });
 }
 /** by = 'owner' when the owner sets a manager's shift. */
-function scheduleModal(r, done, by = 'manager') {
+async function scheduleModal(r, done, by = 'manager') {
+  const deps = by === 'manager' ? await departmentOptions(r.property_id ?? S.me.property_id, r.department_id).catch(() => null) : null;
   const days = new Set(String(r.work_days).split(','));
   openModal({
     title: `Shift for ${r.name}`, sub: `${esc(r.position || '')}${r.department ? ` · ${esc(r.department)}` : ''}`,
@@ -2842,6 +2831,7 @@ function scheduleModal(r, done, by = 'manager') {
       <label class="check full"><input type="checkbox" id="sc-split" ${r.split_start ? 'checked' : ''}> Split shift - a second part later the same day</label>
       <div class="field split-f ${r.split_start ? '' : 'hidden'}"><label for="sc-s2">Second part starts</label><input class="input" type="time" id="sc-s2" name="split_start" value="${esc(r.split_start || '16:00')}"></div>
       <div class="field split-f ${r.split_start ? '' : 'hidden'}"><label for="sc-e2">Second part ends</label><input class="input" type="time" id="sc-e2" name="split_end" value="${esc(r.split_end || '20:00')}"></div>
+      ${deps ? `<div class="field full"><label for="sc-dep">Department</label><select class="select" id="sc-dep" name="department_id">${deps}</select></div>` : ''}
       <div class="field full"><span class="label">Working days</span><div class="day-picker" role="group" aria-label="Working days">${ORDER.map((d) => `<label><input type="checkbox" name="wd" value="${d}" ${days.has(String(d)) ? 'checked' : ''}><span>${DAY_SHORT[d]}</span></label>`).join('')}</div>
       <span class="hint">Applies from today onwards. Overnight shifts (e.g. 11 PM – 7 AM) are fine. Each part of a split shift is checked in and out on its own. Check-in only works during this shift, and ${esc(firstName(r.name))} is notified when you change it.</span></div></div>`,
     submit: 'Save shift',
@@ -2851,7 +2841,7 @@ function scheduleModal(r, done, by = 'manager') {
       if (!wd) throw new Error('Choose at least one working day');
       const split = $('#sc-split', f).checked;
       await api('PUT', by === 'owner' ? `/api/owner/managers/${r.id}/schedule` : `/api/staff/${r.id}/schedule`, { shift_start: val(f, 'shift_start'), shift_end: val(f, 'shift_end'), work_days: wd,
-        split_start: split ? val(f, 'split_start') : '', split_end: split ? val(f, 'split_end') : '' });
+        split_start: split ? val(f, 'split_start') : '', split_end: split ? val(f, 'split_end') : '', department_id: deps ? val(f, 'department_id') : undefined });
       close(); toast(`Shift updated for ${firstName(r.name)}`); await done();
     },
   });
@@ -3246,7 +3236,6 @@ async function viewEmployeeHome(el) {
     const s = d.staff;
     const btn = (type, text) => `<button class="btn btn-lg ${EVENT[type].btn}" data-self="${type}">${icon(EVENT[type].icon)}${text}</button>`;
     if (s.status === 'off' && d.onLeaveToday) return `<div class="banner info">${icon('plane')}<span>You're on approved <b>${esc(d.onLeaveToday.type.toLowerCase())} leave</b> today. Enjoy your time off.</span></div>`;
-    if (!can('self_clock')) return '<p class="hint">Your manager records your check-ins, breaks and check-outs.</p>';
     if (s.status === 'off') return checkInAction(s, btn('in', 'Check in'));
     return (s.status === 'on_duty' ? btn('break_start', 'Take a break') : btn('break_end', 'End break')) + btn('out', 'Check out');
   };
@@ -3284,7 +3273,10 @@ async function viewEmployeeHome(el) {
             ${e.late_minutes ? pill('late', `${e.late_minutes}m late`) : ''}${e.note ? `<div class="s">“${esc(e.note)}”</div>` : ''}</div></li>`).join('')}</ol>` : emptyState('Nothing recorded yet today', 'clock')}</div>
         <div class="card"><div class="card-head"><div class="grow"><h3>${icon('bell', 'h-ic')}Notifications</h3></div><span data-note-count="emp"></span><a class="btn btn-ghost btn-sm" href="#/notifications">See all</a></div>
           <div data-note-panel="emp" data-limit="5"></div></div>
-      </div>`;
+      </div>
+      <div class="card"><div class="card-head"><div class="grow"><h3>${icon('check', 'h-ic')}My tasks</h3><div class="sub">${d.tasks.length ? `${plural(d.tasks.length, 'task')} to do` : 'From your manager'}</div></div><a class="btn btn-ghost btn-sm" href="#/tasks">All tasks</a></div>
+        ${d.tasks.length ? `<div>${d.tasks.slice(0, 5).map(myTask).join('')}</div>` : emptyState('No open tasks', 'check')}</div>`;
+    bindMyTasks(el, d.tasks, draw);
     $$('[data-self]', el).forEach((b) => b.addEventListener('click', () => selfPunchModal(b.dataset.self, d, async () => { await draw(); pollNotifications(); })));
     renderNotePanels(); tick();
   };
@@ -3329,6 +3321,78 @@ function selfPunchModal(type, d, done) {
       const location = await loc.get(); let r;
       try { r = await api('POST', '/api/me/punch', { type, note: val(f, 'note'), reason_type: isBreak ? reason : undefined, property_id: val(f, 'property_id') || undefined, location }); } catch (e) { loc.again(); throw e; }
       close(); toast(`${ev.label} at ${fTime(r.at, tz)}${r.late_minutes ? ` · ${r.late_minutes} min late` : ''}`); await done();
+    },
+  });
+}
+
+/* ---------- tasks: the manager assigns them, the employee marks them done ---------- */
+const taskDue = (t) => (t.status === 'overdue' ? pill('late', `Overdue · ${fYmd(t.due_date)}`) : t.due_date ? `<span class="pill">${icon('calendar', 'pill-ic')}Due ${esc(fYmd(t.due_date))}</span>` : '');
+const myTask = (t) => `<div class="task ${t.status}"><button type="button" class="t-check" data-task="${t.id}" aria-pressed="${t.status === 'done'}" aria-label="${t.status === 'done' ? 'Open again' : 'Mark done'}: ${esc(t.title)}" title="${t.status === 'done' ? 'Open again' : 'Mark done'}">${icon('check')}</button>
+  <div class="grow"><div class="t-title">${esc(t.title)}</div>${t.details ? `<p class="t-text">${esc(t.details)}</p>` : ''}
+    <p class="t-text">${t.status === 'done' ? `Done ${esc(timeAgo(t.done_at).toLowerCase())}${t.done_note ? ` · “${esc(t.done_note)}”` : ''}` : `From ${esc(t.created_by_name || 'your manager')}, ${esc(timeAgo(t.created_at).toLowerCase())}`}</p></div>
+  <div class="row wrap row-end">${t.priority === 'high' && t.status !== 'done' ? pill('on_break', 'Important') : ''}${t.status === 'done' ? '' : taskDue(t)}</div></div>`;
+function bindMyTasks(el, tasks, done) {
+  $$('[data-task]', el).forEach((b) => b.addEventListener('click', () => {
+    const t = tasks.find((x) => x.id === Number(b.dataset.task));
+    if (t.status === 'done') { api('POST', `/api/me/tasks/${t.id}`, { done: false }).then(done).catch((e) => toast(e.message, 'error')); return; }
+    openModal({
+      title: 'Mark task as done', sub: esc(t.title), submit: `${icon('check')}Done`, submitClass: 'btn-in',
+      body: '<div class="field"><label for="tk-note">Note for your manager (optional)</label><input class="input" id="tk-note" name="note" maxlength="300" placeholder="e.g. All rooms on floor 2 finished"></div>',
+      onSubmit: async (f, close) => { await api('POST', `/api/me/tasks/${t.id}`, { done: true, note: val(f, 'note') }); close(); toast('Task done. Your manager can see it.'); pollNotifications(); await done(); },
+    });
+  }));
+}
+async function viewMyTasks(el) {
+  const draw = async () => {
+    const list = await api('GET', '/api/me/tasks'); const open = list.filter((t) => t.status !== 'done'); const done = list.filter((t) => t.status === 'done');
+    el.innerHTML = `${pageHead({ title: 'My tasks', sub: 'Work your manager gave you. Tick a task when it is done.' })}
+      <div class="card"><div class="card-head"><div class="grow"><h3>To do</h3><div class="sub">${open.length ? plural(open.length, 'task') : 'Nothing open'}</div></div></div>${open.length ? open.map(myTask).join('') : emptyState('No open tasks', 'check', 'New tasks appear here and in your notifications.')}</div>
+      ${done.length ? `<div class="card card-gap"><div class="card-head"><h3>Done</h3></div>${done.map(myTask).join('')}</div>` : ''}`;
+    bindMyTasks(el, list, draw);
+  };
+  await draw();
+}
+/** Manager: every task at the hotel. */
+async function viewTasks(el) {
+  let filter = 'open';
+  const draw = async () => {
+    const list = await api('GET', '/api/tasks'); const manage = can('tasks_manage');
+    const is = { open: (t) => t.status !== 'done', overdue: (t) => t.status === 'overdue', done: (t) => t.status === 'done' };
+    const shown = list.filter(is[filter]);
+    el.innerHTML = `${pageHead({ title: 'Tasks', sub: 'Give work to your employees and see when it is done. They are notified straight away.', actions: manage ? `<button class="btn btn-primary" id="tk-new">${icon('plus')}<span>Assign task</span></button>` : '' })}
+      <div class="toolbar"><div class="chips">${[['open', 'Open'], ['overdue', 'Overdue'], ['done', 'Done']].map(([k, l]) => `<button class="chip" data-f="${k}" aria-pressed="${k === filter}">${l}<span class="count">${list.filter(is[k]).length}</span></button>`).join('')}</div></div>
+      <div class="card"><div class="table-wrap">${shown.length ? `<table class="table"><thead><tr><th>Task</th><th>Employee</th><th>Due</th><th>Status</th><th></th></tr></thead><tbody>
+        ${shown.map((t) => `<tr><td><b>${esc(t.title)}</b>${t.priority === 'high' ? ` ${pill('on_break', 'Important')}` : ''}${t.details ? `<div class="hint">${esc(t.details)}</div>` : ''}</td>
+          <td><a class="n" href="#/staff/${t.staff_id}">${esc(t.staff_name)}</a><div class="hint">${esc(t.position || '')}</div></td><td>${t.due_date ? esc(fYmd(t.due_date)) : '<span class="faint">-</span>'}</td>
+          <td>${t.status === 'done' ? `${pill('on_duty', 'Done')}<div class="hint">${esc(timeAgo(t.done_at))}${t.done_note ? ` · “${esc(t.done_note)}”` : ''}</div>` : t.status === 'overdue' ? pill('late', 'Overdue') : '<span class="pill">Open</span>'}</td>
+          <td class="right">${manage ? `<div class="row row-end">${t.status === 'done' ? '' : `<button class="btn btn-sm btn-ghost" data-edit="${t.id}" aria-label="Edit ${esc(t.title)}">${icon('edit')}</button>`}<button class="btn btn-sm btn-ghost" data-del="${t.id}" aria-label="Delete ${esc(t.title)}">${icon('trash')}</button></div>` : ''}</td></tr>`).join('')}</tbody></table>`
+      : emptyState({ open: 'No open tasks', overdue: 'Nothing is overdue', done: 'No finished tasks in the last 60 days' }[filter], 'check', filter === 'open' && manage ? 'Select "Assign task" to give someone work.' : '')}</div></div>`;
+    const find = (id) => list.find((t) => t.id === Number(id));
+    $$('[data-f]', el).forEach((b) => b.addEventListener('click', () => { filter = b.dataset.f; draw(); }));
+    $('#tk-new')?.addEventListener('click', () => taskModal(null, draw));
+    $$('[data-edit]', el).forEach((b) => b.addEventListener('click', () => taskModal(find(b.dataset.edit), draw)));
+    $$('[data-del]', el).forEach((b) => b.addEventListener('click', () => { const t = find(b.dataset.del); confirmModal('Delete this task?', `“${t.title}” for ${t.staff_name}.${t.status === 'done' ? '' : ' They are told it was cancelled.'}`, 'Delete', async () => { await api('DELETE', `/api/tasks/${t.id}`); toast('Task deleted'); await draw(); }); }));
+  };
+  await draw();
+  every(30000, () => { if (!$('.modal-backdrop') && !document.hidden) draw().catch(() => {}); });
+}
+async function taskModal(t, done) {
+  const team = t ? [] : (await api('GET', `/api/staff${qs({ property_id: S.me.property_id })}`)).filter((s) => s.account_role === 'employee' && s.account_active && !s.assigned_from);
+  if (!t && !team.length) { toast('None of your employees has a sign-in yet. Create one on their staff page first.', 'error'); return; }
+  openModal({
+    title: t ? 'Edit task' : 'Assign task', sub: t ? `For ${esc(t.staff_name)}` : 'Each person gets their own copy to mark as done.',
+    body: `<div class="form-grid"><div class="field full"><label for="tk-title">Task *</label><input class="input" id="tk-title" name="title" maxlength="120" required value="${esc(t?.title)}" placeholder="e.g. Deep-clean rooms 201 to 210"></div>
+      <div class="field full"><label for="tk-details">Details</label><textarea class="textarea" id="tk-details" name="details" maxlength="1000" placeholder="Optional">${esc(t?.details)}</textarea></div>
+      <div class="field"><label for="tk-due">Due date</label><input class="input" type="date" id="tk-due" name="due_date" value="${esc(t?.due_date)}"></div>
+      <div class="field"><label for="tk-pr">Priority</label><select class="select" id="tk-pr" name="priority"><option value="normal">Normal</option><option value="high" ${t?.priority === 'high' ? 'selected' : ''}>Important</option></select></div>
+      ${t ? '' : `<div class="field full"><span class="label">Who *</span><div class="pick-list">${team.map((s) => `<label class="check"><input type="checkbox" name="who" value="${s.id}"> ${esc(s.name)} <span class="faint">${esc(s.position || '')}</span></label>`).join('')}</div></div>`}</div>`,
+    submit: t ? 'Save changes' : 'Assign task',
+    onSubmit: async (f, close) => {
+      const body = { title: val(f, 'title'), details: val(f, 'details'), due_date: val(f, 'due_date'), priority: val(f, 'priority') };
+      if (!body.title) throw new Error('Describe the task');
+      if (!t) { body.staff_ids = $$('input[name=who]:checked', f).map((c) => Number(c.value)); if (!body.staff_ids.length) throw new Error('Choose at least one person'); }
+      await api(t ? 'PUT' : 'POST', t ? `/api/tasks/${t.id}` : '/api/tasks', body);
+      close(); toast(t ? 'Task saved' : `Task given to ${body.staff_ids.length === 1 ? firstName(team.find((s) => s.id === body.staff_ids[0]).name) : `${body.staff_ids.length} people`}`); await done();
     },
   });
 }

@@ -8,7 +8,7 @@ import { db, tx, DATA_DIR, IS_SERVERLESS } from './db.js';
 
 /** Every table, parents before children. login_attempts, pending_2fa and error_log are short-lived and not backed up. */
 export const TABLES = ['settings', 'plans', 'properties', 'users', 'departments', 'designations', 'staff', 'staff_assignments', 'events',
-  'break_reviews', 'correction_requests', 'leave_requests', 'break_requests', 'staff_documents', 'staff_notifications', 'sessions', 'recovery_codes', 'audit', 'announcements',
+  'break_reviews', 'correction_requests', 'leave_requests', 'break_requests', 'staff_documents', 'staff_notifications', 'staff_tasks', 'sessions', 'recovery_codes', 'audit', 'announcements',
   'subscriptions', 'invoices', 'owner_settings', 'owner_subscriptions', 'owner_invoices'];
 export const FORMAT = 'shiftdesk-backup';
 

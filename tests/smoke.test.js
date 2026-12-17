@@ -279,19 +279,27 @@ describe('6. Hotel manager: profile, staff, departments and shifts', () => {
 
 // ------------------------------------------------------------------------------------------------
 describe('7. Hotel manager: time clock, breaks, leave and corrections', () => {
+  let sam; let riley;
+  before(async () => {
+    const make = async (id) => { const r = await olivia.post(`/api/staff/${id}/account`, { password: 'Temp1234x' }); ok(r, 'sign-in'); const c = new Client(srv.base, AT_SEASIDE); await c.login(r.data.username, 'Temp1234x'); ok(await c.post('/api/me/password', { current: 'Temp1234x', next: 'OwnPass123' }), 'password'); return c; };
+    sam = await make(S.sam); riley = await make(S.riley);
+  });
+  it('cannot check employees in: they do it themselves', async () => {
+    for (const type of ['in', 'out', 'break_start']) is(await olivia.post(`/api/staff/${S.sam}/punch`, { type, reason_type: 'Lunch' }), 403, type);
+  });
   it('records a full shift: check in, lunch break, check out', async () => {
-    ok(await olivia.post(`/api/staff/${S.sam}/punch`, { type: 'in' }), 'check in');
-    is(await olivia.post(`/api/staff/${S.sam}/punch`, { type: 'in' }), 409, 'already checked in');
-    is(await olivia.post(`/api/staff/${S.sam}/punch`, { type: 'break_start' }), 400, 'break needs a reason');
-    is(await olivia.post(`/api/staff/${S.sam}/punch`, { type: 'break_start', reason_type: 'Other' }), 400, '"Other" needs a note');
-    ok(await olivia.post(`/api/staff/${S.sam}/punch`, { type: 'break_start', reason_type: 'Lunch' }), 'lunch');
+    ok(await sam.post('/api/me/punch', { type: 'in' }), 'check in');
+    is(await sam.post('/api/me/punch', { type: 'in' }), 409, 'already checked in');
+    is(await sam.post('/api/me/punch', { type: 'break_start' }), 400, 'break needs a reason');
+    is(await sam.post('/api/me/punch', { type: 'break_start', reason_type: 'Other' }), 400, '"Other" needs a note');
+    ok(await sam.post('/api/me/punch', { type: 'break_start', reason_type: 'Lunch' }), 'lunch');
     const board = await olivia.get('/api/staff'); assert.equal(board.data.find((s) => s.id === S.sam).status, 'on_break');
-    ok(await olivia.post(`/api/staff/${S.sam}/punch`, { type: 'break_end' }), 'end break');
-    ok(await olivia.post(`/api/staff/${S.sam}/punch`, { type: 'break_start', reason_type: 'Medical', note: 'Smoke test' }), 'medical break');
-    ok(await olivia.post(`/api/staff/${S.sam}/punch`, { type: 'out' }), 'check out (ends the break)');
+    ok(await sam.post('/api/me/punch', { type: 'break_end' }), 'end break');
+    ok(await sam.post('/api/me/punch', { type: 'break_start', reason_type: 'Medical', note: 'Smoke test' }), 'medical break');
+    ok(await sam.post('/api/me/punch', { type: 'out' }), 'check out (ends the break)');
   });
   it('allows only one check-in per shift', async () => {
-    const r = await olivia.post(`/api/staff/${S.sam}/punch`, { type: 'in' });
+    const r = await sam.post('/api/me/punch', { type: 'in' });
     is(r, 409, 'second check-in'); assert.match(r.data.error, /already checked in and out/);
     const board = await olivia.get('/api/staff'); assert.equal(board.data.find((s) => s.id === S.sam).shift_done, true);
   });
@@ -348,10 +356,10 @@ describe('7. Hotel manager: time clock, breaks, leave and corrections', () => {
   it('shares an employee with another hotel of the same owner', async () => {
     ok(await richard.post('/api/owner/assignments', { staff_id: S.riley, property_id: S.jamesProp, position: 'Relief Agent' }), 'share');
     const atJames = await james.get('/api/staff'); assert.ok(atJames.data.some((s) => s.id === S.riley), 'shows on the other hotel\'s board');
-    ok(await james.post(`/api/staff/${S.riley}/punch`, { type: 'in' }), 'other hotel checks them in');
-    is(await olivia.post(`/api/staff/${S.riley}/punch`, { type: 'out' }), 409, 'home hotel cannot check them out there');
+    ok(await riley.post('/api/me/punch', { type: 'in', property_id: S.jamesProp, location: AT_LIBERTY }), 'other hotel checks them in');
+    is(await riley.post('/api/me/punch', { type: 'out' }), 403, 'check-out is at the hotel they checked in at');
     is(await james.put(`/api/staff/${S.riley}`, { name: 'Hacked', shift_start: '09:00', shift_end: '17:00', work_days: '1' }), 403, 'other hotel cannot edit the record');
-    ok(await james.post(`/api/staff/${S.riley}/punch`, { type: 'out' }), 'other hotel checks them out');
+    ok(await riley.post('/api/me/punch', { type: 'out', location: AT_LIBERTY }), 'other hotel checks them out');
     const asg = (await richard.get('/api/staff')).data.find((s) => s.id === S.riley).assignments[0];
     ok(await richard.del(`/api/owner/assignments/${asg.id}`), 'stop sharing');
     is(await priya.post('/api/owner/assignments', { staff_id: S.riley, property_id: S.marcusProp }), 403, "another owner can't share it");
@@ -366,7 +374,7 @@ describe('7. Hotel manager: time clock, breaks, leave and corrections', () => {
   });
   it('writes everything to the audit log', async () => {
     const mine = await olivia.get('/api/audit'); ok(mine, 'manager audit');
-    for (const action of ['punch.in', 'punch.out', 'event.corrected', 'leave.recorded', 'department.created', 'staff.created']) assert.ok(mine.data.some((a) => a.action === action), action);
+    for (const action of ['event.corrected', 'leave.recorded', 'department.created', 'staff.created']) assert.ok(mine.data.some((a) => a.action === action), action);
     // an owner's log shows what their managers did; the owner's own actions go to the super admin's log
     const owner = await richard.get('/api/audit'); assert.ok(owner.data.some((a) => a.action === 'correction.requested'), "owner sees the manager's request");
     assert.ok(!owner.data.some((a) => a.action === 'punch.in' && a.username === MGR_MARCUS[0]), "owner doesn't see another owner's managers");

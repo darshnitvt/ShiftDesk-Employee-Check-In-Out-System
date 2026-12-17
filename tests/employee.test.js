@@ -62,8 +62,32 @@ describe('employee sign-in', () => {
   });
 });
 
+describe('tasks', () => {
+  it('the manager assigns, the employee finishes', async () => {
+    const d = localNow(S.tz).date; const T = { title: 'Polish the bell', details: 'Front desk', due_date: plus(d, -1), priority: 'high', staff_ids: [S.id] };
+    is(await emp.post('/api/tasks', T), 403, 'employee'); is(await owner.post('/api/tasks', T), 403, 'owner'); is(await other.post('/api/tasks', T), 400, 'another hotel');
+    is(await mgr.post('/api/tasks', { ...T, title: '' }), 400, 'no title'); is(await mgr.post('/api/tasks', { ...T, staff_ids: [] }), 400, 'nobody'); is(await mgr.post('/api/tasks', { ...T, due_date: '2026-02-31' }), 400, 'date');
+    is(await mgr.post('/api/tasks', { ...T, staff_ids: [S.someone] }), 400, 'no sign-in');
+    ok(await mgr.post('/api/tasks', T), 'assign');
+    const [t] = (await emp.get('/api/me/tasks')).data; assert.equal(t.status, 'overdue'); assert.equal((await emp.get('/api/me/today')).data.tasks.length, 1);
+    assert.ok((await emp.get('/api/notifications')).data.some((n) => n.title === 'New task: Polish the bell')); assert.ok((await mgr.get('/api/notifications')).data.some((n) => n.title === 'Task overdue: Polish the bell'));
+    is(await other.put(`/api/tasks/${t.id}`, T), 403, 'another manager'); is(await other.del(`/api/tasks/${t.id}`), 403, 'another manager'); is(await mgr.post(`/api/me/tasks/${t.id}`, {}), 403, 'manager');
+    ok(await mgr.put(`/api/tasks/${t.id}`, { ...T, due_date: plus(d, 2) }), 'edit'); assert.equal((await emp.get('/api/me/tasks')).data[0].status, 'open');
+    ok(await emp.post(`/api/me/tasks/${t.id}`, { done: true, note: 'Shiny' }), 'done'); const m = (await mgr.get('/api/tasks')).data.find((x) => x.id === t.id); assert.equal(m.status, 'done'); assert.equal(m.done_note, 'Shiny');
+    is(await mgr.put(`/api/tasks/${t.id}`, T), 409, 'finished'); ok(await emp.post(`/api/me/tasks/${t.id}`, { done: false }), 'open again');
+    ok(await mgr.del(`/api/tasks/${t.id}`), 'delete'); assert.equal((await emp.get('/api/me/tasks')).data.length, 0);
+  });
+  it('the manager moves someone to another department with the shift', async () => {
+    const s = (await mgr.get('/api/staff')).data.find((x) => x.id === S.id); const dep = (await mgr.get('/api/departments')).data[0];
+    const body = { shift_start: s.shift_start, shift_end: s.shift_end, work_days: s.work_days };
+    is(await mgr.put(`/api/staff/${S.id}/schedule`, { ...body, department_id: 999999 }), 400, 'unknown'); ok(await mgr.put(`/api/staff/${S.id}/schedule`, { ...body, department_id: dep.id }), 'set');
+    assert.equal((await mgr.get('/api/staff')).data.find((x) => x.id === S.id).department_id, dep.id); ok(await mgr.put(`/api/staff/${S.id}/schedule`, body), 'left out'); assert.equal((await emp.get('/api/me/today')).data.staff.department, dep.name);
+  });
+});
+
 describe('own attendance', () => {
   it('follows check in, break, check out, once per shift', async () => {
+    is(await mgr.post(`/api/staff/${S.id}/punch`, { type: 'in' }), 403, 'the manager cannot check them in');
     is(await emp.post('/api/me/punch', { type: 'out' }), 409, 'out before in');
     is(await emp.post('/api/me/punch', { type: 'constructor' }), 400, 'nonsense');
     const two = await Promise.all([emp.post('/api/me/punch', { type: 'in' }), emp.post('/api/me/punch', { type: 'in' })]);
@@ -89,11 +113,11 @@ describe('own attendance', () => {
   });
   it('can be switched off by the owner', async () => {
     const s = (await owner.get('/api/owner/settings')).data;
-    const body = { ...s.rules, permissions: { employee: { self_clock: false, history_view: false, leave_apply: false } } };
+    const body = { ...s.rules, permissions: { employee: { history_view: false, leave_apply: false } } };
     ok(await owner.put('/api/owner/settings', body), 'switch off');
-    is(await emp.post('/api/me/punch', { type: 'in' }), 403, 'punch'); is(await emp.get('/api/me/history'), 403, 'history');
+    is(await emp.get('/api/me/history'), 403, 'history');
     is(await emp.post('/api/me/leave', {}), 403, 'leave');
-    body.permissions.employee = { self_clock: true, history_view: true, leave_apply: true };
+    body.permissions.employee = { history_view: true, leave_apply: true };
     ok(await owner.put('/api/owner/settings', body), 'switch on');
   });
 });
@@ -230,10 +254,15 @@ describe('sample data script', () => {
       const all = fs.readFileSync(path.join(dir, 'all-logins.csv'), 'utf8'); for (const x of ['"Super Admin","All"', 'richard_owner@shiftdesk","Owner@123"', 'olivia_manager_seasidegrandhotel@shiftdesk","Manager@123"']) assert.ok(all.includes(x), x);
       assert.equal((await sql("SELECT COUNT(*)::int AS c FROM staff s JOIN users u ON u.id=s.user_id WHERE s.active=1 AND NOT EXISTS (SELECT 1 FROM staff_notifications n WHERE n.staff_id=s.id AND n.type='shift_notice')"))[0].c, 0, 'everyone has a shift message');
       assert.ok(rows.length > 30); assert.equal(new Set(rows.map((r) => r[3])).size, rows.length, 'every password is different');
-      assert.match(await runScript('demo-data.js', [], env), /Added: 0 sign-ins, 0 attendance entries, 0 leave requests, 0 sample documents, 0 notifications\.\s+Also: 0 announcements, 0 correction requests/);
+      assert.match(await runScript('demo-data.js', [], env), /Added: 0 sign-ins, 0 attendance entries, 0 leave requests, 0 sample documents, 0 notifications\.\s+Also: 0 announcements, 0 correction requests, 0 tasks/);
       assert.equal(fs.readFileSync(path.join(dir, 'all-logins.csv'), 'utf8'), all, 'the list is the same the second time');
+      // one shared demo password for everyone who has not chosen their own
+      await assert.rejects(runScript('demo-data.js', ['--employee-password', 'short'], env));
+      await sql("UPDATE users SET must_change_password=0 WHERE username='" + rows[1][2] + "'");
+      assert.match(await runScript('demo-data.js', ['--employee-password', 'Demo-Pass-9'], env), new RegExp(`${rows.length - 1} employees can sign in with it; 1 already chose`));
+      const list2 = fs.readFileSync(path.join(dir, 'all-logins.csv'), 'utf8'); assert.equal(list2.split('"Demo-Pass-9"').length - 1, rows.length - 1); assert.ok(list2.includes(rows[1][3]), 'the other password is still listed'); rows[0][3] = 'Demo-Pass-9';
       s2 = await startServer({ database, env: { SHIFTDESK_DATA_DIR: dir } });
-      const c = new Client(s2.base); const [, , username, password] = rows[0]; await c.login(username, password);
+      const c = new Client(s2.base); const [, , username, password] = rows[0]; assert.equal((await c.login(username, password)).must_change_password, false); ok(await c.get('/api/me/today'), 'works straight away');
       ok(await c.post('/api/me/password', { current: password, next: PW }), 'own password');
       const d = (await c.get('/api/me/documents')).data.documents; assert.ok(d.length >= 2);
       assert.match((await c.get(`/api/documents/${d[0].id}/file`)).data, /SAMPLE DOCUMENT/);

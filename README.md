@@ -67,7 +67,8 @@ and 30 days of attendance history, so every screen has data from the first sign-
 
 Employees have no shared password. A manager creates each sign-in (**Staff → the person → Employee sign-in**), or
 `npm run demo:data` creates one for everyone and lists every account with its role and password in
-`data/all-logins.csv`. Keep that file private and delete it when you are done. Everyone chooses their own password at first sign-in.
+`data/all-logins.csv`. To give all employees one shared demo password, run `npm run demo:passwords <password>`; it skips anyone who already chose
+their own. Keep that file private and delete it when you are done. Everyone chooses their own password at first sign-in.
 
 > **Change these passwords straight away.** Until you do, ShiftDesk shows a warning banner, and the owner's
 > dashboard lists every account that still uses its initial password.
@@ -120,18 +121,19 @@ shifts, breaks, leave, departments, reports).
 - **Reports & Analytics**: hotel comparison, hours, punctuality, workforce by department and role, and usage.
 - **Notifications & Announcements**: an inbox of messages from the platform, and announcements sent to the managers of all or chosen hotels.
 - **Audit Logs**: what the managers at their hotels did, with the hotel for each entry.
-- **Settings**: attendance rules (late grace, overtime, alerts), break allowances, which breaks count as work time, what managers may do (including whether they may edit the hotel's phone and address) and what employees may do (check themselves in, apply for leave, see their history), for all of the owner's hotels.
+- **Settings**: attendance rules (late grace, overtime, alerts), break allowances, which breaks count as work time, what managers may do (including whether they may edit the hotel's phone and address) and what employees may do (apply for leave, see their history), for all of the owner's hotels.
 - Owners don't run daily operations (they can't check people in or approve leave) and have no billing. An owner can never see another owner's hotels, managers or employees; the server checks this on every request.
 
 ### Hotel Manager
 - **Dashboard** with live alerts: breaks ending or overdue, no-shows, missed check-outs, approaching overtime,
   emergency/medical breaks to review and leave waiting for a decision.
-- **Time clock**: check staff in and out and record breaks (Lunch, Tea/Coffee, Emergency, Medical, Personal, Other). Every punch uses the server clock.
+- **Live attendance**: who is on duty, on break or off now (view only). Employees record their own check-ins, breaks and check-outs; the manager records only their own. Every punch uses the server clock.
+- **Tasks**: give work to one or more employees with a due date and priority, and see when it is done. They are notified.
 - **One check-in per shift**: once someone has checked in and out, their shift is complete and they cannot check in again until their next scheduled shift. Overnight shifts count as the day they started.
 - **Only during the shift, only at the hotel**: check-in opens 15 minutes before the allotted shift and closes when it ends. Check-in and check-out need the device's GPS position
   within the hotel's permitted radius (200 m by default). This applies to employees and to the manager's own attendance. Only the distance is stored.
 - **Breaks**: who is on break now, the break log with allowances (whether each break counts as work time), and emergency/medical breaks to mark as reviewed.
-- **Shifts**: the weekly roster by department; change anyone's shift times and working days. **Split shifts** (two parts in one day, e.g. 7–11 AM and 4–8 PM) are supported.
+- **Shifts**: the weekly roster by department; change anyone's shift times, working days and department. **Split shifts** (two parts in one day, e.g. 7–11 AM and 4–8 PM) are supported.
   Employees are notified of every change, and **Notify team** sends everyone (or one person) their shift with an optional message. The manager's own shift is set by the owner.
 - **Leave** (Annual, Sick, Casual, Emergency, Unpaid, Other): record leave as approved or waiting for a decision, then approve or reject. Approved leave shows on the roster and
   stops absence alerts for those days.
@@ -150,8 +152,9 @@ shifts, breaks, leave, departments, reports).
 - **Announcements** (read-only) from the owner, and **Hotel settings**: the hotel's details and the rules the owner set (read-only).
 
 ### Employee
-- **Dashboard**: check in, take a break, end it and check out, with today's shift, the next shift, hours this week and the latest notifications. The same rules apply as on the manager's time clock: server time only, one check-in per shift, only during the allotted shift and only at the hotel.
+- **Dashboard**: check in, take a break, end it and check out, with today's shift, the next shift, hours this week and the latest notifications. The rules: server time only, one check-in per shift, only during the allotted shift and only at the hotel.
 - **My attendance**: hours, on-time rate, absences, a chart and every shift over 7 to 90 days, with CSV, Excel and PDF export. Only a manager can correct a time.
+- **My tasks**: work from the manager, with due dates. Tick a task when it is done, with an optional note.
 - **My shifts**: the weekly schedule.
 - **My leave**: apply, follow the decision, or cancel an application.
 - **My documents**: required documents (photo ID, Form I-9, Form W-4, signed employment agreement) plus certificates and others. PDF, JPEG or PNG, up to 3 MB each.
@@ -159,7 +162,7 @@ shifts, breaks, leave, departments, reports).
 - **Notifications**: leave decisions, document checks, shift changes, corrected times and missing documents.
 - **My Profile**: photo, contact details, emergency contact, password and 2-step verification.
 
-**Everyone:** light and dark themes, a notification bell, US time zones (each property shows its own local time),
+**Everyone:** a light or dark theme that follows the device (the theme button changes it for the open tab), a notification bell, US time zones (each property shows its own local time),
 keyboard accessible and fully responsive from 320px phones to wide desktops.
 
 ## 2-step verification (Google Authenticator)
@@ -271,7 +274,7 @@ npm run test:smoke  # end-to-end: starts a private server with a fresh demo data
 ```
 
 The smoke test signs in as every role and goes through every module over the API: sign-in and lockout, role separation,
-owners and billing, backups, managers, staff, departments, shifts, the time clock, breaks, leave, corrections, shared
+owners and billing, backups, managers, staff, departments, shifts, check-in, tasks, breaks, leave, corrections, shared
 employees, reports, the audit log and 2-step verification. `tests/serverless.test.js` checks the serverless behaviour: two server instances sharing one database (sessions, lockout, 2-step
 tickets), the scheduled job, backup and restore, and importing an old SQLite file. `tests/employee.test.js` covers the employee panel and the sample-data script. Tests never touch your own database. Run `npm test`
 before every commit.

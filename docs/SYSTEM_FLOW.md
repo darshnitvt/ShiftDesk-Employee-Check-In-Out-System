@@ -1,7 +1,7 @@
 # ShiftDesk: how the system works
 
 ShiftDesk records staff attendance for hotels and motels. Four kinds of people sign in, each with their own panel.
-Employees check themselves in and out; a manager can also do it for them, for example for people without a sign-in.
+Employees check themselves in and out on their own dashboard. Managers follow attendance, assign tasks and set shifts and departments, but can't check anyone else in or out.
 
 This document shows the system as simple flowcharts: who uses it, what each module does, and how the main tasks
 flow from start to finish. The diagrams display on GitHub. To see them locally, open
@@ -15,8 +15,8 @@ flow from start to finish. The diagrams display on GitHub. To see them locally, 
 |---|---|---|
 | **Super Admin** | Yes | Runs the ShiftDesk platform: creates owners, bills them, keeps the system healthy. Never sees hotel staff or attendance. |
 | **Owner** | Yes | Owns one or more hotels: follows their managers, sets the attendance rules, approves corrections to a manager's own times. |
-| **Hotel Manager** | Yes | Runs one hotel day to day: checks staff in and out, breaks, shifts, leave, departments, staff records. |
-| **Employee** | Yes, once their manager creates a sign-in | Works the shifts: checks in and out, takes breaks, follows their hours, applies for leave, uploads documents. |
+| **Hotel Manager** | Yes | Runs one hotel day to day: follows attendance, assigns tasks, sets shifts and departments, decides leave, keeps staff records. |
+| **Employee** | Yes, once their manager creates a sign-in | Works the shifts: checks in and out, takes breaks, completes tasks, follows their hours, applies for leave, uploads documents. |
 
 Each level only sees the level directly below it:
 
@@ -109,7 +109,8 @@ flowchart TB
     subgraph MGP["Hotel Manager panel"]
         direction TB
         MG1[Dashboard with live alerts]
-        MG2[Time clock: check in, breaks, check out]
+        MG2[Live attendance, view only]
+        MG12[Tasks: assign and follow]
         MG3[Breaks]
         MG4[Shifts: weekly roster, split shifts]
         MG5[Leave]
@@ -124,12 +125,13 @@ flowchart TB
         direction TB
         EM1[Dashboard: check in, breaks, check out]
         EM2[My attendance]
+        EM7[My tasks]
         EM3[My shifts]
         EM4[My leave: apply and follow]
         EM5[My documents]
         EM6[Notifications]
     end
-    ALL["Every role: My Profile, password,<br/>2-step verification, signed-in devices,<br/>notification bell, light and dark theme"]
+    ALL["Every role: My Profile, password,<br/>2-step verification, signed-in devices,<br/>notification bell, theme follows the device"]
     SAP --- ALL
     OWP --- ALL
     MGP --- ALL
@@ -141,7 +143,7 @@ flowchart TB
 ## 5. A working day: attendance
 
 The manager sets each employee's shift and the owner sets each manager's shift. Everyone is notified of their shift in ShiftDesk, and again whenever it changes.
-The employee records each action on their own dashboard, or the manager does it on the time clock. The server's clock is used for every entry, so times can't be
+Each employee records their own actions on their own dashboard, and the manager records only their own. The server's clock is used for every entry, so times can't be
 typed in by hand.
 
 ```mermaid
@@ -178,7 +180,7 @@ flowchart TD
 
 Emergency and medical breaks are also listed for the manager to mark as reviewed.
 
-**About the location check.** The device that checks in must be at the hotel: the employee's own phone, or the manager's device at the time clock. Breaks need no
+**About the location check.** The device that checks in must be at the hotel: the person's own phone, or a computer at the hotel. Breaks need no
 location. ShiftDesk stores only the distance in metres, not the position. The browser reports the position, so the check stops ordinary remote check-ins but not
 someone who deliberately fakes their GPS.
 
@@ -286,12 +288,13 @@ ShiftDesk keeps the billing records; it does not charge cards.
 ### Hotel Manager
 | Use case | Where |
 |---|---|
-| Check staff in and out, record and end breaks | Time clock |
+| See who is working, on break or off | Live attendance |
+| Assign tasks and see when they are done | Tasks |
 | Act on live alerts: overdue breaks, no-shows, missed check-outs, overtime | Dashboard, bell |
 | Review emergency and medical breaks | Breaks |
-| Set shift times and working days, including split shifts | Shifts |
+| Set shift times, working days and department, including split shifts | Shifts |
 | Notify the team, or one person, of their shift | Shifts → Notify team |
-| Check themselves in and out, at the hotel and during their own shift | Time clock, My attendance |
+| Check themselves in and out, at the hotel and during their own shift | Live attendance, My attendance |
 | Record leave, approve or reject it, cancel it | Leave |
 | Create departments and job titles | Departments |
 | Add and edit staff, photo, employment status | Staff |
@@ -307,6 +310,7 @@ ShiftDesk keeps the billing records; it does not charge cards.
 |---|---|
 | Check in and out, start and end a break | Dashboard |
 | Follow their hours, lateness and past shifts, and export them | My attendance |
+| Complete tasks from the manager | My tasks, Dashboard |
 | See their schedule | My shifts |
 | Apply for leave, see the decision, cancel an application | My leave |
 | Upload required documents | My documents |
@@ -320,6 +324,7 @@ ShiftDesk keeps the billing records; it does not charge cards.
 | Rule | What happens |
 |---|---|
 | One check-in per shift | After checking in and out, no new check-in until the next scheduled shift. Overnight shifts count as the day they started. |
+| Everyone checks in for themselves | A manager can't check an employee in or out. If a time is wrong or missing, the manager corrects it with a reason. |
 | Check-in only during the allotted shift | It opens 15 minutes before the start (the owner can change this) and closes when the shift ends. It stays closed on days off and approved leave. A late check-out is always possible. |
 | Check-in and check-out only at the hotel | The device's location must be within the hotel's permitted radius (200 m unless the owner changes it). A hotel without a location can't record either until the owner sets it. |
 | Shifts are set one level up | The manager sets the employees' shifts; the owner sets the managers'. Each change notifies the person. |

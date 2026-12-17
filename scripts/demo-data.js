@@ -4,10 +4,14 @@
 //   - attendance for the days since each person's last recorded shift (up to yesterday; today stays empty so people can check in)
 //   - leave, documents and notifications for employees who have none, and contact details where they are blank
 //   - a shift message for every employee (from the manager) and every manager (from the owner)
+//   - tasks from the manager for employees who have none
 //   - announcements when the last ones are old, and a correction request for owners who have none waiting
 // Every account with its role, username and password is written to data/all-logins.csv (passwords people chose themselves are not readable and stay
 // out of it). That folder is never committed to git. Keep the file private. A password already planned in that file is used for a new sign-in.
 // A backup is made first. Safe to run again: people who already have the data are skipped.
+// npm run demo:passwords <password>
+// Gives every employee who has not chosen their own password yet this one demo password, so that they are easy to try out. It opens the account
+// straight away; ShiftDesk shows a reminder until the person changes it. Adds nothing else. Only for demo data: everyone can guess a shared password.
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -131,6 +135,19 @@ async function addNotifications(s) {
   return rows.length;
 }
 
+const TASKS = [['Restock the housekeeping carts', 'Towels, soap and coffee for floors 1 and 2'], ['Check the lobby smoke detectors', 'Note the date on the checklist at the front desk'], ['Prepare welcome cards for tomorrow\'s arrivals', ''],
+  ['Report broken lamps on your floor', 'Send the room numbers to the front desk'], ['Read the new fire safety sheet', 'It is on the staff-room board'], ['Count the spare key cards', 'We need at least 40']];
+async function addTasks(s, managerId) {
+  if (await db.prepare('SELECT 1 FROM staff_tasks WHERE staff_id=? LIMIT 1').get(s.id)) return 0;
+  const today = todayIn(s.timezone); const first = crypto.randomInt(TASKS.length);
+  const list = [[rand(1, 6), null], chance(60) && [-rand(2, 9), rand(1, 2)], chance(15) && [-1, null]].filter(Boolean);
+  for (const [i, [due, doneAgo]] of list.entries()) {
+    const [title, details] = TASKS[(first + i) % TASKS.length];
+    await db.prepare('INSERT INTO staff_tasks (staff_id, property_id, title, details, due_date, priority, created_by, created_at, done_at, done_note) VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .run(s.id, s.property_id, title, details, addDays(today, due), chance(20) ? 'high' : 'normal', managerId, iso(Date.now() - (Math.max(0, -due) + 2) * DAY), doneAgo ? iso(Date.now() - doneAgo * DAY) : null, doneAgo ? 'All done' : '');
+  }
+  return list.length;
+}
 const t12 = (hm) => { const [h, m] = hm.split(':').map(Number); return `${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`; };
 /** The message about their shift: from the manager to an employee, from the owner to a manager. */
 async function addShiftMessage(s, from, rules) {
@@ -192,8 +209,24 @@ async function writeList(known) {
   return rows;
 }
 
+/** npm run demo:passwords: one demo password for the employees who still have a temporary (or the demo) password. */
+async function setEmployeePassword(password) {
+  if (!password || password.length < 8 || !/[a-z]/i.test(password) || !/\d/.test(password)) throw new Error('Give a password of at least 8 characters with a letter and a number, for example: npm run demo:passwords Employee@123');
+  console.log(`Setting the demo password for employees in the database at ${new URL(process.env.DATABASE_URL).hostname}.`);
+  const people = await db.prepare("SELECT id FROM users WHERE role='employee' AND (must_change_password=1 OR default_password=1) ORDER BY id").all();
+  await tx(async () => { for (const u of people) await db.prepare('UPDATE users SET password_hash=?, must_change_password=0, default_password=1 WHERE id=?').run(hashPassword(password), u.id); });
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const known = [...(await db.prepare("SELECT username FROM users WHERE role='employee'").all()).map((u) => ({ username: u.username, password })), ...readList()];
+  await writeList(known);
+  const own = (await db.prepare("SELECT COUNT(*) AS c FROM users WHERE role='employee' AND must_change_password=0 AND default_password=0").get()).c;
+  console.log(`${people.length} employees can sign in with it${own ? `; ${own} already chose their own password and keep it` : ''}. All accounts are listed in ${LIST}`);
+}
+
 async function main() {
-  if (!await schemaReady() || !(await db.prepare("SELECT to_regclass('public.staff_documents') AS t").get()).t) throw new Error('The database is not up to date. Run "npm run db:migrate" first.');
+  const flag = process.argv.indexOf('--employee-password');
+
+  if (!await schemaReady() || !(await db.prepare("SELECT to_regclass('public.staff_tasks') AS t").get()).t) throw new Error('The database is not up to date. Run "npm run db:migrate" first.');
+  if (flag > 0) return await setEmployeePassword(process.argv[flag + 1]);
   const host = new URL(process.env.DATABASE_URL).hostname;
   const local = ['localhost', '127.0.0.1', '::1'].includes(host);
   // files must end up where the running site looks for them
@@ -207,7 +240,7 @@ async function main() {
   const managers = new Map((await db.prepare("SELECT property_id, MIN(id) AS id FROM users WHERE role='manager' AND active=1 GROUP BY property_id").all()).map((r) => [r.property_id, r.id]));
   const staff = await db.prepare(`SELECT s.id, s.property_id, s.user_id, s.name, s.email, s.phone, s.address, s.emergency_name, s.emergency_phone, s.shift_start, s.shift_end, s.split_start, s.split_end, s.work_days, s.hire_date,
       p.name AS property_name, p.city, p.timezone, p.owner_id, u.role FROM staff s JOIN properties p ON p.id=s.property_id LEFT JOIN users u ON u.id=s.user_id WHERE s.active=1 AND p.active=1 ORDER BY p.name, s.name`).all();
-  const total = { logins: 0, events: 0, leave: 0, documents: 0, notifications: 0 };
+  const total = { logins: 0, events: 0, leave: 0, documents: 0, notifications: 0, tasks: 0 };
   // The list is written after every person, so a password is never lost if the script stops half-way.
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const known = readList();
@@ -217,7 +250,7 @@ async function main() {
     const managerId = managers.get(s.property_id) ?? null; const files = []; let login = null;
     try {
       const added = await tx(async () => {
-        const n = { events: 0, leave: 0, documents: 0, notifications: 0 };
+        const n = { events: 0, leave: 0, documents: 0, notifications: 0, tasks: 0 };
         if (!s.user_id) {
           const plan = known.findIndex((k) => k.role === 'Employee' && k.hotel === s.property_name && k.name === s.name && k.password && !k.used);
           const password = plan < 0 ? tempPassword() : known[plan].password; if (plan >= 0) known[plan].used = true;
@@ -237,6 +270,7 @@ async function main() {
           if (withFiles) n.documents = await addDocuments(s, managerId, files);
           n.notifications = await addNotifications(s);
         }
+        if (s.role === 'employee' && managerId) n.tasks = await addTasks(s, managerId);
         if (s.role === 'employee' && managerId) n.notifications += await addShiftMessage(s, names.get(managerId), await getRules(s.owner_id));
         if (s.role === 'manager' && s.owner_id) n.notifications += await addShiftMessage(s, names.get(s.owner_id), await getRules(s.owner_id));
         if (login) fs.appendFileSync(LIST, line({ role: 'Employee', hotel: s.property_name, name: s.name, ...login }));
@@ -251,7 +285,7 @@ async function main() {
   }
   console.log(`Added: ${total.logins} sign-ins, ${total.events} attendance entries, ${total.leave} leave requests, ${total.documents} sample documents, ${total.notifications} notifications.`);
   const company = await tx(addCompanyData);
-  console.log(`Also: ${company.announcements} announcements, ${company.corrections} correction requests.`);
+  console.log(`Also: ${company.announcements} announcements, ${company.corrections} correction requests, ${total.tasks} tasks.`);
   const rows = await writeList(known);
   const counts = Object.values(ROLE).map((r) => `${rows.filter((x) => x.role === r).length} ${r}`).join(', ');
   console.log(`All ${rows.length} accounts (${counts}) are listed in ${LIST}\nEmployees choose their own password at the first sign-in. Keep this file private and delete it when you are done.`);

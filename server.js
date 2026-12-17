@@ -1102,6 +1102,16 @@ route('PUT', '/api/staff/:id/schedule', MANAGER, async ({ user, body, params, ip
   await needPerm(user, 'shifts_manage', 'changing shifts');
   const s = await staffInScope(user, params.id);
   if (await isManagerStaff(s)) fail(403, OWNER_SETS_SHIFT);
+  if (body.department_id !== undefined) {
+    const dep = body.department_id ? Number(body.department_id) : null;
+    const d = dep && await db.prepare('SELECT name FROM departments WHERE id=? AND property_id=?').get(dep, s.property_id);
+    if (dep && !d) fail(400, 'Choose a department at this property');
+    if (dep !== s.department_id) {
+      await db.prepare('UPDATE staff SET department_id=? WHERE id=?').run(dep, s.id);
+      await audit(user.id, 'staff.department_changed', `${s.name}: ${d?.name ?? 'no department'}`, ip);
+      if (d) await notifyStaff(s.id, { type: 'department', title: `You now work in ${d.name}`, message: `Set by ${user.name}`, link: '#/shifts' });
+    }
+  }
   await saveSchedule(user, s, body, ip);
   return { ok: true };
 });
@@ -1212,7 +1222,7 @@ async function recordPunch(s, type, opts) {
   }
 }
 /**
- * Check-in and check-out only work at the hotel: the device doing it (the employee's own, or the manager's at the time clock) reports a
+ * Check-in and check-out only work at the hotel: the device doing it reports a
  * precise position within the hotel's permitted radius. Returns the distance in metres, or null when the owner switched the check off.
  * The position comes from the browser: this stops ordinary remote check-ins, not someone who deliberately fakes their GPS.
  */
@@ -1276,8 +1286,82 @@ function punchInput(body) {
 }
 route('POST', '/api/staff/:id/punch', MANAGER, async ({ user, body, params, ip }) => {
   const s = await staffInScope(user, params.id, { work: true });
+  // a manager records only their own attendance; employees check in and out on their own dashboard
+  if (s.user_id !== user.id) fail(403, 'Employees check in and out themselves, on their own dashboard');
   if (!s.active) fail(400, `${s.name} is marked ${String(s.employment_status || 'inactive').toLowerCase()} and cannot be checked in`);
   return await recordPunch(s, body.type, { ...punchInput(body), by: user.id, ip, location: body.location });
+});
+
+// ================================================================== TASKS
+/** A manager gives work to employees at their own hotel; the employee sees it, is notified, and marks it done. */
+const taskRow = (t, today) => ({ ...t, status: t.done_at ? 'done' : t.due_date && t.due_date < today ? 'overdue' : 'open' });
+function taskInput(body) {
+  const v = { title: need(str(body.title, 120), 'Task'), details: str(body.details, 1000), due_date: body.due_date || null, priority: body.priority === 'high' ? 'high' : 'normal' };
+  if (v.due_date && !isDate(v.due_date)) fail(400, 'Choose a valid due date');
+  return v;
+}
+async function taskInScope(user, id) {
+  const t = await db.prepare('SELECT t.*, s.name AS staff_name FROM staff_tasks t JOIN staff s ON s.id=t.staff_id WHERE t.id=?').get(id) || fail(404, 'Task not found');
+  if (t.property_id !== user.property_id) fail(403, 'That task is at another hotel');
+  return t;
+}
+const taskDue = (v) => (v.due_date ? `Due ${dayText(v.due_date)}` : 'No due date');
+route('GET', '/api/tasks', MANAGER, async ({ user }) => {
+  const today = todayIn((await db.prepare('SELECT timezone FROM properties WHERE id=?').get(user.property_id)).timezone);
+  return (await db.prepare(`SELECT t.*, s.name AS staff_name, s.position, u.name AS created_by_name FROM staff_tasks t JOIN staff s ON s.id=t.staff_id LEFT JOIN users u ON u.id=t.created_by
+    WHERE t.property_id=? AND (t.done_at IS NULL OR t.done_at>=?) ORDER BY t.done_at IS NOT NULL, t.due_date IS NULL, t.due_date, t.id DESC LIMIT 500`)
+    .all(user.property_id, new Date(Date.now() - 60 * 864e5).toISOString())).map((t) => taskRow(t, today));
+});
+route('POST', '/api/tasks', MANAGER, async ({ user, body, ip }) => {
+  await needPerm(user, 'tasks_manage', 'assigning tasks');
+  const v = taskInput(body);
+  const ids = [...new Set((Array.isArray(body.staff_ids) ? body.staff_ids : []).map(Number))].slice(0, 200);
+  const people = (await db.prepare(`SELECT s.id, s.name, u.id AS uid FROM staff s LEFT JOIN users u ON u.id=s.user_id AND u.role='employee' AND u.active=1
+    WHERE s.property_id=? AND s.active=1`).all(user.property_id)).filter((s) => ids.includes(s.id));
+  if (!people.length || people.length !== ids.length) fail(400, 'Choose at least one employee of your hotel');
+  const without = people.filter((s) => !s.uid).map((s) => s.name);
+  if (without.length) fail(400, `${without.join(', ')} ${without.length === 1 ? 'has' : 'have'} no active sign-in, so they could not see the task`);
+  await tx(async () => {
+    for (const s of people) {
+      await db.prepare('INSERT INTO staff_tasks (staff_id, property_id, title, details, due_date, priority, created_by, created_at) VALUES (?,?,?,?,?,?,?,?)')
+        .run(s.id, user.property_id, v.title, v.details, v.due_date, v.priority, user.id, new Date().toISOString());
+      await notifyStaff(s.id, { type: 'task', severity: v.priority === 'high' ? 'warning' : 'info', title: `New task: ${v.title}`, message: `${taskDue(v)}. From ${user.name}`, link: '#/tasks' });
+    }
+  });
+  await audit(user.id, 'task.assigned', `${v.title} -> ${people.map((s) => s.name).join(', ')}`.slice(0, 400), ip);
+  return { created: people.length };
+});
+route('PUT', '/api/tasks/:id', MANAGER, async ({ user, body, params, ip }) => {
+  await needPerm(user, 'tasks_manage', 'assigning tasks');
+  const t = await taskInScope(user, params.id); const v = taskInput(body);
+  if (t.done_at) fail(409, 'This task is already done');
+  await db.prepare('UPDATE staff_tasks SET title=?, details=?, due_date=?, priority=? WHERE id=?').run(v.title, v.details, v.due_date, v.priority, t.id);
+  if (['title', 'details', 'due_date', 'priority'].some((k) => v[k] !== t[k])) {
+    await audit(user.id, 'task.updated', `${v.title} (${t.staff_name})`, ip);
+    await notifyStaff(t.staff_id, { type: 'task', title: `Task changed: ${v.title}`, message: `${taskDue(v)}. From ${user.name}`, link: '#/tasks' });
+  }
+  return { ok: true };
+});
+route('DELETE', '/api/tasks/:id', MANAGER, async ({ user, params, ip }) => {
+  await needPerm(user, 'tasks_manage', 'assigning tasks');
+  const t = await taskInScope(user, params.id);
+  await db.prepare('DELETE FROM staff_tasks WHERE id=?').run(t.id);
+  await audit(user.id, 'task.deleted', `${t.title} (${t.staff_name})`, ip);
+  if (!t.done_at) await notifyStaff(t.staff_id, { type: 'task', title: `Task cancelled: ${t.title}`, message: `By ${user.name}`, link: '#/tasks' });
+  return { ok: true };
+});
+const ownTasks = async (s, openOnly = false) => (await db.prepare(`SELECT t.id, t.title, t.details, t.due_date, t.priority, t.created_at, t.done_at, t.done_note, u.name AS created_by_name FROM staff_tasks t LEFT JOIN users u ON u.id=t.created_by
+  WHERE t.staff_id=? ${openOnly ? 'AND t.done_at IS NULL' : ''} ORDER BY t.done_at IS NOT NULL, t.done_at DESC, t.due_date IS NULL, t.due_date, t.id LIMIT 200`).all(s.id)).map((t) => taskRow(t, todayIn(s.timezone)));
+route('GET', '/api/me/tasks', EMPLOYEE, async ({ user }) => await ownTasks(await ownStaff(user)));
+/** The employee marks their own task done, or open again. */
+route('POST', '/api/me/tasks/:id', EMPLOYEE, async ({ user, body, params, ip }) => {
+  const s = await ownStaff(user);
+  const t = await db.prepare('SELECT * FROM staff_tasks WHERE id=? AND staff_id=?').get(params.id, s.id) || fail(404, 'Task not found');
+  const done = body.done !== false;
+  if (done === !!t.done_at) return { ok: true };
+  await db.prepare('UPDATE staff_tasks SET done_at=?, done_note=? WHERE id=?').run(done ? new Date().toISOString() : null, done ? str(body.note, 300) : '', t.id);
+  await audit(user.id, done ? 'task.done' : 'task.reopened', t.title, ip);
+  return { ok: true };
 });
 
 // ================================================================== BREAKS
@@ -1440,13 +1524,13 @@ route('GET', '/api/me/today', EMPLOYEE, async ({ user }) => {
     worksToday: worksOn(s, today), onLeaveToday: await approvedLeaveOn(s.id, today),
     leave: await db.prepare("SELECT id, type, start_date, end_date, status FROM leave_requests WHERE staff_id=? AND end_date>=? AND status IN ('approved','pending') ORDER BY start_date LIMIT 4").all(s.id, today),
     workplaces: await workplaces(s),
+    tasks: await ownTasks(s, true),
     documents: { missing: docs.missing.length, rejected: docCount('rejected'), pending: docCount('pending') },
   };
 });
 
-/** Own check-in, break and check-out. The same rules as when the manager records it: server clock, one check-in per shift. */
+/** Own check-in, break and check-out, the only way an employee's attendance is recorded: server clock, one check-in per shift. */
 route('POST', '/api/me/punch', EMPLOYEE, async ({ user, body, ip }) => {
-  await needPerm(user, 'self_clock', 'checking in by yourself');
   const s = await ownStaff(user);
   if (!Object.hasOwn(EVENT_TEXT, String(body.type))) fail(400, 'Choose check in, break or check out');
   const places = await workplaces(s);
@@ -1628,6 +1712,8 @@ async function employeeAlerts(user, s) {
       else if (mins <= -st.grace_minutes) add(`my_no_in:${today}:${inst.part}`, 'warning', 'not_checked_in', new Date(inst.start).toISOString(), "You haven't checked in", `Your shift started at ${clockIn(inst.start, tz)}`);
     }
   }
+  const due = (await ownTasks(s, true)).filter((t) => t.due_date && t.due_date <= today);
+  for (const t of due) add(`my_task:${t.id}:${t.status}`, t.status === 'overdue' ? 'warning' : 'info', 'task', nowIso, t.status === 'overdue' ? `Overdue task: ${t.title}` : `Task due today: ${t.title}`, t.created_by_name ? `From ${t.created_by_name}` : '', '#/tasks');
   const { documents, missing } = await documentsOf(s.id);
   if (missing.length) add(`my_docs:${missing.join(',')}`, 'warning', 'document', nowIso, `${missing.length} required document${missing.length > 1 ? 's' : ''} missing`, missing.map(documentLabel).join(', '), '#/documents');
   for (const d of documents.filter((x) => x.expires_on && x.expires_on <= addDays(today, 30))) {
@@ -2058,6 +2144,12 @@ async function computeNotifications(user, pids) {
       property_id: b.pid, property_name: b.pname, timezone: b.timezone, link: '#/breaks',
       title: `${b.reason_type} break to review: ${b.name}`, message: `${b.note ? `"${b.note}" · ` : ''}mark it reviewed under Breaks` });
   }
+  // tasks that are late, and the ones finished in the last day
+  for (const t of await db.prepare(`SELECT t.id, t.title, t.due_date, t.done_at, t.done_note, t.created_at, s.name, p.timezone FROM staff_tasks t JOIN staff s ON s.id=t.staff_id JOIN properties p ON p.id=t.property_id
+      WHERE t.property_id IN ${inList(pids)} AND s.active=1 AND ((t.done_at IS NULL AND t.due_date IS NOT NULL) OR t.done_at>=?)`).all(...pids, new Date(now - 864e5).toISOString())) {
+    if (t.done_at) out.push({ id: `task_done:${t.id}:${t.done_at}`, severity: 'info', type: 'task', at: t.done_at, link: '#/tasks', title: `${t.name} finished a task`, message: `${t.title}${t.done_note ? ` - "${t.done_note}"` : ''}` });
+    else if (t.due_date < todayIn(t.timezone)) out.push({ id: `task_late:${t.id}:${t.due_date}`, severity: 'warning', type: 'task', at: new Date(now).toISOString(), link: '#/tasks', title: `Task overdue: ${t.title}`, message: `${t.name}, due ${dayText(t.due_date)}` });
+  }
   // the manager's own shift: messages from the owner, and a reminder in the last hour before it starts
   const me = board.find((r) => r.user_id === user.id);
   if (me) {
@@ -2461,7 +2553,7 @@ const AUDIT_CATEGORIES = {
   security: ["a.action LIKE 'auth.%'", "a.action LIKE 'user.2fa%'", "a.action IN ('user.password_changed','user.password_reset','roles.updated')"],
   accounts: ["a.action LIKE 'user.%'", "a.action LIKE 'owner.%'"],
   properties: ["a.action LIKE 'property.%'", "a.action LIKE 'department.%'", "a.action LIKE 'designation.%'"],
-  attendance: ["a.action LIKE 'punch.%'", "a.action LIKE 'self.%'", "a.action LIKE 'event.%'", "a.action LIKE 'break.%'", "a.action LIKE 'leave.%'", "a.action LIKE 'shift.%'", "a.action LIKE 'staff.%'", "a.action LIKE 'document.%'", "a.action LIKE 'correction.%'"],
+  attendance: ["a.action LIKE 'punch.%'", "a.action LIKE 'self.%'", "a.action LIKE 'event.%'", "a.action LIKE 'break.%'", "a.action LIKE 'leave.%'", "a.action LIKE 'shift.%'", "a.action LIKE 'task.%'", "a.action LIKE 'staff.%'", "a.action LIKE 'document.%'", "a.action LIKE 'correction.%'"],
   billing: ["a.action LIKE 'billing.%'"],
   system: ["a.action LIKE 'system.%'", "a.action LIKE 'settings.%'", "a.action LIKE 'announcement.%'", "a.action LIKE 'roles.%'"],
   hotels: ["a.action LIKE 'property.%'", "a.action LIKE 'announcement.%'", "a.action LIKE 'settings.%'"],
