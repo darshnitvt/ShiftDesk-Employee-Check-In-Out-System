@@ -723,6 +723,7 @@ function viewLogin() {
         <button class="btn btn-primary btn-lg" type="submit" id="l-submit">Sign in ${icon('login')}</button>
       </form>
     </main>
+    <footer class="login-foot">© 2026 ShiftDesk - A product by Tomatovation pvt. ltd.</footer>
   </div>`;
   setArtClock($('.sd-art')); every(20000, () => { const art = $('.sd-art'); if (art) setArtClock(art); });
   const f = $('#login-form');

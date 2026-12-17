@@ -109,7 +109,7 @@ export const loginArt = (theme) => `<section class="sd-art" data-theme="${theme}
 </svg>
 <div class="sd-copy">
 <div class="sd-brand"><span class="sd-mark"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>ShiftDesk</div>
-<h2>Every shift,<br>accounted for.</h2>
+<h2>Every shift, <br>accounted for.</h2>
 <p>Attendance, shifts, breaks and leave for every motel you run, each in its property's own time zone.</p>
 </div>
 </section>`;

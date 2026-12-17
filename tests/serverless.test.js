@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import pg from 'pg';
 import { DatabaseSync } from 'node:sqlite';
 import { startServer, startDatabase, runScript, Client, CRON_SECRET } from './helpers.js';
 import { totpAt } from '../src/totp.js';
@@ -128,6 +129,20 @@ describe('Scheduled job, backups and restore', () => {
       const out2 = await runScript('restore.js', [file, '--replace'], env);
       assert.match(out2, /Current data saved first/);
     } finally { await db2.stop(); }
+  });
+
+  it('can back up a database that does not have the newest table yet (backup, then migrate)', async () => {
+    const db3 = await startDatabase();
+    try {
+      const dir = path.dirname(tmpFile('x')); const env = { DATABASE_URL: db3.url, SHIFTDESK_DATA_DIR: dir };
+      const file = path.join(dir, 'old.json.gz');
+      await assert.rejects(runScript('backup.js', [], env), /db:migrate/);
+      await runScript('migrate.js', [], env);
+      const c = new pg.Client({ connectionString: db3.url }); await c.connect(); await c.query('DROP TABLE staff_tasks'); await c.end();
+      assert.match(await runScript('backup.js', [file], env), /saved to/);
+      await runScript('migrate.js', [], env);
+      await runScript('restore.js', [file, '--replace'], env);
+    } finally { await db3.stop(); }
   });
 
   it('keeps recent automatic backups and one a day for 30 days', async () => {

@@ -87,7 +87,7 @@ Open http://localhost:3000. Sign in with your usual accounts, then check:
 
 Then stop the server with **Ctrl+C**.
 
-Also run `npm test`. It uses its own embedded database, not Supabase, and should report **106 pass**.
+Also run `npm test`. It uses its own embedded database, not Supabase, and should report **107 pass**.
 
 ## 5. Push the code and create the Vercel project
 

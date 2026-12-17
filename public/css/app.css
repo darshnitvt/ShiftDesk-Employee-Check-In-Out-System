@@ -1220,7 +1220,7 @@ img.avatar { object-fit: cover; background: var(--surface-2); padding: 0; }
 .form-part .label svg { width: 15px; height: 15px; vertical-align: -2px; }
 
 /* ---------- sign-in page: artwork on the left, form on the right ---------- */
-.login { min-height: 100vh; min-height: 100dvh; display: grid; grid-template-columns: 58fr 42fr; background: var(--lg-bg); color: var(--lg-ink);
+.login { position: relative; min-height: 100vh; min-height: 100dvh; display: grid; grid-template-columns: 58fr 42fr; background: var(--lg-bg); color: var(--lg-ink);
   --lg-bg: #f4f6f8; --lg-ink: #0f172a; --lg-mute: #475569; --lg-field: #fff; --lg-line: #c3cdd8; }
 :root[data-theme="dark"] .login { --lg-bg: #0b1b21; --lg-ink: #f1f5f9; --lg-mute: #a3b4bd; --lg-field: #12272f; --lg-line: #34505a; }
 .login-art { min-width: 0; display: grid; }
@@ -1248,7 +1248,7 @@ img.avatar { object-fit: cover; background: var(--surface-2); padding: 0; }
 .login-form #l-submit { background: #0f766e; border-color: #0f766e; color: #fff; }
 .login-form #l-submit:hover { background: #0c635c; border-color: #0c635c; }
 @media (max-width: 980px) {
-  .login { grid-template-columns: 1fr; grid-template-rows: 460px auto; align-content: start; }
+  .login { grid-template-columns: 1fr; grid-template-rows: auto 1fr auto; }
   .login-form-wrap { align-items: flex-start; }
 }
 .sd-art{position:relative;box-sizing:border-box;width:100%;height:100%;min-height:460px;overflow:hidden;background:var(--s0);color:#fff;font-family:Manrope,system-ui,sans-serif;container-type:inline-size;--s0:#0b4248;--s1:#0c5054;--s2:#0d5f5f;--s3:#0f6e69;--s4:#14807a;--s5:#3c9a8c;--s6:#f2a94f;--s7:#fbcb6b;--s8:#ffe3a6;--hill:#0a3a40;--wall:#a9d3c4;--wall2:#93c4b4;--roof:#f9e6b8;--door:#0b4a4c;--lot:#0a3037;--road:#07242a;--palm:#07313a}
@@ -1303,5 +1303,18 @@ img.avatar { object-fit: cover; background: var(--surface-2); padding: 0; }
 .task .t-text { margin: 2px 0 0; font-size: 13px; color: var(--text-2); white-space: pre-line; overflow-wrap: anywhere; }
 .pick-list { max-height: 220px; overflow-y: auto; border: 1px solid var(--border); border-radius: 12px; padding: 4px 12px; }
 .pick-list .check { padding: 7px 0; }
-/* Between phone and desktop widths the artwork grows behind the headline, so only the logo stays. */
-@media (min-width: 481px) and (max-width: 980px) { .sd-copy h2, .sd-copy p { display: none; } }
+/* the road continues below the artwork on desktop, and the copyright line stands on it */
+.login .sd-art { background: var(--road); }
+.login .sd-art > svg { height: calc(100% - 40px); }
+.login-foot { position: absolute; left: 48px; bottom: 11px; font-size: 13px; line-height: 18px; font-style: italic; color: #dbe7e6; }
+@media (max-width: 980px) {
+  .login .sd-art > svg { height: 460px; }
+  .login-foot { position: static; padding: 0 24px 20px; color: var(--lg-mute); }
+}
+/* Between phone and desktop widths the artwork grows behind the headline, so the headline stands on the road below it. */
+@media (min-width: 481px) and (max-width: 980px) {
+  .login .sd-copy { padding: 48px 24px 28px; }
+  .login .sd-copy h2 { margin: 384px 0 8px; font-size: 32px; }
+  .login .sd-copy h2 br { display: none; }
+  .login .sd-copy p { max-width: 560px; }
+}

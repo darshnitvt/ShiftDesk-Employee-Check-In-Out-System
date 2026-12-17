@@ -27,6 +27,9 @@ export async function exportData() {
     await db.exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
     for (const t of TABLES) {
       const cols = await columnsOf(t);
+      // a backup is made before db:migrate, so a table that the new version adds may not be there yet
+      if (!cols.length && t !== 'users') continue;
+      if (!cols.length) throw new Error('The database is not set up yet. Run: npm run db:migrate');
       const order = cols.some((c) => c.name === 'id') ? 'id' : cols[0].name;
       const rows = await db.prepare(`SELECT * FROM ${t} ORDER BY ${order}`).all();
       out.tables[t] = { columns: cols.map((c) => c.name), rows: rows.map((r) => cols.map((c) => (Buffer.isBuffer(r[c.name]) ? { b64: r[c.name].toString('base64') } : r[c.name]))) };
