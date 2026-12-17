@@ -26,7 +26,7 @@ npm start                   # http://localhost:3000
 npm run db:backup           # save a backup (Supabase Storage, or data/backups/ locally)
 npm run db:restore -- <file or backup name> [--replace]   # put a backup back (--replace saves the current data first)
 npm run db:import-sqlite    # one-off: copy the old data/shiftdesk.db into PostgreSQL
-npm run demo:employees      # add sample employee data: sign-ins, attendance, leave, documents (backs up first, only adds)
+npm run demo:data           # add sample data for all users and list every account (backs up first, only adds)
 ```
 
 **Going live on Vercel:** follow [docs/DEPLOY_VERCEL.md](docs/DEPLOY_VERCEL.md) step by step.
@@ -66,8 +66,8 @@ and 30 days of attendance history, so every screen has data from the first sign-
 | Hotel Managers | e.g. `olivia_manager_seasidegrandhotel@shiftdesk` | `Manager@123` |
 
 Employees have no shared password. A manager creates each sign-in (**Staff → the person → Employee sign-in**), or
-`npm run demo:employees` creates one for everyone and writes the usernames and random temporary passwords to
-`data/employee-logins.csv`. Keep that file private and delete it when you are done. Everyone chooses their own password at first sign-in.
+`npm run demo:data` creates one for everyone and lists every account with its role and password in
+`data/all-logins.csv`. Keep that file private and delete it when you are done. Everyone chooses their own password at first sign-in.
 
 > **Change these passwords straight away.** Until you do, ShiftDesk shows a warning banner, and the owner's
 > dashboard lists every account that still uses its initial password.
@@ -111,6 +111,8 @@ shifts, breaks, leave, departments, reports).
 - **Dashboard**: all of the owner's hotels today: attendance, late arrivals, hours worked today and this week, alerts about managers and manager activity.
 - **My Hotels**: each hotel on its own. Open a hotel to see who manages it (working now, hours today and this week, on-time rate), today's figures, departments, a 7-day hours chart and a simple employee list.
 - **Managers**: every manager with their hotel, whether they are working now, and hours today, this week and over 30 days. Select a manager for their check-ins, check-outs, hours chart and full history. Create manager accounts, edit them, reset passwords and 2-step verification.
+  **Set shift** and **Notify shift** give a manager their working hours and tell them about it.
+- **Hotel location**: under **My Hotels → Edit hotel**, the position and the permitted distance for check-in and check-out.
 - **All Employees**: names, job titles, departments, hotels and employment status. Contact details, pay and attendance stay with the manager.
   **Share** lets someone also work at another of the owner's hotels: that hotel's manager can check them in and out, but only their own manager can edit them.
 - **Manager attendance**: which manager worked at which hotel, when they checked in and out, breaks and hours, with CSV, Excel and PDF export.
@@ -126,8 +128,11 @@ shifts, breaks, leave, departments, reports).
   emergency/medical breaks to review and leave waiting for a decision.
 - **Time clock**: check staff in and out and record breaks (Lunch, Tea/Coffee, Emergency, Medical, Personal, Other). Every punch uses the server clock.
 - **One check-in per shift**: once someone has checked in and out, their shift is complete and they cannot check in again until their next scheduled shift. Overnight shifts count as the day they started.
+- **Only during the shift, only at the hotel**: check-in opens 15 minutes before the allotted shift and closes when it ends. Check-in and check-out need the device's GPS position
+  within the hotel's permitted radius (200 m by default). This applies to employees and to the manager's own attendance. Only the distance is stored.
 - **Breaks**: who is on break now, the break log with allowances (whether each break counts as work time), and emergency/medical breaks to mark as reviewed.
 - **Shifts**: the weekly roster by department; change anyone's shift times and working days. **Split shifts** (two parts in one day, e.g. 7–11 AM and 4–8 PM) are supported.
+  Employees are notified of every change, and **Notify team** sends everyone (or one person) their shift with an optional message. The manager's own shift is set by the owner.
 - **Leave** (Annual, Sick, Casual, Emergency, Unpaid, Other): record leave as approved or waiting for a decision, then approve or reject. Approved leave shows on the roster and
   stops absence alerts for those days.
 - **Departments**: create, rename and remove departments, manage each department's **job titles**, and see who is working in each.
@@ -145,7 +150,7 @@ shifts, breaks, leave, departments, reports).
 - **Announcements** (read-only) from the owner, and **Hotel settings**: the hotel's details and the rules the owner set (read-only).
 
 ### Employee
-- **Dashboard**: check in, take a break, end it and check out, with today's shift, the next shift, hours this week and the latest notifications. The same rules apply as on the manager's time clock: server time only, one check-in per shift.
+- **Dashboard**: check in, take a break, end it and check out, with today's shift, the next shift, hours this week and the latest notifications. The same rules apply as on the manager's time clock: server time only, one check-in per shift, only during the allotted shift and only at the hotel.
 - **My attendance**: hours, on-time rate, absences, a chart and every shift over 7 to 90 days, with CSV, Excel and PDF export. Only a manager can correct a time.
 - **My shifts**: the weekly schedule.
 - **My leave**: apply, follow the decision, or cancel an application.
@@ -243,7 +248,7 @@ src/schema.sql     the database tables (applied by npm run db:migrate; safe to r
 src/documents.js   employee documents: types, checks, encryption and storage
 src/backup.js      backups: export / import, Supabase Storage or a local folder
 api/index.js       Vercel entry point (the whole API is one function)
-scripts/           db:migrate, db:import-sqlite, db:backup, db:restore, demo:employees, and the Vercel build check
+scripts/           db:migrate, db:import-sqlite, db:backup, db:restore, demo:data, and the Vercel build check
 src/time.js        time-zone maths, schedules, late detection, shift/hours calculation
 src/totp.js        authenticator-app codes for 2-step verification (RFC 6238)
 public/index.html  app shell

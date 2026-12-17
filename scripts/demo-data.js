@@ -1,15 +1,18 @@
-// npm run demo:employees
-// Fills the employee portal with sample data. It only ADDS: nothing that already exists is changed or removed.
+// npm run demo:data
+// Sample data for the whole system, on top of what db:migrate puts into an empty database. It only ADDS: nothing that already exists is changed or removed.
 //   - a sign-in for every active employee who has none, each with its own random temporary password
 //   - attendance for the days since each person's last recorded shift (up to yesterday; today stays empty so people can check in)
 //   - leave, documents and notifications for employees who have none, and contact details where they are blank
-// The sign-ins are written to data/employee-logins.csv. That folder is never committed to git. Keep the file private.
+//   - a shift message for every employee (from the manager) and every manager (from the owner)
+//   - announcements when the last ones are old, and a correction request for owners who have none waiting
+// Every account with its role, username and password is written to data/all-logins.csv (passwords people chose themselves are not readable and stay
+// out of it). That folder is never committed to git. Keep the file private. A password already planned in that file is used for a new sign-in.
 // A backup is made first. Safe to run again: people who already have the data are skipped.
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 if (process.env.DATABASE_URL_DIRECT) process.env.DATABASE_URL = process.env.DATABASE_URL_DIRECT;
-const { db, tx, closeDb, schemaReady, hashPassword, syncUsername, getRules, DATA_DIR } = await import('../src/db.js');
+const { db, tx, closeDb, schemaReady, hashPassword, verifyPassword, syncUsername, getRules, DATA_DIR } = await import('../src/db.js');
 const { makeBackup, storageLabel, useSupabase } = await import('../src/backup.js');
 const { DOCUMENT_TYPES, saveDocument, deleteDocument } = await import('../src/documents.js');
 const { addDays, todayIn, toMin, zonedToUtc, localParts, lateForShift, worksOn, segmentsOf, shiftMinutes } = await import('../src/time.js');
@@ -53,18 +56,19 @@ async function addAttendance(s, managerId, rules) {
       const start = toMin(seg.shift_start); const len = shiftMinutes(seg);
       const list = [['in', start + (chance(12) ? rand(12, 30) : rand(-10, 5)), null]];
       if (len >= 300) { const b = start + Math.round(len / 2) + rand(-25, 25); list.push(['break_start', b, 'Lunch'], ['break_end', b + rand(24, 32), null]); }
+      if (len >= 300 && chance(3)) { const b = start + Math.round(len * 0.25); list.splice(1, 0, ['break_start', b, pick(['Emergency', 'Medical']), 'Told the manager straight away'], ['break_end', b + rand(8, 18), null]); }
       if (len >= 420 && chance(55)) { const b = start + Math.round(len * 0.8); list.push(['break_start', b, 'Tea/Coffee'], ['break_end', b + rand(8, 15), null]); }
       list.push(['out', start + len + rand(-4, 18), null]);
-      const at = list.map(([type, min, reason]) => ({ type, reason, at: zonedToUtc(d, min, s.timezone) }));
+      const at = list.map(([type, min, reason, note = '']) => ({ type, reason, note, metres: type === 'in' || type === 'out' ? rand(4, 120) : null, at: zonedToUtc(d, min, s.timezone) }));
       // only whole shifts that are over and come after everything already recorded
       if (at.at(-1).at.getTime() > now || (last && at[0].at.toISOString() <= last.at)) continue;
-      for (const e of at) rows.push([s.id, s.property_id, e.type, e.reason, '', e.at.toISOString(), localParts(e.at, s.timezone).date,
-        e.type === 'in' ? lateForShift(e.at, s, s.timezone, rules.grace_minutes) : 0, managerId]);
+      for (const e of at) rows.push([s.id, s.property_id, e.type, e.reason, e.note, e.at.toISOString(), localParts(e.at, s.timezone).date,
+        e.type === 'in' ? lateForShift(e.at, s, s.timezone, rules.grace_minutes) : 0, managerId, e.metres]);
     }
   }
   for (let i = 0; i < rows.length; i += 300) {
     const part = rows.slice(i, i + 300);
-    await db.prepare(`INSERT INTO events (staff_id,property_id,type,reason_type,note,at,local_date,late_minutes,recorded_by) VALUES ${part.map(() => '(?,?,?,?,?,?,?,?,?)').join(',')}`).run(...part.flat());
+    await db.prepare(`INSERT INTO events (staff_id,property_id,type,reason_type,note,at,local_date,late_minutes,recorded_by,distance_m) VALUES ${part.map(() => '(?,?,?,?,?,?,?,?,?,?)').join(',')}`).run(...part.flat());
   }
   return rows.length;
 }
@@ -110,7 +114,7 @@ const dayText = (ymd) => new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', wee
 const rangeText = (a, b) => (a === b ? dayText(a) : `${dayText(a)} to ${dayText(b)}`);
 /** Messages that match the leave and documents this person really has. */
 async function addNotifications(s) {
-  if (await db.prepare('SELECT 1 FROM staff_notifications WHERE staff_id=? LIMIT 1').get(s.id)) return 0;
+  if (await db.prepare("SELECT 1 FROM staff_notifications WHERE staff_id=? AND type IN ('leave_request','document') LIMIT 1").get(s.id)) return 0;
   const rows = [];
   for (const l of await db.prepare("SELECT * FROM leave_requests WHERE staff_id=? AND status IN ('approved','rejected') AND decided_at IS NOT NULL ORDER BY decided_at DESC LIMIT 3").all(s.id)) {
     rows.push(['leave_request', l.status === 'rejected' ? 'warning' : 'info', `Your ${l.type.toLowerCase()} leave was ${l.status}`, `${rangeText(l.start_date, l.end_date)}${l.decision_note ? ` - "${l.decision_note}"` : ''}`, '#/leave', l.decided_at]);
@@ -127,26 +131,87 @@ async function addNotifications(s) {
   return rows.length;
 }
 
+const t12 = (hm) => { const [h, m] = hm.split(':').map(Number); return `${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`; };
+/** The message about their shift: from the manager to an employee, from the owner to a manager. */
+async function addShiftMessage(s, from, rules) {
+  if (await db.prepare("SELECT 1 FROM staff_notifications WHERE staff_id=? AND type IN ('shift_notice','shift_changed') LIMIT 1").get(s.id)) return 0;
+  const days = String(s.work_days).split(',').map(Number).sort((a, b) => (a + 6) % 7 - (b + 6) % 7).map((d) => ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d]);
+  await db.prepare("INSERT INTO staff_notifications (staff_id, type, severity, title, message, link, created_at) VALUES (?,'shift_notice','info',?,?,?,?)").run(s.id, `Your shift, from ${from}`,
+    `${t12(s.shift_start)} to ${t12(s.shift_end)}${s.split_start ? ` and ${t12(s.split_start)} to ${t12(s.split_end)}` : ''}, ${days.length === 7 ? 'every day' : days.join(', ')}. Check-in opens ${rules.early_checkin_minutes} min before the start. ${pick(['Please be on time.', 'Let me know early if you need a change.', 'Thank you for your work this week.'])}`,
+    s.role === 'manager' ? '#/mytime' : '#/shifts', iso(Date.now() - rand(2, 30) * 3600000));
+  return 1;
+}
+
+/** Announcements (platform to owners, owner to managers) when the newest is over a week old, and one waiting correction request per owner. */
+async function addCompanyData() {
+  const n = { announcements: 0, corrections: 0 }; const old = iso(Date.now() - 7 * DAY);
+  const add = async (title, body, audience, targets, by) => {
+    if (await db.prepare('SELECT 1 FROM announcements WHERE created_by=? AND active=1 AND created_at>? LIMIT 1').get(by, old)) return;
+    await db.prepare("INSERT INTO announcements (title, body, property_id, targets, audience, priority, created_by, created_at) VALUES (?,?,NULL,?,?,'normal',?,?)").run(title, body, targets, audience, by, iso(Date.now() - rand(3, 40) * 3600000));
+    n.announcements++;
+  };
+  const admin = await db.prepare("SELECT id FROM users WHERE role='superadmin' AND active=1 ORDER BY id LIMIT 1").get();
+  if (admin) await add('Check-in now works at the hotel only', 'Staff can check in and out only during their shift and within the permitted distance of the hotel. Please check the location of each hotel under My Hotels.', 'owners', '', admin.id);
+  for (const o of await db.prepare("SELECT id FROM users WHERE role='owner' AND active=1 ORDER BY id").all()) {
+    const hotels = (await db.prepare('SELECT id FROM properties WHERE owner_id=? AND active=1 ORDER BY id').all(o.id)).map((p) => p.id);
+    if (!hotels.length) continue;
+    await add('Please allow location access on your phone', 'Check-in and check-out now confirm that you are at the hotel. Ask your team to allow location for ShiftDesk before their next shift.', 'managers', hotels.join(','), o.id);
+    const marks = hotels.map(() => '?').join(',');
+    if (await db.prepare(`SELECT 1 FROM correction_requests WHERE status='pending' AND property_id IN (${marks}) LIMIT 1`).get(...hotels)) continue;
+    const e = await db.prepare(`SELECT e.id, e.staff_id, e.property_id, e.at, s.user_id FROM events e JOIN staff s ON s.id=e.staff_id JOIN users u ON u.id=s.user_id AND u.role='manager' AND u.active=1
+      WHERE e.type='in' AND e.property_id IN (${marks}) AND e.at<? ORDER BY e.at DESC LIMIT 1`).get(...hotels, iso(Date.now() - DAY));
+    if (!e) continue;
+    await db.prepare('INSERT INTO correction_requests (event_id, staff_id, property_id, requested_by, current_at, requested_at, reason, created_at) VALUES (?,?,?,?,?,?,?,?)')
+      .run(e.id, e.staff_id, e.property_id, e.user_id, e.at, iso(Date.parse(e.at) - 4 * 60000), 'I was helping a guest and checked in a few minutes late', iso(Date.now() - rand(2, 20) * 3600000));
+    n.corrections++;
+  }
+  return n;
+}
+
+// ---------- the list of all accounts
+const LIST = path.join(DATA_DIR, 'all-logins.csv');
+const ROLE = { superadmin: 'Super Admin', owner: 'Owner', manager: 'Manager', employee: 'Employee' };
+const FIRST_PASSWORD = { superadmin: 'Admin@123', owner: 'Owner@123', manager: 'Manager@123' }; // the ones db:migrate gives the demo accounts
+const cell = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+const line = (r) => `${[r.role, r.hotel, r.name, r.username, r.password, r.note].map(cell).join(',')}\n`;
+const HEAD = 'Role,Hotel,Name,Username,Password,Note\n';
+function readList() {
+  if (!fs.existsSync(LIST)) return [];
+  return fs.readFileSync(LIST, 'utf8').split(/\r?\n/).slice(1).filter(Boolean).map((l) => [...l.matchAll(/(?:^|,)(?:"((?:[^"]|"")*)"|([^,]*))/g)].map((m) => (m[1] ?? m[2] ?? '').replace(/""/g, '"')))
+    .map(([role, hotel, name, username, password, note]) => ({ role, hotel, name, username, password, note }));
+}
+/** Rewrites the list from the accounts as they are now. A password is listed only when it really opens the account. */
+async function writeList(known) {
+  const rows = (await db.prepare(`SELECT u.*, COALESCE(p.name, (SELECT string_agg(h.name, ', ' ORDER BY h.name) FROM properties h WHERE h.owner_id=u.id), '') AS hotel FROM users u LEFT JOIN properties p ON p.id=u.property_id
+    ORDER BY CASE u.role WHEN 'superadmin' THEN 0 WHEN 'owner' THEN 1 WHEN 'manager' THEN 2 ELSE 3 END, hotel, u.name`).all()).map((u) => {
+    const password = [...known.filter((k) => k.username === u.username).map((k) => k.password), FIRST_PASSWORD[u.role]].find((x) => x && verifyPassword(x, u.password_hash)) ?? '';
+    const note = [!u.active && 'Account is off', !password && 'Chose their own password: not readable. Use Reset password if it is lost', password && u.must_change_password && 'Chooses their own password at the first sign-in', u.totp_enabled && '2-step verification is on'].filter(Boolean).join('. ');
+    return { role: ROLE[u.role] ?? u.role, hotel: u.hotel || 'All', name: u.name, username: u.username, password, note };
+  });
+  fs.writeFileSync(`${LIST}.tmp`, HEAD + rows.map(line).join(''), { mode: 0o600 }); fs.renameSync(`${LIST}.tmp`, LIST);
+  return rows;
+}
+
 async function main() {
   if (!await schemaReady() || !(await db.prepare("SELECT to_regclass('public.staff_documents') AS t").get()).t) throw new Error('The database is not up to date. Run "npm run db:migrate" first.');
   const host = new URL(process.env.DATABASE_URL).hostname;
   const local = ['localhost', '127.0.0.1', '::1'].includes(host);
   // files must end up where the running site looks for them
   const withFiles = local || useSupabase();
-  console.log(`Adding sample employee data to the database at ${host}.`);
+  console.log(`Adding sample data to the database at ${host}.`);
   const b = await makeBackup('manual');
   console.log(`Backup first: ${b.name} saved to ${storageLabel()}.`);
   if (!withFiles) console.log('SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not set, so no sample documents are added.');
 
+  const names = new Map((await db.prepare('SELECT id, name FROM users').all()).map((u) => [u.id, u.name]));
   const managers = new Map((await db.prepare("SELECT property_id, MIN(id) AS id FROM users WHERE role='manager' AND active=1 GROUP BY property_id").all()).map((r) => [r.property_id, r.id]));
   const staff = await db.prepare(`SELECT s.id, s.property_id, s.user_id, s.name, s.email, s.phone, s.address, s.emergency_name, s.emergency_phone, s.shift_start, s.shift_end, s.split_start, s.split_end, s.work_days, s.hire_date,
       p.name AS property_name, p.city, p.timezone, p.owner_id, u.role FROM staff s JOIN properties p ON p.id=s.property_id LEFT JOIN users u ON u.id=s.user_id WHERE s.active=1 AND p.active=1 ORDER BY p.name, s.name`).all();
   const total = { logins: 0, events: 0, leave: 0, documents: 0, notifications: 0 };
   // The list is written after every person, so a password is never lost if the script stops half-way.
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  const csv = path.join(DATA_DIR, 'employee-logins.csv');
-  if (!fs.existsSync(csv)) fs.writeFileSync(csv, 'Hotel,Name,Username,Temporary password\n', { mode: 0o600 });
-  const cell = (v) => `"${String(v).replace(/"/g, '""')}"`;
+  const known = readList();
+  if (!fs.existsSync(LIST)) fs.writeFileSync(LIST, HEAD, { mode: 0o600 });
 
   for (const s of staff) {
     const managerId = managers.get(s.property_id) ?? null; const files = []; let login = null;
@@ -154,7 +219,8 @@ async function main() {
       const added = await tx(async () => {
         const n = { events: 0, leave: 0, documents: 0, notifications: 0 };
         if (!s.user_id) {
-          const password = tempPassword();
+          const plan = known.findIndex((k) => k.role === 'Employee' && k.hotel === s.property_name && k.name === s.name && k.password && !k.used);
+          const password = plan < 0 ? tempPassword() : known[plan].password; if (plan >= 0) known[plan].used = true;
           const uid = Number((await db.prepare("INSERT INTO users (name,email,password_hash,role,property_id,must_change_password,created_at) VALUES (?,?,?,'employee',?,1,?)")
             .run(s.name, s.email || '', hashPassword(password), s.property_id, iso(Date.now()))).lastInsertRowid);
           await db.prepare('UPDATE staff SET user_id=? WHERE id=?').run(uid, s.id);
@@ -171,18 +237,24 @@ async function main() {
           if (withFiles) n.documents = await addDocuments(s, managerId, files);
           n.notifications = await addNotifications(s);
         }
-        if (login) fs.appendFileSync(csv, `${[s.property_name, s.name, login.username, login.password].map(cell).join(',')}\n`);
+        if (s.role === 'employee' && managerId) n.notifications += await addShiftMessage(s, names.get(managerId), await getRules(s.owner_id));
+        if (s.role === 'manager' && s.owner_id) n.notifications += await addShiftMessage(s, names.get(s.owner_id), await getRules(s.owner_id));
+        if (login) fs.appendFileSync(LIST, line({ role: 'Employee', hotel: s.property_name, name: s.name, ...login }));
         return n;
       });
       for (const k of Object.keys(added)) total[k] += added[k];
-      if (login) total.logins++;
+      if (login) { total.logins++; known.push(login); }
     } catch (e) {
       for (const f of files) await deleteDocument(f).catch(() => {});
       throw new Error(`${s.name} (${s.property_name}): ${e.message}`);
     }
   }
   console.log(`Added: ${total.logins} sign-ins, ${total.events} attendance entries, ${total.leave} leave requests, ${total.documents} sample documents, ${total.notifications} notifications.`);
-  if (total.logins) console.log(`The usernames and temporary passwords are in ${csv}\nEveryone chooses their own password at the first sign-in. Keep this file private and delete it when you are done.`);
+  const company = await tx(addCompanyData);
+  console.log(`Also: ${company.announcements} announcements, ${company.corrections} correction requests.`);
+  const rows = await writeList(known);
+  const counts = Object.values(ROLE).map((r) => `${rows.filter((x) => x.role === r).length} ${r}`).join(', ');
+  console.log(`All ${rows.length} accounts (${counts}) are listed in ${LIST}\nEmployees choose their own password at the first sign-in. Keep this file private and delete it when you are done.`);
 }
 
 try { await main(); } catch (e) {

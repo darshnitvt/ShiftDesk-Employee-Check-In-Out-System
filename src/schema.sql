@@ -211,3 +211,11 @@ CREATE INDEX IF NOT EXISTS idx_staff_notifications ON staff_notifications(staff_
 -- ShiftDesk connects as the owner of the tables and is not affected.
 ALTER TABLE staff_documents ENABLE ROW LEVEL SECURITY;
 ALTER TABLE staff_notifications ENABLE ROW LEVEL SECURITY;
+
+-- ---------- check-in at the hotel only ----------
+-- Where each hotel is and how far from that point people may check in and out. Set by the owner.
+ALTER TABLE properties ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION;
+ALTER TABLE properties ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION;
+ALTER TABLE properties ADD COLUMN IF NOT EXISTS geo_radius INTEGER NOT NULL DEFAULT 200;
+-- How many metres from the hotel a check-in or check-out was made. The person's own position is not stored.
+ALTER TABLE events ADD COLUMN IF NOT EXISTS distance_m INTEGER;

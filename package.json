@@ -13,7 +13,7 @@
     "db:import-sqlite": "node --no-warnings=ExperimentalWarning --env-file-if-exists=.env scripts/import-sqlite.js",
     "db:backup": "node --env-file-if-exists=.env scripts/backup.js",
     "db:restore": "node --env-file-if-exists=.env scripts/restore.js",
-    "demo:employees": "node --env-file-if-exists=.env scripts/demo-employees.js",
+    "demo:data": "node --env-file-if-exists=.env scripts/demo-data.js",
     "test": "node --test --test-concurrency=1 \"tests/*.test.js\"",
     "test:unit": "node --test tests/time.test.js tests/totp.test.js",
     "test:smoke": "node --test tests/smoke.test.js"

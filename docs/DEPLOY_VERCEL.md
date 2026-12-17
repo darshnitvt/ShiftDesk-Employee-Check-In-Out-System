@@ -87,7 +87,7 @@ Open http://localhost:3000. Sign in with your usual accounts, then check:
 
 Then stop the server with **Ctrl+C**.
 
-Also run `npm test`. It uses its own embedded database, not Supabase, and should report **95 pass**.
+Also run `npm test`. It uses its own embedded database, not Supabase, and should report **103 pass**.
 
 ## 5. Push the code and create the Vercel project
 
@@ -134,7 +134,7 @@ with a message that names it. Add the variable, then select **Redeploy**.
 Open the `https://….vercel.app` address and check each item:
 
 - [ ] The sign-in page loads, and you can sign in as the super admin, an owner and a manager.
-- [ ] A manager can check a staff member in, start and end a break, and check them out. A second check-in for the same shift is refused.
+- [ ] At the hotel and during the person's shift, a manager can check a staff member in, start and end a break, and check them out. A second check-in for the same shift is refused.
 - [ ] Reports, leave, corrections and the audit log open.
 - [ ] Someone with 2-step verification can sign in with their authenticator code. This proves the secret key is right.
 - [ ] Five wrong passwords lock that username for 15 minutes.
@@ -163,9 +163,11 @@ should use Pro.
 
 - **Deploying a change:** push to GitHub and Vercel deploys it automatically. If the change adds tables or columns, run
   `npm run db:migrate` locally first. It only adds what is missing and never deletes data.
-- **Sample employee data (optional):** `npm run demo:employees` makes a backup, then adds a sign-in for every employee, plus sample attendance, leave,
-  documents and notifications. It only adds, but it writes to the database in your `.env`, and there is no undo command other than restoring that
-  backup. Don't run it once real attendance is being recorded. The temporary passwords go to `data\employee-logins.csv`: keep it private.
+- **Hotel locations:** check-in only works near the hotel. The owner sets each position under **My Hotels > the hotel > Edit hotel** (stand at the hotel and
+  select **Use my current location**, or paste it from a map). Until then, nobody at that hotel can check in or out. The demo hotels already have one.
+- **Sample data (optional):** `npm run demo:data` makes a backup, then adds a sign-in for every employee, plus sample attendance, leave,
+  documents, shift messages and announcements. It only adds, but it writes to the database in your `.env`, and there is no undo command other than restoring that
+  backup. Don't run it once real attendance is being recorded. Every account is listed in `data\all-logins.csv`: keep it private.
 - **Restoring a backup:** in Supabase, go to **Storage > backups**, then run
   `npm run db:restore -- <backup name> --replace` on your computer. It saves a copy of the current data first.
 - **Supabase's own backups:** paid Supabase plans also keep daily database backups (see **Database > Backups**).

@@ -2,7 +2,7 @@
 // role and every module over the HTTP API, the same calls the browser makes. Steps run in order and share state.
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { startServer, Client, localNow, localOf } from './helpers.js';
+import { startServer, Client, localNow, localOf, AT_SEASIDE, AT_LIBERTY } from './helpers.js';
 import { totpAt, currentStep } from '../src/totp.js';
 
 const ADMIN = ['alex_admin@shiftdesk', 'Admin@123'];
@@ -22,7 +22,7 @@ before(async () => {
   srv = await startServer();
   anon = new Client(srv.base);
   admin = new Client(srv.base); richard = new Client(srv.base); priya = new Client(srv.base);
-  olivia = new Client(srv.base); james = new Client(srv.base); marcus = new Client(srv.base);
+  olivia = new Client(srv.base, AT_SEASIDE); james = new Client(srv.base, AT_LIBERTY); marcus = new Client(srv.base);
 });
 after(async () => { await srv?.stop(); });
 

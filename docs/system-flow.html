@@ -178,6 +178,7 @@ flowchart TB
 
 ## 5. A working day: attendance
 
+The manager sets each employee's shift and the owner sets each manager's shift. Everyone is notified of their shift in ShiftDesk, and again whenever it changes.
 The employee records each action on their own dashboard, or the manager does it on the time clock. The server's clock is used for every entry, so times can't be
 typed in by hand.
 
@@ -187,8 +188,12 @@ flowchart TD
     B -->|Yes| B1[No check-in expected,<br/>no absence alert]
     B -->|No| C{Already checked in and out<br/>for this shift?}
     C -->|Yes| C1[Refused: shift completed,<br/>next check-in at the next shift]
-    C -->|No| D[Employee or manager taps Check in]
-    D --> E{Later than the grace period?}
+    C -->|No| S{Inside their allotted shift?<br/>Opens 15 min before the start}
+    S -->|No| S1[Check-in is closed,<br/>the next shift is shown]
+    S -->|Yes| D[Employee or manager taps Check in]
+    D --> G1{GPS: within the hotel's<br/>permitted radius?}
+    G1 -->|No| G2[Refused, with the distance<br/>and noted in the audit log]
+    G1 -->|Yes| E{Later than the grace period?}
     E -->|Yes| E1[Marked late, by how many minutes]
     E -->|No| F[On duty]
     E1 --> F
@@ -200,7 +205,9 @@ flowchart TD
     I1 --> J
     J --> F
     G -->|No| K[Employee or manager taps Check out]
-    K --> L[Hours worked = time on duty minus unpaid breaks]
+    K --> K1{GPS: within the hotel's<br/>permitted radius?}
+    K1 -->|No| K2[Refused: check out at the hotel]
+    K1 -->|Yes| L[Hours worked = time on duty minus unpaid breaks]
     L --> M([Shift complete])
     F -.->|still checked in long after the shift ends| N[Alert: missed check-out]
     A -.->|not checked in after the shift starts| O[Alert: no-show]
@@ -208,6 +215,10 @@ flowchart TD
 ```
 
 Emergency and medical breaks are also listed for the manager to mark as reviewed.
+
+**About the location check.** The device that checks in must be at the hotel: the employee's own phone, or the manager's device at the time clock. Breaks need no
+location. ShiftDesk stores only the distance in metres, not the position. The browser reports the position, so the check stops ordinary remote check-ins but not
+someone who deliberately fakes their GPS.
 
 ---
 
@@ -303,6 +314,9 @@ ShiftDesk keeps the billing records; it does not charge cards.
 | Follow a manager's hours and attendance history | Managers, Manager attendance |
 | Approve or reject a manager's request to correct their own time | Manager attendance |
 | Let an employee also work at another of their hotels | All Employees → Share |
+| Set a manager's shift and notify them of it | Managers → calendar and bell buttons |
+| Set each hotel's location and permitted distance | My Hotels → Edit hotel |
+| Choose how early check-in opens, and whether the location is checked | Settings |
 | Set attendance rules, break allowances, paid breaks and manager permissions | Settings |
 | Send announcements to their managers | Notifications & Announcements |
 | Compare hotels: hours, punctuality, workforce | Reports & Analytics |
@@ -314,6 +328,8 @@ ShiftDesk keeps the billing records; it does not charge cards.
 | Act on live alerts: overdue breaks, no-shows, missed check-outs, overtime | Dashboard, bell |
 | Review emergency and medical breaks | Breaks |
 | Set shift times and working days, including split shifts | Shifts |
+| Notify the team, or one person, of their shift | Shifts → Notify team |
+| Check themselves in and out, at the hotel and during their own shift | Time clock, My attendance |
 | Record leave, approve or reject it, cancel it | Leave |
 | Create departments and job titles | Departments |
 | Add and edit staff, photo, employment status | Staff |
@@ -342,6 +358,9 @@ ShiftDesk keeps the billing records; it does not charge cards.
 | Rule | What happens |
 |---|---|
 | One check-in per shift | After checking in and out, no new check-in until the next scheduled shift. Overnight shifts count as the day they started. |
+| Check-in only during the allotted shift | It opens 15 minutes before the start (the owner can change this) and closes when the shift ends. It stays closed on days off and approved leave. A late check-out is always possible. |
+| Check-in and check-out only at the hotel | The device's location must be within the hotel's permitted radius (200 m unless the owner changes it). A hotel without a location can't record either until the owner sets it. |
+| Shifts are set one level up | The manager sets the employees' shifts; the owner sets the managers'. Each change notifies the person. |
 | Server clock only | Check-in and check-out times come from the server, never from a typed time. |
 | Corrections keep a trail | Every changed time keeps the original and needs a reason. |
 | Managers can't correct their own times | They send a request; the owner decides. |

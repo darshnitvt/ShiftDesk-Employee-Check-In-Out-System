@@ -85,9 +85,13 @@ export async function startServer(options = {}) {
   };
 }
 
+/** Positions inside two of the demo hotels. */
+export const AT_SEASIDE = { lat: 25.7826, lng: -80.1307, accuracy: 20 };
+export const AT_LIBERTY = { lat: 40.7540, lng: -73.9985, accuracy: 20 };
+
 /** One signed-in "browser": remembers the sid cookie between calls. */
 export class Client {
-  constructor(base) { this.base = base; this.cookie = ''; }
+  constructor(base, location = null) { this.base = base; this.cookie = ''; this.location = location; }
 
   async req(method, url, body, headers = {}) {
     const h = { ...headers };
@@ -104,7 +108,11 @@ export class Client {
   }
 
   get(url, headers) { return this.req('GET', url, undefined, headers); }
-  post(url, body, headers) { return this.req('POST', url, body ?? {}, headers); }
+  /** Check-ins and check-outs carry this browser's position, like the real page does (a test can pass its own location). */
+  post(url, body, headers) {
+    const at = url.endsWith('/punch') && this.location ? { location: this.location } : {};
+    return this.req('POST', url, { ...at, ...body }, headers);
+  }
   put(url, body, headers) { return this.req('PUT', url, body ?? {}, headers); }
   patch(url, body, headers) { return this.req('PATCH', url, body ?? {}, headers); }
   del(url, headers) { return this.req('DELETE', url, {}, headers); }

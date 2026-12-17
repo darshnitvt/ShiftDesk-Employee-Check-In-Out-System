@@ -216,6 +216,10 @@ const DEFAULTS = {
   overtime_hours: 8,
   no_show_minutes: 30,
   missing_checkout_minutes: 30,
+  // check-in opens this many minutes before the shift starts and closes when the shift ends
+  early_checkin_minutes: 15,
+  // check-in and check-out only within the hotel's permitted radius
+  require_location: true,
   break_limits: { Lunch: 30, 'Tea/Coffee': 15, Emergency: 30, Medical: 30, Personal: 20, Other: 15 },
   // breaks that count as paid working time; every other break is deducted from paid hours
   paid_breaks: ['Tea/Coffee'],
@@ -227,7 +231,7 @@ const DEFAULTS = {
   permissions: defaultPermissions(),
 };
 /** The rules each owner sets for their own hotels. Anything an owner hasn't set falls back to the platform default. */
-export const RULE_KEYS = ['grace_minutes', 'overtime_hours', 'no_show_minutes', 'missing_checkout_minutes', 'break_limits', 'paid_breaks', 'permissions'];
+export const RULE_KEYS = ['grace_minutes', 'overtime_hours', 'no_show_minutes', 'missing_checkout_minutes', 'early_checkin_minutes', 'require_location', 'break_limits', 'paid_breaks', 'permissions'];
 // Settings are read on almost every request, so each server instance keeps them for a few seconds. Saving clears the copy at once;
 // another instance sees the change within CACHE_MS. Nothing is cached inside a transaction.
 const CACHE_MS = 5000;
@@ -604,7 +608,21 @@ async function runUpgrades() {
     }
   });
   await upgrade('upgrade_demo_data_v3', seedDemoActivityV3);
+  // the demo hotels get an (approximate) map position; any other hotel's is set by its owner
+  await upgrade('upgrade_demo_locations', async () => {
+    for (const [name, address, lat, lng] of DEMO_LOCATIONS) await db.prepare('UPDATE properties SET latitude=?, longitude=? WHERE name=? AND address=? AND latitude IS NULL').run(lat, lng, name, address);
+  });
 }
+const DEMO_LOCATIONS = [
+  ['Seaside Grand Hotel', '1200 Ocean Drive', 25.7826, -80.1307],
+  ['Liberty Square Hotel', '455 W 34th Street', 40.754, -73.9985],
+  ['Pinewood Motor Inn', '8800 US-290 W', 30.233, -97.899],
+  ['Lakeshore Lodge', '2100 N Lake Shore Drive', 41.921, -87.631],
+  ['Rocky Ridge Inn', '1550 Larimer Street', 39.7487, -104.9975],
+  ['Desert Bloom Motel', '4300 E Van Buren Street', 33.4515, -111.987],
+  ['Golden Gate Suites', '600 Van Ness Avenue', 37.7815, -122.4205],
+  ['Palm Coast Motel', '2700 Pacific Highway', 32.7335, -117.1755],
+];
 
 // ---------- demo data for the SRS additions: employment status, a shared employee, break reviews, a correction request ----------
 async function seedDemoActivityV3() {

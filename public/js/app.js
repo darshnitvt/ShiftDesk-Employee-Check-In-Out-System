@@ -352,7 +352,7 @@ function setMeters(root = document) { $$('.meter-fill[data-w]', root).forEach((m
 const N = { list: [], loaded: false, toasted: new Set(), dismissed: new Set(JSON.parse(localStorage.getItem('sd-dismissed') || '[]')) };
 const NOTE_ICON = { break_overdue: 'coffee', break_ending: 'coffee', missing_checkout: 'logout', not_checked_in: 'clock', overtime: 'timer', overtime_soon: 'timer',
   late: 'alert', security: 'lock', no_manager: 'building', announcement: 'megaphone', break_request: 'coffee', break_review: 'heart', leave_request: 'plane', billing: 'card',
-  correction_request: 'edit', document: 'note', shift_soon: 'clock', shift_changed: 'calendar' };
+  correction_request: 'edit', document: 'note', shift_soon: 'clock', shift_changed: 'calendar', shift_notice: 'calendar', no_location: 'pin' };
 const visibleNotes = (pid) => N.list.filter((n) => !N.dismissed.has(n.id) && (!pid || n.property_id === Number(pid)));
 function saveDismissed() { localStorage.setItem('sd-dismissed', JSON.stringify([...N.dismissed])); }
 
@@ -378,7 +378,7 @@ async function pollNotifications() {
 }
 
 function noteItem(n) {
-  const href = isEmployee() ? n.link : isOwner() && n.staff_id ? `#/managers/${n.staff_id}` : isMulti() && ['break_request', 'leave_request'].includes(n.type) ? `#/properties/${n.property_id}`
+  const href = isEmployee() || n.id.startsWith('n:') ? n.link : isOwner() && n.staff_id ? `#/managers/${n.staff_id}` : isMulti() && ['break_request', 'leave_request'].includes(n.type) ? `#/properties/${n.property_id}`
     : ['break_request', 'break_review', 'leave_request', 'correction_request'].includes(n.type) ? n.link : n.staff_id ? `#/staff/${n.staff_id}` : n.link || '';
   return `<li class="note-item ${n.severity}">
     <span class="note-ic">${icon(NOTE_ICON[n.type] || 'bell')}</span>
@@ -589,6 +589,56 @@ function renderShell(active) {
 }
 
 /** Shown instead of "Check in" once today's shift has been checked in and out. */
+/** Check in button, or why check-in is closed. The server applies the same rules (s.clock). */
+function checkInAction(s, button) {
+  const c = s.clock; const closed = (why, more) => `<span class="pill inactive shift-done">${icon('lock', 'pill-ic')}${why}</span><span class="hint">${more}</span>`;
+  if (c && c.need_location && !c.location_set) return closed('Check-in not possible yet', 'The owner must set the location of this hotel first');
+  if (!c || c.open) return button;
+  const next = c.next ? `Next shift: ${esc(c.next.text)}. Check-in opens at ${esc(fTime(c.next.opens, s.timezone))}` : 'No shift in the next two weeks';
+  if (c.on_leave) return closed('On approved leave', next);
+  return s.shift_done ? `${shiftDoneNote()}` : closed('Check-in is closed', next);
+}
+
+/* ---------- location for check-in and check-out ---------- */
+/** The most precise position the device gives within a few seconds. Asked for once, only when someone checks in or out. */
+function getLocation() {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation || !window.isSecureContext) { reject(new Error('This browser cannot share its location. Open ShiftDesk in Chrome, Safari, Edge or Firefox over https.')); return; }
+    let best = null; let done = false; let watch; let timer;
+    const finish = (message) => {
+      if (done) return; done = true; clearTimeout(timer); navigator.geolocation.clearWatch(watch);
+      if (best) resolve(best); else reject(new Error(message));
+    };
+    const late = 'Your location could not be found in time. Turn on GPS, move near a window and try again.';
+    watch = navigator.geolocation.watchPosition((p) => {
+      const c = p.coords;
+      if (!best) { clearTimeout(timer); timer = setTimeout(() => finish(late), 8000); } // a first reading is often vague: wait a little for a better one
+      if (!best || c.accuracy < best.accuracy) best = { lat: c.latitude, lng: c.longitude, accuracy: c.accuracy };
+      if (best.accuracy <= 50) finish();
+    }, (e) => finish(e.code === 1 ? 'Location access is blocked. Allow location for this site in your browser settings (and turn on location on your device), then try again.'
+      : e.code === 2 ? 'Your device could not find its location. Turn on GPS or Wi-Fi and try again.' : late), { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+    timer = setTimeout(() => finish(late), 60000); // also covers a permission question nobody answers
+  });
+}
+const locationBox = (type, s) => (['in', 'out'].includes(type) && s.clock?.need_location ? `<ul class="checks">
+    ${type === 'in' && s.clock.open ? `<li class="ok">${icon('check')}<span><b>Shift</b> ${esc(s.clock.open.text)}</span></li>` : ''}
+    <li data-loc>${icon('pin')}<span></span></li></ul>` : '');
+/** Finds the position while the dialog is open. get() waits for it; again() looks once more. */
+function locationCheck(form, place) {
+  const li = $('[data-loc]', form); if (!li) return { get: async () => undefined, again() {} };
+  let pending;
+  const show = (cls, html) => { li.className = cls; $('span', li).innerHTML = html; };
+  const start = () => {
+    show('busy', '<b>Location</b> Finding where you are…');
+    pending = getLocation();
+    pending.then((p) => show('ok', `<b>Location</b> Found, accurate to ${Math.round(p.accuracy)} m. You must be ${esc(place)}.`),
+      (e) => show('bad', `<b>Location</b> ${esc(e.message)} <button type="button" class="btn btn-sm" data-loc-retry>Try again</button>`));
+  };
+  li.addEventListener('click', (e) => { if (e.target.closest('[data-loc-retry]')) start(); });
+  start();
+  return { get: () => pending, again: start };
+}
+const within = (s, name) => `within ${s.clock?.radius ?? 200} m of ${name}`;
 const shiftDoneNote = () => `<span class="pill brand shift-done">${icon('check', 'pill-ic')}Shift completed today</span><span class="hint">Next check-in at the next scheduled shift</span>`;
 
 function myProfileModal(done = () => router()) {
@@ -909,6 +959,7 @@ const ACTION_LABEL = { 'auth.login': 'signed in', 'auth.login_failed': 'failed s
   'settings.owner_updated': 'changed hotel rules', 'announcement.archived': 'archived an announcement', 'announcement.restored': 'restored an announcement', 'announcement.deleted': 'deleted an announcement',
   'billing.plan_updated': 'changed a plan price', 'billing.invoice_void': 'voided an invoice', 'break.request_cancelled': 'cancelled a break request', 'auth.logout': 'signed out',
   'punch.in': 'recorded a check-in', 'punch.out': 'recorded a check-out', 'punch.break_start': 'recorded a break', 'punch.break_end': 'recorded a break end',
+  'punch.refused': 'tried to record attendance away from the hotel', 'self.refused': 'tried to check in or out away from the hotel', 'shift.notified': 'sent shift messages', 'property.location_updated': 'changed a hotel\'s check-in location',
   'self.in': 'checked in', 'self.out': 'checked out', 'self.break_start': 'started a break', 'self.break_end': 'ended a break',
   'break.reviewed': 'reviewed an emergency/medical break', 'correction.requested': 'asked the owner to correct an entry', 'correction.approved': 'approved a correction request',
   'correction.rejected': 'rejected a correction request', 'correction.cancelled': 'cancelled a correction request', 'designation.created': 'added a job title', 'designation.deleted': 'removed a job title',
@@ -1027,7 +1078,7 @@ async function viewClock(el) {
     const b = (type, text) => `<button class="btn ${EVENT[type].btn} ${big ? 'btn-lg' : ''}" data-punch="${type}" data-id="${s.id}">${icon(EVENT[type].icon)}${text}</button>`;
     // shared with another hotel and checked in there: that hotel records their break and check-out
     if (s.busy_elsewhere) return `<span class="pill brand">${icon('building', 'pill-ic')}Working at ${esc(s.busy_elsewhere)}</span>`;
-    if (s.status === 'off') return s.shift_done ? shiftDoneNote() : b('in', 'Check in');
+    if (s.status === 'off') return checkInAction(s, b('in', 'Check in'));
     if (s.status === 'on_duty') return b('break_start', 'Break') + b('out', 'Check out');
     return b('break_end', 'End break') + b('out', 'Check out');
   };
@@ -1083,17 +1134,19 @@ function punchModal(s, type, tz, done) {
   const placeholders = { in: 'Optional - e.g. "Arrived late, bus delayed"', out: 'Optional - e.g. "Left early, approved"', break_end: 'Optional note', break_start: 'e.g. "Lunch in staff room" or "Family emergency - back in 30 min"' };
   const body = `
     <div class="stamp">${staffAvatar(s, 'lg')}<div><div class="t" id="pm-time"></div><div class="d" id="pm-date"></div></div></div>
+    ${locationBox(type, s)}
     ${type === 'break_start' ? `<div class="field"><span class="label">Reason for break</span><div class="chips" id="pm-reasons" role="radiogroup" aria-label="Reason for break">
       ${reasons.map((r, i) => `<button type="button" class="chip" role="radio" aria-checked="${i === 0}" aria-pressed="${i === 0}" data-reason="${esc(r)}">${esc(r)} <span class="count">${limits[r] ?? 15}m</span></button>`).join('')}</div></div>` : ''}
     <div class="field"><label for="pm-note" id="pm-note-label">${type === 'break_start' ? 'Details' : 'Note'}</label>
       <textarea class="textarea" id="pm-note" name="note" maxlength="300" placeholder="${esc(placeholders[type])}"></textarea>
       <span class="hint" id="pm-hint">${type === 'in' ? `Scheduled shift ${esc(fSchedule(s, false))}. Arriving more than ${S.settings.grace_minutes} min after the start is marked late.`
     : type === 'break_start' ? 'You will be alerted 5 minutes before the break allowance ends, and again if it runs over. Emergency and medical breaks start straight away; you review them afterwards under Breaks.' : 'Visible to managers and in attendance logs.'}</span></div>`;
-  let reason = reasons[0];
+  let reason = reasons[0]; let loc;
   openModal({
     title: `${ev.title} - ${s.name}`, sub: `${esc(s.position || 'Staff')} · ${esc(s.property_name || S.me.property_name || '')}`,
     body, submit: `${icon(ev.icon)}Confirm ${ev.title.toLowerCase()}`, submitClass: ev.btn,
     onOpen: (form) => {
+      loc = locationCheck(form, within(s, s.property_name || S.me.property_name));
       const tick = () => { const n = new Date(); const t = $('#pm-time', form); if (!t) return; t.textContent = fTimeSec(n, tz); $('#pm-date', form).textContent = `${fDateLong(n, tz)} · ${tzShort(tz)}`; };
       tick(); const iv = setInterval(() => { if (!document.body.contains(form)) clearInterval(iv); else tick(); }, 1000);
       const syncReq = () => { $('#pm-note-label', form).textContent = S.meta.noteRequired.includes(reason) ? 'Details (required)' : 'Details (optional)'; };
@@ -1107,7 +1160,8 @@ function punchModal(s, type, tz, done) {
     onSubmit: async (form, close) => {
       const note = val(form, 'note');
       if (type === 'break_start' && S.meta.noteRequired.includes(reason) && !note) throw new Error(`Please describe the ${reason.toLowerCase()} reason`);
-      const r = await api('POST', `/api/staff/${s.id}/punch`, { type, note, reason_type: type === 'break_start' ? reason : undefined });
+      const location = await loc.get(); let r;
+      try { r = await api('POST', `/api/staff/${s.id}/punch`, { type, note, reason_type: type === 'break_start' ? reason : undefined, location }); } catch (e) { loc.again(); throw e; }
       close();
       toast(`${firstName(s.name)} ${ev.label.toLowerCase()} at ${fTime(r.at, tz)}${r.late_minutes ? ` · ${r.late_minutes} min late` : ''}`);
       pollNotifications();
@@ -1296,7 +1350,7 @@ async function viewProfile(el, id) {
       if (!canPunch) return '';
       if (s.busy_elsewhere) return `<span class="pill brand">${icon('building', 'pill-ic')}Working at ${esc(s.busy_elsewhere)}</span>`;
       const b = (type, text) => `<button class="btn ${EVENT[type].btn}" data-punch="${type}">${icon(EVENT[type].icon)}${text}</button>`;
-      return s.status === 'off' ? (s.shift_done ? shiftDoneNote() : b('in', 'Check in')) : s.status === 'on_duty' ? b('break_start', 'Break') + b('out', 'Check out') : b('break_end', 'End break') + b('out', 'Check out');
+      return s.status === 'off' ? checkInAction(s, b('in', 'Check in')) : s.status === 'on_duty' ? b('break_start', 'Break') + b('out', 'Check out') : b('break_end', 'End break') + b('out', 'Check out');
     };
     const live = s.status === 'on_break' ? (() => { const b = breakInfo(s); return `${esc(s.last_reason || 'Break')} since ${esc(fTime(s.last_at, tz))} ${pill(b.cls, b.text)}`; })()
       : s.status === 'on_duty' ? `Checked in at ${esc(fTime(s.in_at, tz))} · worked ${esc(fDur(s.shift?.workedMs || 0))}`
@@ -1318,6 +1372,7 @@ async function viewProfile(el, id) {
           ${can('staff_manage') && !mine && !s.assigned ? `<button class="btn" id="pf-edit">${icon('edit')}<span>Edit</span></button>` : ''}
           ${!isMulti() && !mine && !s.assigned && can('leave_approve') && s.active ? `<button class="btn" id="pf-leave">${icon('plane')}<span>Record leave</span></button>` : ''}
           ${mine ? `<button class="btn" id="pf-corr">${icon('edit')}<span>Ask owner to correct</span></button>` : ''}
+          ${isOwner() && isMgrAccount ? `<button class="btn" id="pf-shift">${icon('calendar')}<span>Set shift</span></button><button class="btn" id="pf-tell">${icon('bell')}<span>Notify shift</span></button>` : ''}
           ${isOwner() && s.user_id ? `<button class="btn" id="pf-acc-edit">${icon('edit')}<span>Edit account</span></button><button class="btn" id="pf-acc-reset">${icon('key')}<span>Reset password</span></button>` : ''}
           ${actionsFor()}
         </div>
@@ -1370,6 +1425,8 @@ async function viewProfile(el, id) {
     $('#pf-edit')?.addEventListener('click', () => staffModal(s, s.property_id, render));
     if (isOwner()) {
       const account = async () => (await api('GET', '/api/users')).find((u) => u.id === s.user_id);
+      $('#pf-shift')?.addEventListener('click', () => scheduleModal(s, render, 'owner'));
+      $('#pf-tell')?.addEventListener('click', () => notifyShiftModal({ manager: s }));
       $('#pf-acc-edit')?.addEventListener('click', async () => userModal(await account(), render));
       $('#pf-acc-reset')?.addEventListener('click', async () => resetModal(await account(), render));
     }
@@ -1479,7 +1536,7 @@ async function viewLogs(el) {
         <td class="num">${esc(fTime(r.at, r.timezone))}${r.edited_at ? `<div class="edited" title="${esc(`Originally ${fDateTime(r.original_at, r.timezone)} - changed by ${r.edited_by_name}: ${r.edit_reason}`)}">Edited</div>` : ''}</td>
         <td><a class="n" href="#/staff/${r.staff_id}">${esc(r.staff_name)}</a><div class="hint">${esc(r.position)}</div></td>${isMulti() ? `<td>${esc(r.property_name)}</td>` : ''}
         <td><span class="row ev-${r.type}">${icon(EVENT[r.type].icon)}${esc(EVENT[r.type].label)}</span></td>
-        <td>${r.reason_type ? `<b>${esc(r.reason_type)}</b> ` : ''}${r.note ? esc(r.note) : r.reason_type ? '' : '<span class="faint">-</span>'}${r.late_minutes ? ` ${pill('late', `${r.late_minutes}m late`)}` : ''}</td>
+        <td>${r.reason_type ? `<b>${esc(r.reason_type)}</b> ` : ''}${r.note ? esc(r.note) : r.reason_type ? '' : '<span class="faint">-</span>'}${r.late_minutes ? ` ${pill('late', `${r.late_minutes}m late`)}` : ''}${r.distance_m != null ? `<div class="hint">${icon('pin')} ${r.distance_m} m from the hotel</div>` : ''}</td>
         <td class="muted">${esc(r.recorded_by_name || 'System')}</td>
         <td class="right">${r.correction_status === 'pending' ? pill('on_break', 'Owner reviewing') : r.mine ? `<button class="btn btn-sm btn-ghost" data-ask="${r.id}" title="Your own entries are corrected by your owner">${icon('edit')}Ask owner</button>` : can('attendance_correct') ? `<button class="btn btn-sm btn-ghost" data-fix="${r.id}">${icon('edit')}Correct</button>` : ''}</td></tr>`).join('')}</tbody></table>`
       : emptyState('No entries for these filters', 'list', 'Widen the date range or clear a filter.');
@@ -1490,9 +1547,9 @@ async function viewLogs(el) {
     load().catch((e) => toast(e.message, 'error'));
   }));
   bindExport('lg-exp', () => ({ name: `attendance_${st.from}_to_${st.to}`, title: 'Attendance log', sub: `${S.me.property_name || ''} · ${st.from} to ${st.to}`,
-    headers: ['Date', 'Day', 'Time', 'Staff', 'Position', 'Property', 'Action', 'Break reason', 'Note', 'Late (min)', 'Recorded by', 'Edited', 'Edit reason'],
+    headers: ['Date', 'Day', 'Time', 'Staff', 'Position', 'Property', 'Action', 'Break reason', 'Note', 'Late (min)', 'Metres from hotel', 'Recorded by', 'Edited', 'Edit reason'],
     rows: rows.map((r) => [r.local_date, fYmd(r.local_date, { weekday: 'long' }), fTime(r.at, r.timezone), r.staff_name, r.position, r.property_name, EVENT[r.type].label,
-      r.reason_type || '', r.note, r.late_minutes || '', r.recorded_by_name || '', r.edited_at ? 'Yes' : '', r.edit_reason || '']) }));
+      r.reason_type || '', r.note, r.late_minutes || '', r.distance_m ?? '', r.recorded_by_name || '', r.edited_at ? 'Yes' : '', r.edit_reason || '']) }));
   el.addEventListener('click', (e) => {
     const b = e.target.closest('[data-fix]'); if (b) correctModal(rows.find((r) => r.id === Number(b.dataset.fix)), load);
     if (e.target.closest('[data-ask]')) correctionRequestModal({ id: S.me.staff_id, timezone: S.me.timezone }, load);
@@ -1655,10 +1712,31 @@ async function propertyModal(p, done, ownerId = null) {
       <div class="field"><label for="pf-phone">Front desk phone</label><input class="input" id="pf-phone" name="phone" value="${esc(p?.phone)}" maxlength="40"></div>
       ${isAdmin() ? `<div class="field full"><label for="pf-owner">Owner</label><select class="select" id="pf-owner" name="owner_id"><option value="">No owner yet</option>${owners.map((o) => `<option value="${o.id}" ${o.id === (p ? p.owner_id : ownerId) ? 'selected' : ''}>${esc(o.name)} · ${esc(o.company)}${o.active ? '' : ' (disabled)'}</option>`).join('')}</select>
         <span class="hint">The owner sees this hotel and creates its managers. You see the hotel only.</span></div>` : ''}
+      <div class="field full form-part"><span class="label">${icon('pin')} Check-in location</span><span class="hint">Staff can only check in and out near this point. Stand at the hotel and use your current location, or copy the position from a map (right-click the hotel in Google Maps and paste it under Latitude).</span></div>
+      <div class="field"><label for="pf-lat">Latitude</label><input class="input" id="pf-lat" name="latitude" inputmode="text" maxlength="60" value="${p?.latitude ?? ''}" placeholder="25.7826"></div>
+      <div class="field"><label for="pf-lng">Longitude</label><input class="input" id="pf-lng" name="longitude" inputmode="text" maxlength="30" value="${p?.longitude ?? ''}" placeholder="-80.1307"></div>
+      <div class="field"><label for="pf-radius">Permitted distance</label><div class="input-suffix"><input class="input" id="pf-radius" name="geo_radius" type="number" min="50" max="2000" value="${p?.geo_radius ?? 200}" required><span>metres</span></div></div>
+      <div class="field"><span class="label">&nbsp;</span><div class="row wrap"><button type="button" class="btn btn-sm" id="pf-here">${icon('pin')}Use my current location</button><a class="btn btn-sm btn-ghost" id="pf-map" target="_blank" rel="noopener noreferrer">View on map</a></div></div>
+      <span class="hint full" id="pf-loc-note" role="status"></span>
       ${p ? `<label class="check full"><input type="checkbox" name="active" ${p.active ? 'checked' : ''}> Active</label>` : ''}</div>`,
     submit: p ? 'Save changes' : 'Add property',
+    onOpen: (f) => {
+      const lat = f.elements.latitude; const lng = f.elements.longitude; const note = $('#pf-loc-note', f); const map = $('#pf-map', f);
+      const sync = () => {
+        const pair = /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/.exec(lat.value); // "25.78, -80.13" pasted from a map
+        if (pair) { lat.value = pair[1]; lng.value = pair[2]; }
+        const ok = lat.value.trim() && lng.value.trim();
+        map.classList.toggle('hidden', !ok); if (ok) map.href = `https://www.google.com/maps?q=${encodeURIComponent(`${lat.value.trim()},${lng.value.trim()}`)}`;
+      };
+      lat.addEventListener('input', sync); lng.addEventListener('input', sync); sync();
+      $('#pf-here', f).onclick = async (e) => {
+        const b = e.currentTarget; b.disabled = true; note.textContent = 'Finding your location…';
+        try { const at = await getLocation(); lat.value = at.lat.toFixed(6); lng.value = at.lng.toFixed(6); sync(); note.textContent = `Found, accurate to ${Math.round(at.accuracy)} m. ${at.accuracy > 100 ? 'That is not very precise: check it on the map, or use a phone with GPS.' : 'Select Save to use it.'}`; } catch (x) { note.textContent = x.message; } finally { b.disabled = false; }
+      };
+    },
     onSubmit: async (f, close) => {
-      const body = { name: val(f, 'name'), type: val(f, 'type'), timezone: val(f, 'timezone'), address: val(f, 'address'), city: val(f, 'city'), phone: val(f, 'phone') };
+      const body = { name: val(f, 'name'), type: val(f, 'type'), timezone: val(f, 'timezone'), address: val(f, 'address'), city: val(f, 'city'), phone: val(f, 'phone'),
+        latitude: val(f, 'latitude'), longitude: val(f, 'longitude'), geo_radius: Number(val(f, 'geo_radius')) };
       if (f.elements.active) body.active = f.elements.active.checked;
       if (f.elements.owner_id) body.owner_id = f.elements.owner_id.value;
       if (p) await api('PUT', `/api/properties/${p.id}`, body); else await api('POST', '/api/properties', body);
@@ -2001,6 +2079,7 @@ async function viewOwnerHotel(el, pid) {
     ${pageHead({ eyebrow: `${esc(fDateLong(new Date(), tz))} · ${esc(fTime(new Date(), tz))} ${esc(tzShort(tz))}`, title: esc(h.name),
     sub: `${esc(h.type)} · ${esc(h.city || '-')}${h.address ? ` · ${esc(h.address)}` : ''}${h.active ? '' : ' · <b>deactivated</b>'}`,
     actions: `<button class="btn" id="oh-edit">${icon('edit')}<span>Edit hotel</span></button><button class="btn btn-primary" id="oh-mgr">${icon('plus')}<span>Add manager</span></button>` })}
+    ${h.latitude == null && S.settings.require_location !== false ? `<div class="banner warn">${icon('pin')}<span class="grow"><b>The location of this hotel is not set.</b> Nobody can check in or out here until you set it under Edit hotel.</span></div>` : ''}
     ${d.managers.length ? '' : `<div class="banner warn">${icon('alert')}<span class="grow"><b>This hotel has no manager yet.</b> Create one so attendance can be recorded here.</span></div>`}
     <div class="tiles">
       ${tile('Working right now', k.working, `${k.onBreak} on break · ${k.employees} employees`, 'good')}
@@ -2061,13 +2140,16 @@ async function viewOwnerManagers(el) {
         <td class="right num">${fHours(m.hoursMonth)}<span class="s">${m.shiftsMonth} shifts</span></td>
         <td class="right">${m.onTimeRate == null ? '<span class="faint">-</span>' : m.onTimeRate < 85 ? pill('late', `${m.onTimeRate}%`) : `<span class="num">${m.onTimeRate}%</span>`}</td>
         <td><span class="n2 muted">${esc(timeAgo(m.last_login))}</span><span class="s">${!m.account_active ? '<span class="pill inactive">Disabled</span>' : u.default_password ? pill('on_break', 'Initial password') : ''}${m.totp_enabled ? ` <span class="pill brand">${icon('shield', 'pill-ic')}2-step</span>` : ''}</span></td>
-        <td class="right"><div class="row row-end user-actions"><button class="btn btn-sm btn-ghost" data-edit="${m.user_id}" title="Edit account" aria-label="Edit ${esc(m.name)}">${icon('edit')}</button><button class="btn btn-sm btn-ghost" data-reset="${m.user_id}" title="Reset password" aria-label="Reset password for ${esc(m.name)}">${icon('key')}</button>
+        <td class="right"><div class="row row-end user-actions"><button class="btn btn-sm btn-ghost" data-shift="${m.staff_id}" title="Set shift" aria-label="Set the shift of ${esc(m.name)}">${icon('calendar')}</button><button class="btn btn-sm btn-ghost" data-tell="${m.staff_id}" title="Notify about their shift" aria-label="Notify ${esc(m.name)} about their shift">${icon('bell')}</button><button class="btn btn-sm btn-ghost" data-edit="${m.user_id}" title="Edit account" aria-label="Edit ${esc(m.name)}">${icon('edit')}</button><button class="btn btn-sm btn-ghost" data-reset="${m.user_id}" title="Reset password" aria-label="Reset password for ${esc(m.name)}">${icon('key')}</button>
           ${m.totp_enabled ? `<button class="btn btn-sm btn-ghost" data-reset2fa="${m.user_id}" title="Reset 2-step (lost or replaced phone)" aria-label="Reset 2-step for ${esc(m.name)}">${icon('shield')}</button>` : ''}</div></td></tr>`; }).join('')
         || `<tr><td colspan="8">${emptyState('No managers yet', 'shield', 'Create a manager account for each of your hotels.')}</td></tr>`}
       </tbody></table></div></div>`;
     $('#add-user').onclick = () => userModal(null, draw, prop);
     $('#om-prop').onchange = (e) => { prop = e.target.value; draw().catch((x) => toast(x.message, 'error')); };
     $$('tr[data-href]', el).forEach((r) => r.addEventListener('click', (e) => { if (!e.target.closest('a,button')) location.hash = r.dataset.href; }));
+    const mgr = (b, k) => { const m = list.find((x) => x.staff_id === Number(b.dataset[k])); return { ...m, id: m.staff_id }; };
+    $$('[data-shift]', el).forEach((b) => b.addEventListener('click', () => scheduleModal(mgr(b, 'shift'), draw, 'owner')));
+    $$('[data-tell]', el).forEach((b) => b.addEventListener('click', () => notifyShiftModal({ manager: mgr(b, 'tell') })));
     $$('[data-edit]', el).forEach((b) => b.addEventListener('click', () => userModal(acc.get(Number(b.dataset.edit)), draw)));
     $$('[data-reset]', el).forEach((b) => b.addEventListener('click', () => resetModal(acc.get(Number(b.dataset.reset)), draw)));
     $$('[data-reset2fa]', el).forEach((b) => b.addEventListener('click', () => {
@@ -2234,6 +2316,9 @@ async function viewOwnerSettings(el) {
     <form id="os-form" novalidate>
       <div class="settings-grid">
         <div class="card"><div class="card-head"><div class="grow"><h3>${icon('check', 'h-ic')}Attendance rules</h3><div class="sub">When people count as late, and when managers are alerted</div></div></div><div class="card-pad form-grid">${ruleFields(s, numField)}</div></div>
+        <div class="card"><div class="card-head"><div class="grow"><h3>${icon('pin', 'h-ic')}When and where people can check in</h3><div class="sub">For employees and managers</div></div></div><div class="card-pad sec-stack">
+          ${numField('early_checkin_minutes', 'Check-in opens before the shift', s.early_checkin_minutes, 0, 120, 'Check-in is closed outside the allotted shift, on days off and on approved leave.')}
+          <div class="switch-row"><div class="grow"><b>Only at the hotel</b><p class="hint">Check-in and check-out need the device's location, within the permitted distance of the hotel. Set each hotel's location and distance under My Hotels &gt; Edit hotel.</p></div>${toggle('require_location', s.require_location, 'Check in and out only at the hotel')}</div></div></div>
         <div class="card"><div class="card-head"><div class="grow"><h3>${icon('coffee', 'h-ic')}Break allowances</h3><div class="sub">Alerts fire 5 minutes before a break ends and when it runs over</div></div></div><div class="card-pad form-grid">
           ${S.meta.breakReasons.map((r) => numField(`break_${r}`, r, s.break_limits[r] ?? 15, 5, 120, '')).join('')}</div></div>
         <div class="card"><div class="card-head"><div class="grow"><h3>${icon('clock', 'h-ic')}Breaks counted as work time</h3><div class="sub">Switched on: the break counts as work time in reports. Switched off: it is taken off the hours.</div></div></div>
@@ -2251,7 +2336,8 @@ async function viewOwnerSettings(el) {
     for (const role of Object.keys(d.permissions)) if (f.elements[`${role}.${d.permissions[role][0]?.key}`]) permissions[role] = Object.fromEntries(d.permissions[role].map((p) => [p.key, f.elements[`${role}.${p.key}`].checked]));
     try {
       const r = await api('PUT', '/api/owner/settings', { grace_minutes: n('grace_minutes'), overtime_hours: n('overtime_hours'), no_show_minutes: n('no_show_minutes'),
-        missing_checkout_minutes: n('missing_checkout_minutes'), break_limits: Object.fromEntries(S.meta.breakReasons.map((r2) => [r2, n(`break_${r2}`)])),
+        missing_checkout_minutes: n('missing_checkout_minutes'), early_checkin_minutes: n('early_checkin_minutes'), require_location: f.elements.require_location.checked,
+        break_limits: Object.fromEntries(S.meta.breakReasons.map((r2) => [r2, n(`break_${r2}`)])),
         paid_breaks: S.meta.breakReasons.filter((r2) => f.elements[`paid.${r2}`]?.checked), permissions });
       S.settings = r.settings; toast('Settings saved for all your hotels'); router();
     } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); }
@@ -2276,6 +2362,8 @@ async function viewHotelSettings(el) {
         ${row('briefcase', 'Owner', esc(S.me.owner_name || '-'))}
       </dl></div>
       <div class="card"><div class="card-head"><div class="grow"><h3>${icon('check', 'h-ic')}Attendance rules</h3><div class="sub">Set by the owner</div></div></div><dl class="dl">
+        ${row('calendar', 'Check-in opens', `${esc(s.early_checkin_minutes)} min before the shift, until it ends`)}
+        ${row('pin', 'Where', s.require_location ? (p.latitude == null ? '<span class="warn-text">The location is not set yet. Ask the owner to set it.</span>' : `Within ${esc(p.geo_radius)} m of the hotel, for check-in and check-out`) : 'Anywhere (location check is off)')}
         ${row('clock', 'Late grace period', `${esc(s.grace_minutes)} min after shift start`)}
         ${row('timer', 'Overtime alert', `After ${esc(s.overtime_hours)} hours in one shift`)}
         ${row('alert', '"Not checked in" alert', `${esc(s.no_show_minutes)} min after a shift starts`)}
@@ -2705,17 +2793,19 @@ async function viewShifts(el) {
     const rowsHtml = d.rows.map((r) => {
       const deptRow = r.department !== lastDept ? `<tr class="rs-dept"><td colspan="8">${icon('layers')}${esc(r.department || 'No department')}</td></tr>` : '';
       lastDept = r.department;
-      return `${deptRow}<tr ${can('shifts_manage') ? `data-sched="${r.id}" class="rs-row editable" tabindex="0"` : 'class="rs-row"'}><td class="rs-who">
-        <a class="cell-person" href="#/staff/${r.id}">${avatar(r.name, 'sm')}<span><span class="n">${esc(r.name)}</span><span class="s">${esc(r.position || '-')}${r.split_start ? ' · split shift' : ''}</span></span></a></td>${r.days.map((x) => cell(r, x)).join('')}</tr>`;
+      return `${deptRow}<tr ${can('shifts_manage') && !r.is_manager ? `data-sched="${r.id}" class="rs-row editable" tabindex="0"` : 'class="rs-row"'}><td class="rs-who">
+        <a class="cell-person" href="#/staff/${r.id}">${avatar(r.name, 'sm')}<span><span class="n">${esc(r.name)}</span><span class="s">${esc(r.position || '-')}${r.split_start ? ' · split shift' : ''}${r.is_manager ? ' · set by the owner' : ''}</span></span></a></td>${r.days.map((x) => cell(r, x)).join('')}</tr>`;
     }).join('');
     el.innerHTML = `
-      ${pageHead({ title: 'Shifts', sub: `Weekly roster for ${esc(S.me.property_name)}.${can('shifts_manage') ? ' Select a person to change their shift times, split shift or working days.' : ''}` })}
+      ${pageHead({ title: 'Shifts', sub: `Weekly roster for ${esc(S.me.property_name)}.${can('shifts_manage') ? ' Select a person to change their shift times, split shift or working days. They are told automatically.' : ''}`,
+        actions: can('shifts_manage') ? `<button class="btn btn-primary" id="rs-tell">${icon('bell')}<span>Notify team</span></button>` : '' })}
       <div class="toolbar"><div class="seg"><button class="seg-btn" id="rs-prev" aria-label="Previous week">${icon('back')}</button><button class="seg-btn" id="rs-now">This week</button><button class="seg-btn" id="rs-next" aria-label="Next week">${icon('chevron')}</button></div>
         <b>${esc(fRange(d.start, d.end))}</b><div class="grow"></div>
         <span class="hint">${d.totals.reduce((a, t) => a + t.scheduled, 0)} shifts this week · ${d.totals.reduce((a, t) => a + t.onLeave, 0)} leave days</span></div>
       <div class="card"><div class="roster-wrap"><table class="roster"><thead><tr><th>Employee</th>${head}</tr></thead><tbody>${rowsHtml || `<tr><td colspan="8">${emptyState('No active staff', 'users')}</td></tr>`}</tbody>
         <tfoot><tr><td>Scheduled</td>${d.totals.map((t) => `<td class="${t.date === d.today ? 'is-today' : ''}"><b>${t.scheduled}</b>${t.onLeave ? `<span class="s">${t.onLeave} on leave</span>` : ''}</td>`).join('')}</tr></tfoot></table></div></div>
       <p class="hint">${icon('plane')} Approved leave replaces the shift. Leave still waiting for a decision is marked “waiting”.</p>`;
+    $('#rs-tell')?.addEventListener('click', () => notifyShiftModal({ team: d.rows.filter((r) => !r.is_manager) }));
     $('#rs-prev').onclick = () => { week = addDays(week, -7); draw(); };
     $('#rs-next').onclick = () => { week = addDays(week, 7); draw(); };
     $('#rs-now').onclick = () => { week = ''; draw(); };
@@ -2727,7 +2817,23 @@ async function viewShifts(el) {
   };
   await draw();
 }
-function scheduleModal(r, done) {
+/** A message with their shift: the manager to the team (or one person), the owner to a manager. */
+function notifyShiftModal({ team = null, manager = null }) {
+  openModal({
+    title: manager ? `Notify ${manager.name}` : 'Notify your team', sub: 'Everyone gets their own shift times, next working day and when check-in opens, in their ShiftDesk notifications.',
+    body: `${team ? `<div class="field"><label for="ns-who">Who</label><select class="select" id="ns-who" name="who"><option value="">Everyone on the team (${team.length})</option>${team.map((r) => `<option value="${r.id}">${esc(r.name)}</option>`).join('')}</select></div>` : ''}
+      <div class="field"><label for="ns-note">Message (optional)</label><textarea class="textarea" id="ns-note" name="note" maxlength="200" placeholder="e.g. Busy weekend, please be on time"></textarea></div>`,
+    submit: `${icon('bell')}Send`,
+    onSubmit: async (f, close) => {
+      const who = val(f, 'who'); const note = val(f, 'note');
+      const r = manager ? await api('POST', `/api/owner/managers/${manager.id}/notify-shift`, { note }) : await api('POST', '/api/shifts/notify', { note, staff_ids: who ? [Number(who)] : undefined });
+      if (!r.sent) throw new Error(`${r.skipped.join(', ')} ${r.skipped.length === 1 ? 'has' : 'have'} no employee sign-in yet, so there is nowhere to read the message. Create one on their staff page.`);
+      close(); toast(`${manager ? firstName(manager.name) : plural(r.sent, 'person').replace('persons', 'people')} notified${r.skipped.length ? `. Without a sign-in: ${r.skipped.join(', ')}` : ''}`);
+    },
+  });
+}
+/** by = 'owner' when the owner sets a manager's shift. */
+function scheduleModal(r, done, by = 'manager') {
   const days = new Set(String(r.work_days).split(','));
   openModal({
     title: `Shift for ${r.name}`, sub: `${esc(r.position || '')}${r.department ? ` · ${esc(r.department)}` : ''}`,
@@ -2737,14 +2843,14 @@ function scheduleModal(r, done) {
       <div class="field split-f ${r.split_start ? '' : 'hidden'}"><label for="sc-s2">Second part starts</label><input class="input" type="time" id="sc-s2" name="split_start" value="${esc(r.split_start || '16:00')}"></div>
       <div class="field split-f ${r.split_start ? '' : 'hidden'}"><label for="sc-e2">Second part ends</label><input class="input" type="time" id="sc-e2" name="split_end" value="${esc(r.split_end || '20:00')}"></div>
       <div class="field full"><span class="label">Working days</span><div class="day-picker" role="group" aria-label="Working days">${ORDER.map((d) => `<label><input type="checkbox" name="wd" value="${d}" ${days.has(String(d)) ? 'checked' : ''}><span>${DAY_SHORT[d]}</span></label>`).join('')}</div>
-      <span class="hint">Applies from today onwards. Overnight shifts (e.g. 11 PM – 7 AM) are fine. Each part of a split shift is checked in and out on its own.</span></div></div>`,
+      <span class="hint">Applies from today onwards. Overnight shifts (e.g. 11 PM – 7 AM) are fine. Each part of a split shift is checked in and out on its own. Check-in only works during this shift, and ${esc(firstName(r.name))} is notified when you change it.</span></div></div>`,
     submit: 'Save shift',
     onOpen: (f) => $('#sc-split', f).addEventListener('change', (e) => $$('.split-f', f).forEach((x) => x.classList.toggle('hidden', !e.target.checked))),
     onSubmit: async (f, close) => {
       const wd = $$('input[name=wd]:checked', f).map((c) => c.value).sort().join(',');
       if (!wd) throw new Error('Choose at least one working day');
       const split = $('#sc-split', f).checked;
-      await api('PUT', `/api/staff/${r.id}/schedule`, { shift_start: val(f, 'shift_start'), shift_end: val(f, 'shift_end'), work_days: wd,
+      await api('PUT', by === 'owner' ? `/api/owner/managers/${r.id}/schedule` : `/api/staff/${r.id}/schedule`, { shift_start: val(f, 'shift_start'), shift_end: val(f, 'shift_end'), work_days: wd,
         split_start: split ? val(f, 'split_start') : '', split_end: split ? val(f, 'split_end') : '' });
       close(); toast(`Shift updated for ${firstName(r.name)}`); await done();
     },
@@ -3116,7 +3222,7 @@ async function viewSystem(el) {
           ${d.errors.length ? `<ul class="feed">${d.errors.map((e) => `<li><span class="ic out">${icon('alert')}</span><div class="grow"><div class="what"><code>${esc(e.where)}</code></div><div class="when">${esc(fDateTime(e.at, tz))} · ${esc(e.message)}</div></div></li>`).join('')}</ul>` : emptyState('No errors', 'check', 'The server has not reported any errors.')}
           <div class="card-head"><h3>Security measures</h3></div>
           <ul class="sec-list pad">${[['lock', 'Passwords hashed with scrypt and a per-user salt'], ['key', `Sign-in sessions expire after ${S.settings.session_hours} hours`], ['shield', 'Managers see only their own property; employees only their own records'],
-    ['alert', 'Sign-in locks for 15 minutes after 5 failed attempts'], ['clock', 'Punch times come from the server clock, not the device'], ['history', 'Every change and correction is recorded in the audit logs']]
+    ['alert', 'Sign-in locks for 15 minutes after 5 failed attempts'], ['clock', 'Punch times come from the server clock, not the device'], ['pin', 'Check-in and check-out only during the shift and at the hotel; the position itself is not stored'], ['history', 'Every change and correction is recorded in the audit logs']]
     .map(([i, t]) => `<li>${icon(i)}<span>${esc(t)}</span></li>`).join('')}</ul></div>
       </div>`;
     $('#sy-refresh').onclick = () => draw().then(() => toast('Health refreshed'));
@@ -3140,9 +3246,8 @@ async function viewEmployeeHome(el) {
     const s = d.staff;
     const btn = (type, text) => `<button class="btn btn-lg ${EVENT[type].btn}" data-self="${type}">${icon(EVENT[type].icon)}${text}</button>`;
     if (s.status === 'off' && d.onLeaveToday) return `<div class="banner info">${icon('plane')}<span>You're on approved <b>${esc(d.onLeaveToday.type.toLowerCase())} leave</b> today. Enjoy your time off.</span></div>`;
-    if (s.status === 'off' && s.shift_done) return shiftDoneNote();
     if (!can('self_clock')) return '<p class="hint">Your manager records your check-ins, breaks and check-outs.</p>';
-    if (s.status === 'off') return btn('in', 'Check in');
+    if (s.status === 'off') return checkInAction(s, btn('in', 'Check in'));
     return (s.status === 'on_duty' ? btn('break_start', 'Take a break') : btn('break_end', 'End break')) + btn('out', 'Check out');
   };
   const statusLine = () => {
@@ -3199,16 +3304,18 @@ async function viewEmployeeHome(el) {
 function selfPunchModal(type, d, done) {
   const ev = EVENT[type]; const tz = S.me.timezone; const isBreak = type === 'break_start';
   const reasons = S.meta.breakReasons; const limits = S.settings.break_limits || {};
-  let reason = reasons[0];
+  let reason = reasons[0]; let loc;
   const worked = type === 'out' ? `<p class="hint">After checking out you can check in again at your next shift.</p>` : '';
   openModal({
     title: ev.title, sub: `${esc(S.me.position || 'Team member')} · ${esc(S.me.property_name)}`,
     body: `<div class="stamp">${meAvatar('lg')}<div><div class="t" id="sp-time"></div><div class="d">${esc(fDateLong(new Date(), tz))} · ${esc(tzShort(tz))}</div></div></div>
+      ${locationBox(type, d.staff)}
       ${type === 'in' && d.workplaces.length > 1 ? `<div class="field"><label for="sp-prop">Where are you working today?</label><select class="select" id="sp-prop" name="property_id">${d.workplaces.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select></div>` : ''}
       ${isBreak ? `<div class="field"><span class="label">Reason</span><div class="chips" role="radiogroup" aria-label="Reason">${reasons.map((r, i) => `<button type="button" class="chip" role="radio" aria-checked="${i === 0}" aria-pressed="${i === 0}" data-reason="${esc(r)}">${esc(r)} <span class="count">${limits[r] ?? 15}m</span></button>`).join('')}</div></div>` : ''}
       <div class="field"><label for="sp-note" id="sp-label">${isBreak ? 'Details' : 'Note'} (optional)</label><textarea class="textarea" id="sp-note" name="note" maxlength="300" placeholder="${{ in: 'e.g. Bus was delayed', out: 'e.g. Handed over to the evening shift', break_start: 'e.g. Lunch in the staff room', break_end: '' }[type]}"></textarea></div>${worked}`,
     submit: `${icon(ev.icon)}Confirm ${ev.title.toLowerCase()}`, submitClass: ev.btn,
     onOpen: (f) => {
+      loc = locationCheck(f, d.workplaces.length > 1 ? 'at the hotel where you work today' : within(d.staff, S.me.property_name));
       const t = () => { $('#sp-time', f).textContent = fTimeSec(new Date(), tz); };
       t(); const iv = setInterval(() => (document.body.contains(f) ? t() : clearInterval(iv)), 1000);
       $$('[data-reason]', f).forEach((c) => c.addEventListener('click', () => {
@@ -3219,7 +3326,8 @@ function selfPunchModal(type, d, done) {
       setTimeout(() => $('[data-submit]', f)?.focus(), 40); // one tap to confirm, without opening the phone's keyboard
     },
     onSubmit: async (f, close) => {
-      const r = await api('POST', '/api/me/punch', { type, note: val(f, 'note'), reason_type: isBreak ? reason : undefined, property_id: val(f, 'property_id') || undefined });
+      const location = await loc.get(); let r;
+      try { r = await api('POST', '/api/me/punch', { type, note: val(f, 'note'), reason_type: isBreak ? reason : undefined, property_id: val(f, 'property_id') || undefined, location }); } catch (e) { loc.again(); throw e; }
       close(); toast(`${ev.label} at ${fTime(r.at, tz)}${r.late_minutes ? ` · ${r.late_minutes} min late` : ''}`); await done();
     },
   });

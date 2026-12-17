@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import pg from 'pg';
-import { startServer, startDatabase, Client, runScript, localNow } from './helpers.js';
+import { startServer, startDatabase, Client, runScript, localNow, AT_SEASIDE } from './helpers.js';
 import { totpAt, currentStep } from '../src/totp.js';
 
 const TEMP = 'Temp12345'; const PW = 'Employee2026x';
@@ -19,7 +19,7 @@ const plus = (ymd, n) => new Date(Date.parse(`${ymd}T12:00:00Z`) + n * 864e5).to
 before(async () => {
   srv = await startServer();
   const c = () => new Client(srv.base);
-  mgr = c(); other = c(); owner = c(); admin = c(); emp = c();
+  mgr = new Client(srv.base, AT_SEASIDE); other = c(); owner = c(); admin = c(); emp = new Client(srv.base, AT_SEASIDE);
   await mgr.login('olivia_manager_seasidegrandhotel@shiftdesk', 'Manager@123');
   await other.login('james_manager_libertysquarehotel@shiftdesk', 'Manager@123');
   await owner.login('richard_owner@shiftdesk', 'Owner@123');
@@ -220,15 +220,18 @@ describe('sample data script', () => {
       const [daniel] = await sql("SELECT id FROM staff WHERE name='Daniel Brooks'");
       await sql(`DELETE FROM events WHERE staff_id=${daniel.id} AND at > '${new Date(Date.now() - 7 * 864e5).toISOString()}'`);
       const leave = await sql('SELECT * FROM leave_requests ORDER BY id'); const [{ m }] = await sql('SELECT MAX(id) AS m FROM events'); const old = await sql(`SELECT * FROM events WHERE id<=${m} ORDER BY id`);
-      assert.match(await runScript('demo-employees.js', [], env), /Added: [1-9]\d* sign-ins, [1-9]\d* attendance entries/);
+      assert.match(await runScript('demo-data.js', [], env), /Added: [1-9]\d* sign-ins, [1-9]\d* attendance entries/);
       assert.deepEqual(await sql(`SELECT * FROM events WHERE id<=${m} ORDER BY id`), old, 'recorded attendance is untouched');
       assert.deepEqual(await sql(`SELECT * FROM leave_requests WHERE id<=${leave.at(-1).id} ORDER BY id`), leave, 'recorded leave is untouched');
       const seq = (await sql(`SELECT type FROM events WHERE staff_id=${daniel.id} AND id>${m} ORDER BY at`)).map((r) => r.type);
       assert.ok(seq.length >= 6 && seq[0] === 'in' && seq.at(-1) === 'out'); assert.ok(seq.every((x, i) => x !== 'in' || i === 0 || seq[i - 1] === 'out'));
       assert.equal((await sql('SELECT COUNT(*)::int AS c FROM staff WHERE active=1 AND user_id IS NULL'))[0].c, 0);
-      const rows = fs.readFileSync(path.join(dir, 'employee-logins.csv'), 'utf8').trim().split('\n').slice(1).map((l) => l.slice(1, -1).split('","'));
+      const rows = fs.readFileSync(path.join(dir, 'all-logins.csv'), 'utf8').trim().split('\n').slice(1).map((l) => l.slice(1, -1).split('","')).filter((r) => r[0] === 'Employee').map((r) => r.slice(1));
+      const all = fs.readFileSync(path.join(dir, 'all-logins.csv'), 'utf8'); for (const x of ['"Super Admin","All"', 'richard_owner@shiftdesk","Owner@123"', 'olivia_manager_seasidegrandhotel@shiftdesk","Manager@123"']) assert.ok(all.includes(x), x);
+      assert.equal((await sql("SELECT COUNT(*)::int AS c FROM staff s JOIN users u ON u.id=s.user_id WHERE s.active=1 AND NOT EXISTS (SELECT 1 FROM staff_notifications n WHERE n.staff_id=s.id AND n.type='shift_notice')"))[0].c, 0, 'everyone has a shift message');
       assert.ok(rows.length > 30); assert.equal(new Set(rows.map((r) => r[3])).size, rows.length, 'every password is different');
-      assert.match(await runScript('demo-employees.js', [], env), /Added: 0 sign-ins, 0 attendance entries, 0 leave requests, 0 sample documents, 0 notifications/);
+      assert.match(await runScript('demo-data.js', [], env), /Added: 0 sign-ins, 0 attendance entries, 0 leave requests, 0 sample documents, 0 notifications\.\s+Also: 0 announcements, 0 correction requests/);
+      assert.equal(fs.readFileSync(path.join(dir, 'all-logins.csv'), 'utf8'), all, 'the list is the same the second time');
       s2 = await startServer({ database, env: { SHIFTDESK_DATA_DIR: dir } });
       const c = new Client(s2.base); const [, , username, password] = rows[0]; await c.login(username, password);
       ok(await c.post('/api/me/password', { current: password, next: PW }), 'own password');

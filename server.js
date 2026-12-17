@@ -10,6 +10,7 @@ import { db, IS_PRODUCTION, IS_SERVERLESS, schemaReady, hashPassword, verifyPass
   REVIEW_BREAKS, EMPLOYMENT_STATUSES, WORKING_STATUSES } from './src/db.js';
 import { makeBackup, listBackups, readBackup, deleteBackups, backupsToPrune, storageLabel, NAME_RE as BACKUP_NAME } from './src/backup.js';
 import { DOCUMENT_TYPES, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, sniffType, saveDocument, readDocument, deleteDocument } from './src/documents.js';
+import { distanceMeters, readPosition, accuracyLimit, distanceText, RADIUS_MIN, RADIUS_MAX } from './src/geo.js';
 import { generateSecret, verifyTotp as verifyTotpPlain, otpauthUri } from './src/totp.js';
 import { localParts, zonedToUtc, addDays, toMin, isValidTz, todayIn, lateMinutes, buildShifts, worksOn, shiftInstance, weekdayOf,
   shiftInstances, lateForShift, scheduledMinutes, segmentsOf } from './src/time.js';
@@ -108,17 +109,57 @@ const phoneOk = (p) => PHONE.test(p) && (p.match(/\d/g) || []).length >= 7;
  * as the day they began, so a night auditor's 07:00 check-out belongs to the previous day.
  */
 function shiftDateOf(s, ms, tz) {
-  const d = localParts(new Date(ms), tz).date;
   // a split shift has two parts a day; each part is checked in and out on its own
-  const inst = [addDays(d, -1), d].flatMap((x) => shiftInstances(s, x, tz))
-    .reduce((a, b) => (Math.abs(a.start - ms) <= Math.abs(b.start - ms) ? a : b));
-  return `${inst.date}#${inst.part}`;
+  return instanceKey(nearestInstance(s, ms, tz));
 }
-/** The scheduled shift part (of today or yesterday) nearest to a moment. */
-const nearestInstance = (s, ms, tz) => { const d = localParts(new Date(ms), tz).date; return [addDays(d, -1), d].flatMap((x) => shiftInstances(s, x, tz))
-  .reduce((a, b) => (Math.abs(a.start - ms) <= Math.abs(b.start - ms) ? a : b)); };
+const instanceKey = (inst) => `${inst.date}#${inst.part}`;
+/** The scheduled shift part a moment falls in, or else the one whose start is nearest. Tomorrow's shift counts when it starts within two hours (check-in just before midnight). */
+function nearestInstance(s, ms, tz) {
+  const d = localParts(new Date(ms), tz).date;
+  const list = [addDays(d, -1), d, addDays(d, 1)].flatMap((x) => shiftInstances(s, x, tz)).filter((x) => x.date <= d || x.start - ms <= 2 * 3600000);
+  return list.findLast((x) => ms >= x.start && ms < x.end) ?? list.reduce((a, b) => (Math.abs(a.start - ms) <= Math.abs(b.start - ms) ? a : b));
+}
 /** True when this person has already checked in and out for their current shift. */
 const shiftDone = (s, lastInAt, status, tz) => status === 'off' && !!lastInAt && shiftDateOf(s, Date.parse(lastInAt), tz) === shiftDateOf(s, Date.now(), tz);
+
+/**
+ * When this person may check in: from a few minutes before an allotted shift starts until it ends. Days off and approved leave don't count,
+ * nor does the shift they already worked (lastInAt = their last check-in). leave is a leaveMap() from two days ago to two weeks ahead.
+ * Returns the shift that is open now (or null), and otherwise the next one.
+ */
+function shiftWindow(s, tz, { early, leave, now = Date.now(), lastInAt = null }) {
+  const today = todayIn(tz); const worked = lastInAt ? shiftDateOf(s, Date.parse(lastInAt), tz) : null;
+  for (let i = -1; i <= 14; i++) {
+    const d = addDays(today, i);
+    if (!worksOn(s, d) || leave.get(`${s.id}|${d}`)?.status === 'approved') continue;
+    for (const inst of shiftInstances(s, d, tz)) {
+      if (now >= inst.end || instanceKey(inst) === worked) continue;
+      return now >= inst.start - early * 60000 ? { open: inst, next: null } : { open: null, next: inst };
+    }
+  }
+  return { open: null, next: null };
+}
+const leaveAround = async (ids) => { const utc = new Date().toISOString().slice(0, 10); return await leaveMap(ids, addDays(utc, -2), addDays(utc, 16)); };
+/** "Fri, Dec 18, 9:00 AM to 5:00 PM" */
+const instanceText = (x, tz) => `${dayText(x.date)}, ${clockIn(x.start, tz)} to ${clockIn(x.end, tz)}`;
+/** Adds .clock to staffBoard rows: what the screens need to show whether check-in is open. The same rules as recordPunch. */
+async function addClock(rows) {
+  const places = new Map();
+  for (const pid of new Set(rows.map((r) => r.property_id))) {
+    const p = await db.prepare('SELECT owner_id, latitude, geo_radius FROM properties WHERE id=?').get(pid);
+    const st = await getRules(p.owner_id);
+    places.set(pid, { early: st.early_checkin_minutes, need_location: st.require_location, location_set: p.latitude != null, radius: p.geo_radius });
+  }
+  const leave = await leaveAround(rows.map((r) => r.id));
+  for (const r of rows) {
+    const { early, ...place } = places.get(r.property_id);
+    const w = shiftWindow(r, r.timezone, { early, leave, lastInAt: r.in_at });
+    const today = leave.get(`${r.id}|${todayIn(r.timezone)}`);
+    const show = (x) => (x ? { text: instanceText(x, r.timezone), opens: new Date(x.start - early * 60000).toISOString() } : null);
+    r.clock = { ...place, open: show(w.open), next: show(w.next), on_leave: today?.status === 'approved' ? today.type : null };
+  }
+  return rows;
+}
 
 async function publicUser(u) {
   const p = u.property_id ? await db.prepare('SELECT name, timezone, city, type FROM properties WHERE id=?').get(u.property_id) : null;
@@ -500,12 +541,14 @@ route('PUT', '/api/owner/settings', OWNER, async ({ user, body, ip }) => {
     overtime_hours: int(body.overtime_hours, 'Overtime threshold', 4, 16),
     no_show_minutes: int(body.no_show_minutes, 'No-show alert', 5, 240),
     missing_checkout_minutes: int(body.missing_checkout_minutes, 'Missing check-out alert', 5, 480),
+    early_checkin_minutes: body.early_checkin_minutes === undefined ? cur.early_checkin_minutes : int(body.early_checkin_minutes, 'Early check-in', 0, 120),
+    require_location: typeof body.require_location === 'boolean' ? body.require_location : cur.require_location,
     break_limits: Object.fromEntries(BREAK_REASONS.map((r) => [r, int(body.break_limits?.[r], `${r} limit`, 5, 120)])),
     paid_breaks: Array.isArray(body.paid_breaks) ? BREAK_REASONS.filter((r) => body.paid_breaks.includes(r)) : cur.paid_breaks,
     permissions,
   };
   await saveRules(user.id, v);
-  await audit(user.id, 'settings.owner_updated', `grace ${v.grace_minutes} min, overtime ${v.overtime_hours} h`, ip);
+  await audit(user.id, 'settings.owner_updated', `grace ${v.grace_minutes} min, overtime ${v.overtime_hours} h, check-in opens ${v.early_checkin_minutes} min early, location check ${v.require_location ? 'on' : 'OFF'}`, ip);
   return { settings: await getRules(user.id) };
 });
 
@@ -535,6 +578,10 @@ route('PUT', '/api/properties/:id/details', MANAGER, async ({ user, body, params
   await audit(user.id, 'property.details_updated', `#${params.id} phone ${phone || '-'}, ${address}`, ip, params.id);
   return { ok: true };
 });
+async function saveLocation(id, v) {
+  if (v.latitude !== undefined) await db.prepare('UPDATE properties SET latitude=?, longitude=? WHERE id=?').run(v.latitude, v.longitude, id);
+  if (v.geo_radius !== undefined) await db.prepare('UPDATE properties SET geo_radius=? WHERE id=?').run(v.geo_radius, id);
+}
 async function propertyInput(body) {
   const v = {
     name: need(str(body.name, 80), 'Property name'),
@@ -543,6 +590,17 @@ async function propertyInput(body) {
     timezone: str(body.timezone, 60) || (await getSettings()).timezone,
   };
   if (!isValidTz(v.timezone)) fail(400, 'Invalid time zone');
+  // the hotel's position and permitted radius for check-in; left out = unchanged
+  if (body.latitude !== undefined || body.longitude !== undefined) {
+    const blank = (x) => x === null || x === undefined || x === '';
+    if (blank(body.latitude) !== blank(body.longitude)) fail(400, 'Enter both latitude and longitude');
+    const num = (x, max, label) => { if (blank(x)) return null; const n = Number(x); if (!Number.isFinite(n) || Math.abs(n) > max) fail(400, `${label} must be between -${max} and ${max}`); return n; };
+    v.latitude = num(body.latitude, 90, 'Latitude'); v.longitude = num(body.longitude, 180, 'Longitude');
+  }
+  if (body.geo_radius !== undefined) {
+    v.geo_radius = Number(body.geo_radius);
+    if (!Number.isInteger(v.geo_radius) || v.geo_radius < RADIUS_MIN || v.geo_radius > RADIUS_MAX) fail(400, `The permitted distance must be ${RADIUS_MIN}-${RADIUS_MAX} metres`);
+  }
   return v;
 }
 /** Owner of a new or edited property: an owner always registers properties for themselves; the super admin chooses (or leaves it empty). */
@@ -559,6 +617,7 @@ route('POST', '/api/properties', MULTI, async ({ user, body, ip }) => {
   const id = await tx(async () => {
     const pid = Number((await db.prepare('INSERT INTO properties (name,type,address,city,phone,timezone,owner_id,created_at) VALUES (?,?,?,?,?,?,?,?)')
       .run(v.name, v.type, v.address, v.city, v.phone, v.timezone, ownerId, new Date().toISOString())).lastInsertRowid);
+    await saveLocation(pid, v);
     await createDefaultDepartments(pid);
     return pid;
   });
@@ -568,16 +627,19 @@ route('POST', '/api/properties', MULTI, async ({ user, body, ip }) => {
 route('PUT', '/api/properties/:id', MULTI, async ({ user, body, params, ip }) => {
   await assertProperty(user, params.id);
   const v = await propertyInput(body);
-  const before = await db.prepare('SELECT name, active, owner_id FROM properties WHERE id=?').get(params.id);
+  const before = await db.prepare('SELECT name, active, owner_id, latitude, longitude, geo_radius FROM properties WHERE id=?').get(params.id);
   const active = body.active === undefined ? before.active : asBool(body.active);
   const ownerId = await ownerFor(user, body, before.owner_id);
   await tx(async () => {
     await db.prepare('UPDATE properties SET name=?,type=?,address=?,city=?,phone=?,timezone=?,active=?,owner_id=? WHERE id=?')
       .run(v.name, v.type, v.address, v.city, v.phone, v.timezone, active, ownerId, params.id);
+    await saveLocation(params.id, v);
     if (!active) await db.prepare('DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE property_id=?)').run(params.id);
     // usernames contain the property name
     if (before.name !== v.name) for (const u of await db.prepare('SELECT id FROM users WHERE property_id=?').all(params.id)) await syncUsername(u.id);
   });
+  const place = { latitude: before.latitude, longitude: before.longitude, geo_radius: before.geo_radius, ...Object.fromEntries(['latitude', 'longitude', 'geo_radius'].filter((k) => v[k] !== undefined).map((k) => [k, v[k]])) };
+  if (['latitude', 'longitude', 'geo_radius'].some((k) => place[k] !== before[k])) await audit(user.id, 'property.location_updated', `${v.name}: ${place.latitude == null ? 'no location' : `${place.latitude}, ${place.longitude}`}, within ${place.geo_radius} m`, ip, params.id);
   await audit(user.id, 'property.updated', `#${params.id} ${v.name}${before.active !== active ? (active ? ' (activated)' : ' (deactivated)') : ''}${before.owner_id !== ownerId ? ` owner -> ${ownerId ? `#${ownerId}` : 'none'}` : ''}`, ip, params.id);
   return { ok: true };
 });
@@ -647,6 +709,7 @@ route('POST', '/api/users', MULTI, async ({ user, body, ip }) => {
   });
   const username = await syncUsername(id);
   await audit(user.id, 'user.created', `#${id} ${username} (${v.role})`, ip, v.property_id);
+  if (v.role === 'manager') await notifyShift(await db.prepare('SELECT s.*, p.timezone FROM staff s JOIN properties p ON p.id=s.property_id WHERE s.user_id=?').get(id), { title: `Your shift, from ${user.name}` });
   return { id, username };
 });
 route('PUT', '/api/users/:id', MULTI, async ({ user, body, params, ip }) => {
@@ -841,7 +904,7 @@ route('GET', '/api/staff', MGMT, async ({ user, query }) => {
       property_id: r.property_id, property_name: r.property_name, active: r.active, employment_status: r.employment_status, status: r.status,
       busy_elsewhere: r.busy_elsewhere || null, assignments: assigned.filter((a) => a.staff_id === r.id) }));
   }
-  const rows = await staffBoard(pids, query.get('include_inactive') === '1', true);
+  const rows = await addClock(await staffBoard(pids, query.get('include_inactive') === '1', true));
   return rows.map((r) => stripPay(user, r));
 });
 
@@ -865,7 +928,7 @@ async function staffProfile(user, s, daysParam) {
   const tz = s.timezone;
   const today = todayIn(tz);
   const from = addDays(today, -(days - 1));
-  const live = (await staffBoard([s.property_id], true, true)).find((r) => r.id === s.id);
+  const [live] = await addClock((await staffBoard([s.property_id], true, true)).filter((r) => r.id === s.id));
   const evs = await db.prepare(`SELECT id, staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events
     WHERE staff_id=? AND local_date>=? AND local_date<=? ORDER BY at, id`).all(s.id, from, addDays(today, 1));
   const shifts = buildShifts(evs).filter((x) => x.date >= from && x.date <= today);
@@ -1010,6 +1073,7 @@ route('PUT', '/api/staff/:id', MANAGER, async ({ user, body, params, ip }) => {
   const pid = s.property_id;
   const v = await staffInput(body, seesPay(user), pid);
   const account = s.user_id ? await db.prepare('SELECT id, role, username FROM users WHERE id=?').get(s.user_id) : null;
+  if (account?.role === 'manager' && shiftText(v) !== shiftText(s)) fail(403, OWNER_SETS_SHIFT);
   // employment status decides whether the person can be checked in (older clients may still send "active")
   let status = v.employment_status ?? (body.active === undefined ? s.employment_status : asBool(body.active) ? (WORKING_STATUSES.includes(s.employment_status) ? s.employment_status : 'Active') : 'Inactive');
   if (account?.role === 'manager') { status = s.employment_status; v.name = s.name; v.email = s.email; }
@@ -1028,7 +1092,7 @@ route('PUT', '/api/staff/:id', MANAGER, async ({ user, body, params, ip }) => {
     const current = await syncUsername(account.id);
     if (current !== account.username) username = current;
     if (!active) await db.prepare('DELETE FROM sessions WHERE user_id=?').run(account.id);
-    if (shiftText(v) !== shiftText(s)) await notifyStaff(s.id, { type: 'shift_changed', title: 'Your shift changed', message: shiftText(v), link: '#/shifts' });
+    if (shiftText(v) !== shiftText(s)) await notifyShift({ ...s, ...v }, { type: 'shift_changed', title: `${user.name} changed your shift` });
   }
   await audit(user.id, 'staff.updated', `#${s.id} ${v.name} ${status}`, ip);
   return { ok: true, username };
@@ -1037,13 +1101,57 @@ route('PUT', '/api/staff/:id', MANAGER, async ({ user, body, params, ip }) => {
 route('PUT', '/api/staff/:id/schedule', MANAGER, async ({ user, body, params, ip }) => {
   await needPerm(user, 'shifts_manage', 'changing shifts');
   const s = await staffInScope(user, params.id);
+  if (await isManagerStaff(s)) fail(403, OWNER_SETS_SHIFT);
+  await saveSchedule(user, s, body, ip);
+  return { ok: true };
+});
+/** A manager's shift is set by the owner. Like everyone, managers can only check in during it. */
+route('PUT', '/api/owner/managers/:id/schedule', OWNER, async ({ user, body, params, ip }) => {
+  const s = await staffInScope(user, params.id);
+  if (!await isManagerStaff(s)) fail(404, 'Manager not found');
+  await saveSchedule(user, s, body, ip);
+  return { ok: true };
+});
+const OWNER_SETS_SHIFT = "A manager's shift is set by the hotel's owner";
+const isManagerStaff = async (s) => !!s.user_id && !!await db.prepare("SELECT 1 FROM users WHERE id=? AND role='manager'").get(s.user_id);
+async function saveSchedule(user, s, body, ip) {
   const t = shiftTimes(body);
   if (!WORK_DAYS.test(String(body.work_days || ''))) fail(400, 'Choose at least one working day');
   await db.prepare('UPDATE staff SET shift_start=?, shift_end=?, split_start=?, split_end=?, work_days=? WHERE id=?').run(t.shift_start, t.shift_end, t.split_start, t.split_end, String(body.work_days), s.id);
-  await audit(user.id, 'shift.updated', `${s.name}: ${t.shift_start}-${t.shift_end}${t.split_start ? ` + ${t.split_start}-${t.split_end}` : ''} days ${body.work_days}`, ip);
-  const after = { ...t, work_days: String(body.work_days) };
-  if (shiftText(after) !== shiftText(s)) await notifyStaff(s.id, { type: 'shift_changed', title: 'Your shift changed', message: shiftText(after), link: '#/shifts' });
-  return { ok: true };
+  await audit(user.id, 'shift.updated', `${s.name}: ${t.shift_start}-${t.shift_end}${t.split_start ? ` + ${t.split_start}-${t.split_end}` : ''} days ${body.work_days}`, ip, s.property_id);
+  const after = { ...s, ...t, work_days: String(body.work_days) };
+  if (shiftText(after) !== shiftText(s)) await notifyShift(after, { type: 'shift_changed', title: `${user.name} changed your shift` });
+}
+
+// ---------- telling people about their shift: the manager tells the employees, the owner tells the managers
+/** Puts the shift, the next working day and an optional note in someone's notifications. False when they have no sign-in to read it with. */
+async function notifyShift(s, { title, note = '', type = 'shift_notice' }) {
+  const { early_checkin_minutes: early } = await rulesForProperty(s.property_id);
+  const w = shiftWindow(s, s.timezone, { early, leave: await leaveAround([s.id]) });
+  const next = w.open ?? w.next;
+  return await notifyStaff(s.id, { type, title, roles: ['employee', 'manager'], link: await isManagerStaff(s) ? '#/mytime' : '#/shifts',
+    message: `${shiftText(s)}.${next ? ` ${w.open ? 'Now' : 'Next'}: ${instanceText(next, s.timezone)}.` : ''} Check-in opens ${early} min before the start.${note ? ` "${note}"` : ''}` });
+}
+/** The manager tells their own team: the chosen people, or everyone. */
+route('POST', '/api/shifts/notify', MANAGER, async ({ user, body, ip }) => {
+  await needPerm(user, 'shifts_manage', 'telling staff about their shifts');
+  const note = str(body.note, 200);
+  const ids = Array.isArray(body.staff_ids) ? body.staff_ids.slice(0, 500).map(Number) : null;
+  const team = (await db.prepare(`SELECT s.*, p.timezone FROM staff s JOIN properties p ON p.id=s.property_id LEFT JOIN users u ON u.id=s.user_id
+    WHERE s.property_id=? AND s.active=1 AND (u.role IS NULL OR u.role='employee') ORDER BY s.name`).all(user.property_id)).filter((s) => !ids || ids.includes(s.id));
+  if (!team.length) fail(400, 'Choose at least one person on your team');
+  const skipped = []; let sent = 0;
+  for (const s of team) { if (await notifyShift(s, { title: `Your shift, from ${user.name}`, note })) sent++; else skipped.push(s.name); }
+  await audit(user.id, 'shift.notified', `${sent} ${sent === 1 ? 'person' : 'people'}${team.length === 1 ? ` (${team[0].name})` : ''}${note ? `: ${note}` : ''}`, ip);
+  return { sent, skipped };
+});
+route('POST', '/api/owner/managers/:id/notify-shift', OWNER, async ({ user, body, params, ip }) => {
+  const s = await staffInScope(user, params.id);
+  if (!await isManagerStaff(s)) fail(404, 'Manager not found');
+  const sent = await notifyShift(s, { title: `Your shift, from ${user.name}`, note: str(body.note, 200) });
+  if (!sent) fail(400, 'This manager\'s account is switched off');
+  await audit(user.id, 'shift.notified', s.name, ip, s.property_id);
+  return { sent: 1, skipped: [] };
 });
 
 // ------------------------------------------------- employee sign-ins (managed by the hotel's manager)
@@ -1061,6 +1169,7 @@ route('POST', '/api/staff/:id/account', MANAGER, async ({ user, body, params, ip
     return { id: uid, username: await syncUsername(uid) };
   });
   await audit(user.id, 'user.created', `#${id} ${username} (employee)`, ip);
+  await notifyShift({ ...s, user_id: id }, { title: `Your shift, from ${user.name}` });
   return { id, username };
 });
 /** Any of: a new temporary password, access on/off, and turning 2-step verification off for someone who lost their phone. */
@@ -1090,13 +1199,36 @@ route('PUT', '/api/staff/:id/account', MANAGER, async ({ user, body, params, ip 
 // ------------------------------------------------------------- punching
 /** Records one attendance action for a person, using the server clock. s.property_id is the hotel where they are working. */
 async function recordPunch(s, type, opts) {
-  return await tx(async () => {
-    // one at a time per person: after a double tap, or when the manager and the employee press at the same moment, only one is recorded
-    await db.prepare('SELECT id FROM staff WHERE id=? FOR UPDATE').get(s.id);
-    return await recordPunchLocked(s, type, opts);
-  });
+  try {
+    return await tx(async () => {
+      // one at a time per person: after a double tap, or when the manager and the employee press at the same moment, only one is recorded
+      await db.prepare('SELECT id FROM staff WHERE id=? FOR UPDATE').get(s.id);
+      return await recordPunchLocked(s, type, opts);
+    });
+  } catch (e) {
+    // an attempt from somewhere else is written to the audit log (after the transaction was undone)
+    if (e.tooFar) await audit(opts.by, `${opts.label ?? 'punch'}.refused`, `${s.name}: ${EVENT_TEXT[type]} ${distanceText(e.tooFar)} from ${s.property_name}`, opts.ip, s.property_id);
+    throw e;
+  }
 }
-async function recordPunchLocked(s, type, { reason = null, note = '', by, ip, label = 'punch' }) {
+/**
+ * Check-in and check-out only work at the hotel: the device doing it (the employee's own, or the manager's at the time clock) reports a
+ * precise position within the hotel's permitted radius. Returns the distance in metres, or null when the owner switched the check off.
+ * The position comes from the browser: this stops ordinary remote check-ins, not someone who deliberately fakes their GPS.
+ */
+async function checkLocation(pid, rules, location) {
+  if (!rules.require_location) return null;
+  const p = await db.prepare('SELECT name, latitude, longitude, geo_radius FROM properties WHERE id=?').get(pid);
+  if (p.latitude == null || p.longitude == null) fail(409, `The location of ${p.name} is not set yet, so nobody can check in or out. The owner sets it under My Hotels.`);
+  const pos = readPosition(location) || fail(400, 'Your location is needed to check in or out. Allow location access for this site and try again.');
+  if (pos.accuracy > accuracyLimit(p.geo_radius)) fail(400, `Your location is not precise enough (within ${distanceText(Math.round(pos.accuracy))}). Turn on GPS and Wi-Fi, move near a window and try again.`);
+  const d = distanceMeters(pos.lat, pos.lng, p.latitude, p.longitude);
+  if (d > p.geo_radius) {
+    try { fail(403, `You are ${distanceText(d)} from ${p.name}. Check-in and check-out only work within ${distanceText(p.geo_radius)} of the hotel.`); } catch (e) { e.tooFar = d; throw e; }
+  }
+  return d;
+}
+async function recordPunchLocked(s, type, { reason = null, note = '', by, ip, label = 'punch', location = null }) {
   const last = await db.prepare('SELECT type, at FROM events WHERE staff_id=? ORDER BY at DESC, id DESC LIMIT 1').get(s.id);
   const status = statusOf(last?.type);
   const lastIn = await db.prepare("SELECT at, property_id FROM events WHERE staff_id=? AND type='in' ORDER BY at DESC, id DESC LIMIT 1").get(s.id);
@@ -1107,20 +1239,31 @@ async function recordPunchLocked(s, type, { reason = null, note = '', by, ip, la
   }
   if (!ALLOWED[status].includes(type)) fail(409, 'That action is not available right now - the board may be out of date. Refresh and try again.');
   // One check-in per shift: once someone has checked in and out, they wait for their next shift (or the next part of a split shift).
-  if (type === 'in' && shiftDone(s, lastIn?.at, status, s.timezone)) {
+  const rules = await rulesForProperty(s.property_id);
+  const leave = type === 'in' ? await leaveAround([s.id]) : null;
+  const win = type === 'in' ? shiftWindow(s, s.timezone, { early: rules.early_checkin_minutes, leave, lastInAt: lastIn?.at }) : null;
+  if (type === 'in' && !win.open && shiftDone(s, lastIn?.at, status, s.timezone)) {
     fail(409, label === 'self' ? `You have already checked in and out for this shift. You can check in again at your next shift${s.split_start ? ' or the second part of your split shift' : ''}.`
       : `${s.name} has already checked in and out for this shift. They can check in again at their next shift${s.split_start ? ' or the second part of their split shift' : ''}.`);
   }
+  // Check-in is only open during the allotted shift. A check-out closes the shift they are in, also when it runs late.
+  if (type === 'in' && !win.open) {
+    const self = s.user_id === by;
+    if (leave.get(`${s.id}|${todayIn(s.timezone)}`)?.status === 'approved') fail(400, self ? 'You are on approved leave today. Ask your manager if you need to work.' : `${s.name} is on approved leave today. Cancel the leave first if they are working.`);
+    fail(409, `${self ? 'You have' : `${s.name} has`} no shift right now. ${win.next ? `The next one is ${instanceText(win.next, s.timezone)}; check-in opens at ${clockIn(win.next.start - rules.early_checkin_minutes * 60000, s.timezone)}.` : 'There is no shift in the next two weeks.'}`);
+  }
+  const distance = type === 'in' || type === 'out' ? await checkLocation(s.property_id, rules, location) : null;
   const now = new Date();
   const at = new Date(Math.max(now.getTime(), last ? Date.parse(last.at) + 1000 : 0)); // server clock only
-  const { grace_minutes } = await rulesForProperty(s.property_id);
   const local = localParts(at, s.timezone).date;
-  const late = type === 'in' ? lateForShift(at, s, s.timezone, grace_minutes) : 0;
-  const ins = db.prepare('INSERT INTO events (staff_id,property_id,type,reason_type,note,at,local_date,late_minutes,recorded_by) VALUES (?,?,?,?,?,?,?,?,?)');
-  if (type === 'out' && status === 'on_break') await ins.run(s.id, s.property_id, 'break_end', null, 'Auto-ended at check-out', at.toISOString(), local, 0, by);
-  await ins.run(s.id, s.property_id, type, reason, note, at.toISOString(), local, late, by);
+  // minutes after the start of the shift they are checking in for
+  const after = type === 'in' ? Math.floor(at.getTime() / 60000) - win.open.start / 60000 : 0;
+  const late = after > rules.grace_minutes ? after : 0;
+  const ins = db.prepare('INSERT INTO events (staff_id,property_id,type,reason_type,note,at,local_date,late_minutes,recorded_by,distance_m) VALUES (?,?,?,?,?,?,?,?,?,?)');
+  if (type === 'out' && status === 'on_break') await ins.run(s.id, s.property_id, 'break_end', null, 'Auto-ended at check-out', at.toISOString(), local, 0, by, null);
+  await ins.run(s.id, s.property_id, type, reason, note, at.toISOString(), local, late, by, distance);
   await audit(by, `${label}.${type}`, `${s.name}${reason ? ` (${reason})` : ''}${note ? `: ${note}` : ''}`, ip, s.property_id);
-  return { ok: true, at: at.toISOString(), late_minutes: late };
+  return { ok: true, at: at.toISOString(), late_minutes: late, distance_m: distance };
 }
 
 /** The note and, for a break, its reason. */
@@ -1134,7 +1277,7 @@ function punchInput(body) {
 route('POST', '/api/staff/:id/punch', MANAGER, async ({ user, body, params, ip }) => {
   const s = await staffInScope(user, params.id, { work: true });
   if (!s.active) fail(400, `${s.name} is marked ${String(s.employment_status || 'inactive').toLowerCase()} and cannot be checked in`);
-  return await recordPunch(s, body.type, { ...punchInput(body), by: user.id, ip });
+  return await recordPunch(s, body.type, { ...punchInput(body), by: user.id, ip, location: body.location });
 });
 
 // ================================================================== BREAKS
@@ -1251,11 +1394,12 @@ route('POST', '/api/leave/:id/cancel', MANAGER, async ({ user, params, ip }) => 
 const EVENT_TEXT = { in: 'check-in', out: 'check-out', break_start: 'break start', break_end: 'break end' };
 const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const shiftText = (s) => `${timeText(s.shift_start)} to ${timeText(s.shift_end)}${s.split_start ? ` and ${timeText(s.split_start)} to ${timeText(s.split_end)}` : ''}, ${String(s.work_days).split(',').length === 7 ? 'every day' : String(s.work_days).split(',').map((d) => DAY_NAMES[d]).join(', ')}`;
-/** Leaves a message for an employee. People without an employee sign-in have nowhere to read it, so nothing is stored for them. */
-async function notifyStaff(staffId, { type, title, message = '', link = '', severity = 'info' }) {
-  if (!await db.prepare("SELECT 1 FROM staff s JOIN users u ON u.id=s.user_id WHERE s.id=? AND u.role='employee'").get(staffId)) return;
+/** Leaves a message for an employee (and, about shifts, for a manager). People without a sign-in have nowhere to read it, so nothing is stored for them. */
+async function notifyStaff(staffId, { type, title, message = '', link = '', severity = 'info', roles = ['employee'] }) {
+  if (!await db.prepare(`SELECT 1 FROM staff s JOIN users u ON u.id=s.user_id WHERE s.id=? AND u.active=1 AND u.role IN ${inList(roles)}`).get(staffId, ...roles)) return false;
   await db.prepare('INSERT INTO staff_notifications (staff_id, type, severity, title, message, link, created_at) VALUES (?,?,?,?,?,?,?)')
     .run(staffId, type, severity, title.slice(0, 160), message.slice(0, 400), link, new Date().toISOString());
+  return true;
 }
 /** The signed-in employee's own staff record. */
 async function ownStaff(user) {
@@ -1272,7 +1416,7 @@ const approvedLeaveOn = async (staffId, date) => { const l = (await leaveMap([st
 route('GET', '/api/me/today', EMPLOYEE, async ({ user }) => {
   const s = await ownStaff(user);
   const tz = s.timezone; const today = todayIn(tz); const now = Date.now();
-  const live = (await staffBoard([s.property_id], true)).find((r) => r.id === s.id);
+  const [live] = await addClock((await staffBoard([s.property_id], true)).filter((r) => r.id === s.id));
   const monday = addDays(today, -((weekdayOf(today) + 6) % 7));
   const evs = await db.prepare('SELECT id, staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events WHERE staff_id=? AND local_date>=? ORDER BY at, id').all(s.id, addDays(monday, -1));
   const week = buildShifts(evs).filter((x) => x.date >= monday && x.date <= today);
@@ -1308,14 +1452,13 @@ route('POST', '/api/me/punch', EMPLOYEE, async ({ user, body, ip }) => {
   const places = await workplaces(s);
   let at = places[0];
   if (body.type === 'in') {
-    if (await approvedLeaveOn(s.id, todayIn(s.timezone))) fail(400, 'You are on approved leave today. Ask your manager if you need to work.');
     if (body.property_id) at = places.find((p) => p.id === Number(body.property_id)) || fail(403, 'You do not work at that hotel');
   } else {
     // breaks and check-out belong to the hotel where they checked in
     const last = await db.prepare("SELECT property_id FROM events WHERE staff_id=? AND type='in' ORDER BY at DESC, id DESC LIMIT 1").get(s.id);
     if (last && last.property_id !== s.property_id) at = await db.prepare('SELECT id, name, timezone FROM properties WHERE id=?').get(last.property_id);
   }
-  return await recordPunch({ ...s, property_id: at.id, property_name: at.name, timezone: at.timezone }, body.type, { ...punchInput(body), by: user.id, ip, label: 'self' });
+  return await recordPunch({ ...s, property_id: at.id, property_name: at.name, timezone: at.timezone }, body.type, { ...punchInput(body), by: user.id, ip, label: 'self', location: body.location });
 });
 
 route('GET', '/api/me/history', EMPLOYEE, async ({ user, query }) => {
@@ -1507,7 +1650,7 @@ route('GET', '/api/me/notifications', EMPLOYEE, async ({ user }) => {
   return { alerts: await employeeAlerts(user, s), messages: (await db.prepare('SELECT * FROM staff_notifications WHERE staff_id=? ORDER BY created_at DESC, id DESC LIMIT 100').all(s.id)).map(noteRow) };
 });
 /** Marks chosen messages (ids) as read, or all of them. */
-route('POST', '/api/me/notifications/read', EMPLOYEE, async ({ user, body }) => {
+route('POST', '/api/me/notifications/read', [...MANAGER, 'employee'], async ({ user, body }) => {
   const s = await ownStaff(user);
   const ids = Array.isArray(body.ids) ? body.ids.slice(0, 100).map(Number).filter((n) => Number.isInteger(n) && n > 0 && n <= 2147483647) : null;
   if (ids && !ids.length) return { ok: true };
@@ -1639,7 +1782,7 @@ route('GET', '/api/events', MANAGER, async ({ user, query }) => {
   if (['in', 'out', 'break_start', 'break_end'].includes(type)) { where.push('e.type=?'); args.push(type); }
   if (query.get('late') === '1') where.push('e.late_minutes>0');
   return await db.prepare(`SELECT e.id, e.staff_id, e.property_id, e.type, e.reason_type, e.note, e.at, e.local_date, e.late_minutes,
-      e.edited_at, e.edit_reason, e.original_at, s.name AS staff_name, s.position, p.name AS property_name, p.timezone,
+      e.edited_at, e.edit_reason, e.original_at, e.distance_m, s.name AS staff_name, s.position, p.name AS property_name, p.timezone,
       u.name AS recorded_by_name, ed.name AS edited_by_name, (s.user_id=?)::int AS mine,
       (SELECT status FROM correction_requests c WHERE c.event_id=e.id ORDER BY c.id DESC LIMIT 1) AS correction_status
     FROM events e JOIN staff s ON s.id=e.staff_id JOIN properties p ON p.id=e.property_id
@@ -1833,7 +1976,7 @@ async function announcementsFor(user, includeInactive = false) {
 const SEVERITY = { critical: 0, warning: 1, info: 2 };
 async function computeNotifications(user, pids) {
   const now = Date.now(); const out = [];
-  const props = new Map((await db.prepare(`SELECT id, name, timezone, owner_id FROM properties WHERE id IN ${inList(pids)}`).all(...pids)).map((p) => [p.id, p]));
+  const props = new Map((await db.prepare(`SELECT id, name, timezone, owner_id, active, latitude FROM properties WHERE id IN ${inList(pids)}`).all(...pids)).map((p) => [p.id, p]));
   const rules = new Map(); const rulesOf = async (p) => { if (!rules.has(p.owner_id)) rules.set(p.owner_id, await getRules(p.owner_id)); return rules.get(p.owner_id); };
   // an owner hears about their managers (late, not in, no check-out); a manager about everyone at their hotel
   const owner = isOwnerUser(user);
@@ -1887,6 +2030,8 @@ async function computeNotifications(user, pids) {
       title: `${e.name} checked in late`, message: `${e.late_minutes} min after shift start${e.note ? ` - "${e.note}"` : ''}` });
   }
   if (isOwnerUser(user)) {
+    for (const p of props.values()) if (p.active && p.latitude == null && (await rulesOf(p)).require_location) out.push({ id: `no_location:${p.id}`, severity: 'warning', type: 'no_location', at: new Date(now).toISOString(), property_id: p.id, property_name: p.name, link: `#/properties/${p.id}`,
+      title: `Set the location of ${p.name}`, message: 'Nobody can check in or out there until you do. Open the hotel and select Edit hotel.' });
     for (const p of await db.prepare(`SELECT id, name FROM properties p WHERE owner_id=? AND active=1 AND NOT EXISTS (SELECT 1 FROM users u WHERE u.property_id=p.id AND u.role='manager' AND u.active=1)`).all(user.id)) {
       out.push({ id: `no_manager:${p.id}`, severity: 'warning', type: 'no_manager', at: new Date().toISOString(), property_id: p.id, property_name: p.name, link: '#/managers',
         title: `${p.name} has no manager`, message: 'Create a manager account under Managers so attendance can be recorded there' });
@@ -1913,6 +2058,16 @@ async function computeNotifications(user, pids) {
       property_id: b.pid, property_name: b.pname, timezone: b.timezone, link: '#/breaks',
       title: `${b.reason_type} break to review: ${b.name}`, message: `${b.note ? `"${b.note}" · ` : ''}mark it reviewed under Breaks` });
   }
+  // the manager's own shift: messages from the owner, and a reminder in the last hour before it starts
+  const me = board.find((r) => r.user_id === user.id);
+  if (me) {
+    for (const n of await db.prepare('SELECT * FROM staff_notifications WHERE staff_id=? AND read_at IS NULL ORDER BY id DESC LIMIT 50').all(me.id)) out.push(noteRow(n));
+    const w = shiftWindow(me, me.timezone, { early: 0, leave, lastInAt: me.in_at });
+    if (me.status === 'off' && w.next && w.next.start - now <= 3600000) out.push({ id: `my_shift:${instanceKey(w.next)}`, severity: 'info', type: 'shift_soon', at: new Date(now).toISOString(), link: '#/mytime',
+      title: 'Your shift starts soon', message: `${clockIn(w.next.start, me.timezone)}, in ${fmtMin(Math.ceil((w.next.start - now) / 60000))}` });
+  }
+  for (const p of props.values()) if (p.latitude == null && (await rulesOf(p)).require_location) out.push({ id: `no_location:${p.id}`, severity: 'warning', type: 'no_location', at: new Date(now).toISOString(), property_id: p.id, property_name: p.name, link: '#/settings',
+    title: 'The hotel\'s location is not set', message: 'Nobody can check in or out until the owner sets it under My Hotels' });
   // the owner's answer to the manager's own correction requests
   for (const c of await db.prepare("SELECT id, status, decided_at, decision_note FROM correction_requests WHERE requested_by=? AND status IN ('approved','rejected') AND decided_at>=?")
     .all(user.id, new Date(now - 3 * 864e5).toISOString())) {
@@ -2054,14 +2209,14 @@ async function managerStats(rows) {
   return out;
 }
 const managerRow = (r, st) => ({ staff_id: r.id, user_id: r.user_id, name: r.name, position: r.position, phone: r.phone, email: r.email,
-  property_id: r.property_id, property_name: r.property_name, timezone: r.timezone, shift_start: r.shift_start, shift_end: r.shift_end, work_days: r.work_days,
+  property_id: r.property_id, property_name: r.property_name, timezone: r.timezone, shift_start: r.shift_start, shift_end: r.shift_end, split_start: r.split_start, split_end: r.split_end, work_days: r.work_days,
   status: r.status, in_at: r.in_at, in_late: r.in_late, last_at: r.last_at, shift: r.shift, shift_done: r.shift_done, active: r.active,
   account_active: r.account_active, username: r.username, last_login: r.account_last_login, totp_enabled: !!r.account_2fa, ...st.get(r.id) });
 
 route('GET', '/api/owner/hotels/:id', OWNER, async ({ user, params }) => {
   const pid = Number(params.id);
   await assertProperty(user, pid);
-  const p = await db.prepare('SELECT id, name, type, address, city, phone, timezone, active, created_at FROM properties WHERE id=?').get(pid) || fail(404, 'Hotel not found');
+  const p = await db.prepare('SELECT id, name, type, address, city, phone, timezone, active, created_at, latitude, longitude, geo_radius FROM properties WHERE id=?').get(pid) || fail(404, 'Hotel not found');
   const board = await staffBoard([pid], false);
   const mgrRows = board.filter((r) => r.account_role === 'manager');
   const emp = board.filter((r) => r.account_role !== 'manager');
@@ -2314,6 +2469,8 @@ const AUDIT_CATEGORIES = {
 route('GET', '/api/audit', ['superadmin', 'owner', 'manager'], async ({ user, query }) => {
   const cat = AUDIT_CATEGORIES[query.get('category')];
   const au = auditScope(user);
+  // a manager also sees when someone on their team tried to check in or out away from the hotel
+  if (user.role === 'manager') { au.sql = `(${au.sql} OR (a.action='self.refused' AND a.property_id=?))`; au.args.push(user.property_id); }
   // each entry carries the hotel it happened at (SRS 5)
   return await db.prepare(`SELECT a.id, a.action, a.details, a.ip, a.at, a.property_id, p.name AS property_name, u.name AS user_name, u.username, u.role
     FROM audit a LEFT JOIN users u ON u.id=a.user_id LEFT JOIN properties p ON p.id=a.property_id
@@ -2604,7 +2761,7 @@ const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
-  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=(self)',
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cross-Origin-Resource-Policy': 'same-origin',
 };
