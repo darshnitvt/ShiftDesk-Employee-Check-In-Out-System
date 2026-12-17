@@ -124,7 +124,7 @@ svg { flex-shrink: 0; }
 .user-chip .role { font-size: 11.5px; color: var(--text-2); }
 
 .main { min-width: 0; display: flex; flex-direction: column; }
-.topbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 14px; padding: 14px 28px; background: color-mix(in srgb, var(--bg) 85%, transparent); backdrop-filter: blur(10px); border-bottom: 1px solid var(--border); }
+.topbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 14px; padding: 14px 28px; background: var(--bg); border-bottom: 1px solid var(--border); }
 .topbar h1 { font-size: 19px; font-weight: 700; }
 .topbar .crumb { font-size: 12.5px; color: var(--text-2); }
 .clock-chip { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); font-weight: 600; font-variant-numeric: tabular-nums; font-size: 13px; }
@@ -301,7 +301,7 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .prop-stats .v { font-weight: 700; font-size: 16px; }
 
 /* ---------- modal ---------- */
-.modal-backdrop { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 16px; background: rgba(6, 12, 18, .55); backdrop-filter: blur(3px); animation: fade .15s ease-out; }
+.modal-backdrop { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 16px; background: rgba(6, 12, 18, .6); animation: fade .15s ease-out; }
 .modal { width: 100%; max-width: 520px; max-height: calc(100vh - 32px); overflow: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow-lg); animation: pop .18s ease-out; }
 .modal.wide { max-width: 640px; }
 .modal-head { display: flex; align-items: flex-start; gap: 12px; padding: 20px 22px 6px; }
@@ -401,6 +401,7 @@ code { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-siz
   .layout { grid-template-columns: 1fr; }
   .sidebar { position: fixed; z-index: 60; left: 0; top: 0; width: min(290px, 86vw); height: 100dvh; transform: translateX(-100%); transition: transform .22s ease; box-shadow: var(--shadow-lg); padding-top: max(18px, env(safe-area-inset-top)); padding-bottom: max(18px, env(safe-area-inset-bottom)); }
   .sidebar.open { transform: none; }
+  .sidebar:not(.open) { box-shadow: none; }
   .scrim.open { display: block; position: fixed; inset: 0; z-index: 55; background: rgba(0, 0, 0, .45); }
   .btn.menu-btn { display: inline-flex; }
   .topbar { padding: 10px 16px; padding-top: max(10px, env(safe-area-inset-top)); gap: 10px; }
@@ -444,7 +445,7 @@ code { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-siz
 
 /* phones */
 @media (max-width: 640px) {
-  .bottom-nav { display: grid; grid-template-columns: repeat(5, 1fr); position: fixed; z-index: 50; left: 0; right: 0; bottom: 0; padding: 6px 6px max(6px, env(safe-area-inset-bottom)); background: color-mix(in srgb, var(--surface) 92%, transparent); backdrop-filter: blur(12px); border-top: 1px solid var(--border); }
+  .bottom-nav { display: grid; grid-template-columns: repeat(5, 1fr); position: fixed; z-index: 50; left: 0; right: 0; bottom: 0; padding: 6px 6px max(6px, env(safe-area-inset-bottom)); background: var(--surface); border-top: 1px solid var(--border); }
   .bottom-nav a, .bottom-nav button { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-height: 52px; border: 0; border-radius: 12px; background: none; color: var(--text-2); font-size: 11px; font-weight: 600; cursor: pointer; }
   .bottom-nav svg { width: 22px; height: 22px; }
   .bottom-nav a.active { color: var(--brand-ink); }
@@ -555,7 +556,7 @@ button, input, select, textarea, .chart-box svg text { font-family: var(--font);
    ===================================================================== */
 
 /* ---------- motion ---------- */
-.content.enter > * { animation: rise .28s ease-out both; }
+.content.enter > * { animation: rise .16s ease-out both; }
 .content.enter > *:nth-child(2) { animation-delay: .03s; }
 .content.enter > *:nth-child(3) { animation-delay: .06s; }
 .content.enter > *:nth-child(4) { animation-delay: .09s; }
@@ -808,7 +809,7 @@ a.cell-person:hover .n { color: var(--brand-ink); }
 .sec-list { list-style: none; margin: 18px 0 0; padding: 0; display: grid; gap: 10px; font-size: 13px; color: var(--text-2); }
 .sec-list li { display: flex; gap: 10px; align-items: flex-start; }
 .sec-list svg { width: 16px; height: 16px; color: var(--brand-ink); margin-top: 2px; }
-.save-bar { position: sticky; bottom: 16px; z-index: 10; display: flex; align-items: center; justify-content: flex-end; gap: 12px; margin-top: 16px; padding: 12px 16px; border-radius: 14px; background: color-mix(in srgb, var(--surface) 92%, transparent); backdrop-filter: blur(8px); border: 1px solid var(--border); box-shadow: var(--shadow); }
+.save-bar { position: sticky; bottom: 16px; z-index: 10; display: flex; align-items: center; justify-content: flex-end; gap: 12px; margin-top: 16px; padding: 12px 16px; border-radius: 14px; background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow); }
 
 
 /* ---------- responsive for v3 components ---------- */
@@ -1301,6 +1302,13 @@ img.avatar { object-fit: cover; background: var(--surface-2); padding: 0; }
 .task .t-title { font-weight: 600; overflow-wrap: anywhere; }
 .task.done .t-title { text-decoration: line-through; color: var(--text-2); }
 .task .t-text { margin: 2px 0 0; font-size: 13px; color: var(--text-2); white-space: pre-line; overflow-wrap: anywhere; }
+@media (max-width: 560px) {
+  /* the priority and due date go below the text instead of squeezing it */
+  .task { flex-wrap: wrap; }
+  .task > .grow { flex: 1 1 calc(100% - 36px); }
+  .task > .row-end { margin-left: 36px; }
+  .task > .row-end:empty { display: none; }
+}
 .pick-list { max-height: 220px; overflow-y: auto; border: 1px solid var(--border); border-radius: 12px; padding: 4px 12px; }
 .pick-list .check { padding: 7px 0; }
 /* the road continues below the artwork on desktop, and the copyright line stands on it */

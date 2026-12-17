@@ -29,9 +29,10 @@ export function poolConfig(url = process.env.DATABASE_URL, max) {
   const ssl = local || mode === 'disable' ? false : ca ? { ca, rejectUnauthorized: true } : { rejectUnauthorized: false };
   return {
     connectionString: u.toString(), ssl,
-    // a serverless function handles one request at a time: a small pool per instance keeps Supabase's connection count low
-    max: max ?? (Number(process.env.PG_POOL_MAX) || (IS_SERVERLESS ? 3 : 10)),
-    idleTimeoutMillis: 10_000, connectionTimeoutMillis: 15_000,
+    // a page runs several queries at the same time (see par); a small pool per instance still keeps Supabase's connection count low
+    max: max ?? (Number(process.env.PG_POOL_MAX) || (IS_SERVERLESS ? 6 : 10)),
+    // opening a connection takes several round trips, so idle ones are kept for the next page or the next 30-second refresh
+    idleTimeoutMillis: IS_SERVERLESS ? 20_000 : 120_000, connectionTimeoutMillis: 15_000, keepAlive: true,
   };
 }
 let pool = null;
@@ -72,8 +73,28 @@ export function toPostgres(sql) {
 }
 const param = (v) => (v === undefined || Number.isNaN(v) ? null : v === true ? 1 : v === false ? 0 : v);
 async function query(sql, args) {
-  const conn = txStore.getStore() || getPool();
-  return conn.query(toPostgres(sql), args.map(param));
+  const inTx = txStore.getStore();
+  const text = toPostgres(sql); const values = args.map(param);
+  const memo = inTx ? null : memoStore.getStore();
+  if (!memo) return (inTx || getPool()).query(text, values);
+  if (!/^\s*SELECT\b/i.test(text)) { memo.clear(); try { return await getPool().query(text, values); } finally { memo.clear(); } }
+  const k = `${text}\n${JSON.stringify(values)}`;
+  if (!memo.has(k)) memo.set(k, getPool().query(text, values));
+  const r = await memo.get(k);
+  return { ...r, rowCount: r.rowCount, rows: r.rows.map((row) => ({ ...row })) }; // own copies: callers add fields to their rows
+}
+// Reading a page often needs the same row in several places (the hotel, its owner, the staff board). Inside readOnce each
+// different SELECT is sent once, also when two parts ask at the same moment. Used for one GET request at a time, never across requests.
+const memoStore = new AsyncLocalStorage();
+export const readOnce = (fn) => memoStore.run(new Map(), fn);
+/**
+ * Runs independent reads at the same time instead of one after another: par([() => a(), () => b()]) gives [a, b].
+ * Every query is a round trip to the database, so this decides how fast a page is. In a transaction (one connection) they run in turn.
+ */
+export async function par(fns) {
+  if (!txStore.getStore()) return Promise.all(fns.map((f) => f()));
+  const out = []; for (const f of fns) out.push(await f());
+  return out;
 }
 /** Same shape as before: db.prepare(sql).get / .all / .run, now returning promises. */
 export const db = {
@@ -321,9 +342,9 @@ export async function syncUsername(userId) {
 
 /** Writes one audit entry. The hotel it belongs to is the one given, or else the hotel of the person who did it. */
 export async function audit(userId, action, details = '', ip = '', propertyId) {
-  const pid = propertyId !== undefined ? propertyId : userId ? (await db.prepare('SELECT property_id FROM users WHERE id=?').get(userId))?.property_id ?? null : null;
-  await db.prepare('INSERT INTO audit (user_id, action, details, ip, at, property_id) VALUES (?,?,?,?,?,?)')
-    .run(userId ?? null, action, String(details).slice(0, 500), ip, new Date().toISOString(), pid ?? null);
+  const own = propertyId === undefined;
+  await db.prepare(`INSERT INTO audit (user_id, action, details, ip, at, property_id) VALUES (?,?,?,?,?,${own ? '(SELECT property_id FROM users WHERE id=?)' : '?'})`)
+    .run(userId ?? null, action, String(details).slice(0, 500), ip, new Date().toISOString(), (own ? userId : propertyId) ?? null);
 }
 
 

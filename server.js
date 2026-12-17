@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { db, IS_PRODUCTION, IS_SERVERLESS, schemaReady, hashPassword, verifyPassword, DUMMY_HASH, getSettings, saveSettings, audit, tx, BREAK_REASONS, LEAVE_TYPES, PERMISSIONS,
+import { db, IS_PRODUCTION, IS_SERVERLESS, schemaReady, hashPassword, verifyPassword, DUMMY_HASH, getSettings, saveSettings, audit, tx, par, readOnce, BREAK_REASONS, LEAVE_TYPES, PERMISSIONS,
   syncUsername, createDefaultDepartments, getRules, saveRules, createOwnerSubscription, encryptSecret, decryptSecret,
   REVIEW_BREAKS, EMPLOYMENT_STATUSES, WORKING_STATUSES } from './src/db.js';
 import { makeBackup, listBackups, readBackup, deleteBackups, backupsToPrune, storageLabel, NAME_RE as BACKUP_NAME } from './src/backup.js';
@@ -81,7 +81,7 @@ const seesPay = () => false;
 /** Each owner sets the attendance rules and permissions for their own hotels; the platform settings are the defaults. */
 const ownerOfProperty = async (pid) => (await db.prepare('SELECT owner_id FROM properties WHERE id=?').get(pid))?.owner_id ?? null;
 const rulesForProperty = async (pid) => await getRules(await ownerOfProperty(pid));
-const rulesForUser = async (u) => (isAdminUser(u) ? await getSettings() : isOwnerUser(u) ? await getRules(u.id) : await rulesForProperty(u.property_id));
+const rulesForUser = async (u) => (isAdminUser(u) ? await getSettings() : isOwnerUser(u) ? await getRules(u.id) : u.hotel_owner_id !== undefined ? await getRules(u.hotel_owner_id) : await rulesForProperty(u.property_id));
 /** Permission check for managers and employees (set by their owner); super admins and owners can always do everything. */
 const can = async (u, perm) => multiProp(u) || !!(await rulesForUser(u)).permissions?.[u.role]?.[perm];
 const needPerm = async (u, perm, what) => { if (!await can(u, perm)) fail(403, `The owner has turned off ${what} for your role`); };
@@ -145,12 +145,13 @@ const instanceText = (x, tz) => `${dayText(x.date)}, ${clockIn(x.start, tz)} to 
 /** Adds .clock to staffBoard rows: what the screens need to show whether check-in is open. The same rules as recordPunch. */
 async function addClock(rows) {
   const places = new Map();
-  for (const pid of new Set(rows.map((r) => r.property_id))) {
-    const p = await db.prepare('SELECT owner_id, latitude, geo_radius FROM properties WHERE id=?').get(pid);
-    const st = await getRules(p.owner_id);
-    places.set(pid, { early: st.early_checkin_minutes, need_location: st.require_location, location_set: p.latitude != null, radius: p.geo_radius });
-  }
-  const leave = await leaveAround(rows.map((r) => r.id));
+  const pids = [...new Set(rows.map((r) => r.property_id))];
+  const [leave] = await par([() => leaveAround(rows.map((r) => r.id)), async () => {
+    for (const p of await db.prepare(`SELECT id, owner_id, latitude, geo_radius FROM properties WHERE id IN ${inList(pids)}`).all(...pids)) {
+      const st = await getRules(p.owner_id);
+      places.set(p.id, { early: st.early_checkin_minutes, need_location: st.require_location, location_set: p.latitude != null, radius: p.geo_radius });
+    }
+  }]);
   for (const r of rows) {
     const { early, ...place } = places.get(r.property_id);
     const w = shiftWindow(r, r.timezone, { early, leave, lastInAt: r.in_at });
@@ -162,19 +163,25 @@ async function addClock(rows) {
 }
 
 async function publicUser(u) {
-  const p = u.property_id ? await db.prepare('SELECT name, timezone, city, type FROM properties WHERE id=?').get(u.property_id) : null;
-  const s = await db.prepare('SELECT s.id, s.position, s.phone, (s.photo IS NOT NULL) AS has_photo, s.photo_at, d.name AS department FROM staff s LEFT JOIN departments d ON d.id=s.department_id WHERE s.user_id=?').get(u.id);
-  const fresh = await db.prepare('SELECT username FROM users WHERE id=?').get(u.id);
+  const [p, s, fresh, settings, rules, codes, must_setup_2fa] = await par([
+    () => (u.property_id ? db.prepare('SELECT p.name, p.timezone, p.city, p.type, o.name AS owner_name FROM properties p LEFT JOIN users o ON o.id=p.owner_id WHERE p.id=?').get(u.property_id) : null),
+    () => db.prepare('SELECT s.id, s.position, s.phone, (s.photo IS NOT NULL) AS has_photo, s.photo_at, d.name AS department FROM staff s LEFT JOIN departments d ON d.id=s.department_id WHERE s.user_id=?').get(u.id),
+    () => db.prepare('SELECT username FROM users WHERE id=?').get(u.id),
+    () => getSettings(),
+    () => (multiProp(u) ? null : rulesForUser(u)),
+    () => (u.totp_enabled ? db.prepare('SELECT COUNT(*) AS c FROM recovery_codes WHERE user_id=? AND used_at IS NULL').get(u.id) : null),
+    () => mustSetup2fa(u),
+  ]);
   return { id: u.id, name: u.name, username: fresh?.username ?? u.username, email: u.email, role: u.role, property_id: u.property_id,
-    property_name: p?.name ?? null, property_city: p?.city ?? null, property_type: p?.type ?? null, timezone: p?.timezone ?? (await getSettings()).timezone,
+    property_name: p?.name ?? null, property_city: p?.city ?? null, property_type: p?.type ?? null, timezone: p?.timezone ?? settings.timezone,
     staff_id: s?.id ?? null, position: s?.position ?? null, department: s?.department ?? null, phone: s ? s.phone : (u.phone || ''),
     has_photo: !!s?.has_photo, photo_at: s?.photo_at ?? null,
     company: u.company || '', address: u.address || '',
-    permissions: multiProp(u) ? null : (await rulesForUser(u)).permissions?.[u.role] ?? {},
-    owner_name: u.property_id ? (await db.prepare('SELECT o.name, o.company FROM properties p JOIN users o ON o.id=p.owner_id WHERE p.id=?').get(u.property_id))?.name ?? null : null,
+    permissions: rules ? rules.permissions?.[u.role] ?? {} : null,
+    owner_name: p?.owner_name ?? null,
     must_change_password: !!u.must_change_password, default_password: !!u.default_password,
-    two_factor: !!u.totp_enabled, two_factor_since: u.totp_enabled ? u.totp_enabled_at : null, must_setup_2fa: await mustSetup2fa(u),
-    recovery_codes_left: u.totp_enabled ? (await db.prepare('SELECT COUNT(*) AS c FROM recovery_codes WHERE user_id=? AND used_at IS NULL').get(u.id)).c : 0 };
+    two_factor: !!u.totp_enabled, two_factor_since: u.totp_enabled ? u.totp_enabled_at : null, must_setup_2fa,
+    recovery_codes_left: codes?.c ?? 0 };
 }
 /** The super admin can require 2-step verification for each kind of account. */
 async function mustSetup2fa(u) {
@@ -190,6 +197,7 @@ async function scopeIds(user) {
   return user.property_id ? [user.property_id] : [];
 }
 async function assertProperty(user, pid) {
+  if (!multiProp(user) && user.property_id === pid) return; // their own hotel: nothing to look up
   const p = await db.prepare('SELECT owner_id FROM properties WHERE id=?').get(pid);
   if (!p) fail(404, 'Property not found');
   if (isAdminUser(user)) return;
@@ -255,8 +263,8 @@ const pruneAttempts = (now = Date.now()) => db.prepare('DELETE FROM login_attemp
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 async function createSession(res, userId, req) {
   const token = crypto.randomBytes(32).toString('base64url');
-  await db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now());
-  const ttl = await sessionTtlMs(); const now = new Date().toISOString();
+  const [ttl] = await par([sessionTtlMs, () => db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now())]);
+  const now = new Date().toISOString();
   await db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at, created_at, ip, user_agent, last_seen) VALUES (?,?,?,?,?,?,?)')
     .run(sha256(token), userId, Date.now() + ttl, now, req ? clientIp(req) : '', String(req?.headers?.['user-agent'] || '').slice(0, 300), now);
   res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${ttl / 1000}${SECURE_COOKIE ? '; Secure' : ''}`);
@@ -266,12 +274,16 @@ async function readSession(req) {
   if (!m) return null;
   // accounts at a deactivated property, or at a property whose owner is disabled, are signed out as well.
   // An employee can only use the app while their staff record is active.
-  const u = await db.prepare(`SELECT u.*, s.token_hash, s.last_seen AS session_seen FROM sessions s JOIN users u ON u.id=s.user_id LEFT JOIN properties p ON p.id=u.property_id
+  const u = await db.prepare(`SELECT u.*, s.token_hash, s.last_seen AS session_seen, p.owner_id AS hotel_owner_id FROM sessions s JOIN users u ON u.id=s.user_id LEFT JOIN properties p ON p.id=u.property_id
     LEFT JOIN users o ON o.id=p.owner_id
     WHERE s.token_hash=? AND s.expires_at > ? AND u.active=1 AND (u.role<>'employee' OR EXISTS (SELECT 1 FROM staff st WHERE st.user_id=u.id AND st.active=1)) AND (u.property_id IS NULL OR (p.active=1 AND (p.owner_id IS NULL OR o.active=1)))`).get(sha256(m[1]), Date.now()) || null;
-  // "last active" for the session list, written at most once a minute
-  if (u && (!u.session_seen || Date.now() - Date.parse(u.session_seen) > 60000)) await db.prepare('UPDATE sessions SET last_seen=? WHERE token_hash=?').run(new Date().toISOString(), u.token_hash);
   return u;
+}
+
+/** "Last active" for the session list, written at most once a minute. */
+async function touchSession(u) {
+  if (u.session_seen && Date.now() - Date.parse(u.session_seen) <= 60000) return;
+  await db.prepare('UPDATE sessions SET last_seen=? WHERE token_hash=?').run(new Date().toISOString(), u.token_hash);
 }
 
 // ------------------------------------------------------------------ router
@@ -298,8 +310,7 @@ route('POST', '/api/auth/login', null, async ({ body, ip, res, req }) => {
   const password = typeof body.password === 'string' ? body.password.slice(0, 200) : '';
   if (!username || !password) fail(400, 'Username and password are required');
   const key = `${ip}|${username}`;
-  await checkLock(key);
-  const user = await db.prepare('SELECT * FROM users WHERE username=?').get(username);
+  const [, user] = await par([() => checkLock(key), () => db.prepare('SELECT * FROM users WHERE username=?').get(username)]);
   const ok = verifyPassword(password, user?.password_hash ?? DUMMY_HASH);
   if (!user || !ok || !user.active) {
     await registerFail(key);
@@ -330,11 +341,16 @@ route('POST', '/api/auth/login', null, async ({ body, ip, res, req }) => {
   return await finishLogin(res, user, ip, '', req);
 });
 
+/** Everything the page needs to start, in one answer: the person, the rules, their hotels and the fixed lists. */
+async function startData(user) {
+  const [u, settings, props] = await par([() => publicUser(user), () => rulesForUser(user), () => propertiesFor(user)]);
+  // nothing from the hotels until they have chosen their own password and set up the 2-step verification they need
+  return { user: u, settings, meta: META, props: u.must_change_password || u.must_setup_2fa ? [] : props };
+}
 async function finishLogin(res, user, ip, how, req) {
-  await createSession(res, user.id, req);
-  await db.prepare('UPDATE users SET last_login=? WHERE id=?').run(new Date().toISOString(), user.id);
-  await audit(user.id, 'auth.login', how, ip);
-  return { user: await publicUser(user), settings: await rulesForUser(user) };
+  const [data] = await par([() => startData(user), () => createSession(res, user.id, req),
+    () => db.prepare('UPDATE users SET last_login=? WHERE id=?').run(new Date().toISOString(), user.id), () => audit(user.id, 'auth.login', how, ip)]);
+  return data;
 }
 
 // ------------------------------------------------- 2-step verification (TOTP)
@@ -466,7 +482,7 @@ route('POST', '/api/auth/logout', ANY, async ({ user, res, ip }) => {
   return { ok: true };
 });
 
-route('GET', '/api/me', ANY, async ({ user }) => ({ user: await publicUser(user), settings: await rulesForUser(user) }));
+route('GET', '/api/me', ANY, async ({ user }) => await startData(user));
 
 // an employee's name is kept by their manager; their contact details are saved with PUT /api/me/details
 route('PUT', '/api/me', NOT_EMPLOYEE, async ({ user, body, ip }) => {
@@ -553,7 +569,7 @@ route('PUT', '/api/owner/settings', OWNER, async ({ user, body, ip }) => {
 });
 
 // ============================================================ PROPERTIES
-route('GET', '/api/properties', ANY, async ({ user }) => {
+async function propertiesFor(user) {
   const ids = await scopeIds(user);
   const rows = await db.prepare(`SELECT p.*,
       (SELECT COUNT(*) FROM staff s WHERE s.property_id=p.id AND s.active=1) AS staff_count,
@@ -566,7 +582,8 @@ route('GET', '/api/properties', ANY, async ({ user }) => {
   // an employee sees their hotel's name, address, front desk number and manager
   if (user.role === 'employee') return rows.map(({ id, name, type, address, city, phone, timezone, active, managers }) => ({ id, name, type, address, city, phone, timezone, active, managers }));
   return rows;
-});
+}
+route('GET', '/api/properties', ANY, async ({ user }) => await propertiesFor(user));
 /** A manager whose owner allows it (property_edit) keeps the hotel's front-desk phone and address up to date. */
 route('PUT', '/api/properties/:id/details', MANAGER, async ({ user, body, params, ip }) => {
   if (params.id !== user.property_id) fail(403, 'You can only edit your own hotel');
@@ -760,8 +777,12 @@ const ownerHotels = async (ownerId) => await db.prepare(`SELECT p.id, p.name, p.
   FROM properties p WHERE ${ownerId == null ? 'p.owner_id IS NOT NULL' : 'p.owner_id=?'} ORDER BY p.name`).all(...(ownerId == null ? [] : [ownerId]));
 /** An owner's subscription: plan price is per hotel per month, so the monthly amount is price x active hotels. */
 async function ownerSubscription(ownerId) {
-  const sub = await db.prepare(`SELECT s.*, pl.name AS plan_name, pl.price_monthly AS price_per_hotel, pl.max_staff FROM owner_subscriptions s JOIN plans pl ON pl.id=s.plan_id WHERE s.owner_id=?`).get(ownerId);
-  const hotels = (await db.prepare('SELECT COUNT(*) AS c FROM properties WHERE owner_id=? AND active=1').get(ownerId)).c;
+  // every owner's at once: pages that list all owners ask for each of them, and readOnce sends these two only once
+  const [subs, counts] = await par([
+    () => db.prepare('SELECT s.*, pl.name AS plan_name, pl.price_monthly AS price_per_hotel, pl.max_staff FROM owner_subscriptions s JOIN plans pl ON pl.id=s.plan_id').all(),
+    () => db.prepare('SELECT owner_id, COUNT(*) AS c FROM properties WHERE owner_id IS NOT NULL AND active=1 GROUP BY owner_id').all()]);
+  const sub = subs.find((x) => x.owner_id === ownerId);
+  const hotels = counts.find((x) => x.owner_id === ownerId)?.c ?? 0;
   if (!sub) return { status: null, hotels, monthly: 0 };
   return { ...sub, hotels, monthly: money(sub.price_per_hotel * hotels), billed: ['active', 'past_due'].includes(sub.status) };
 }
@@ -769,8 +790,7 @@ const invoiceRows = async (where, args) => (await db.prepare(`SELECT i.*, u.name
   WHERE ${where} ORDER BY i.issued_on DESC, i.id DESC LIMIT 500`).all(...args))
   .map((i) => ({ ...i, overdue: i.status === 'due' && i.due_on < new Date().toISOString().slice(0, 10) }));
 route('GET', '/api/owners', ADMIN, async () => {
-  const owners = await db.prepare(`SELECT ${OWNER_COLS} FROM users u WHERE u.role='owner' ORDER BY u.company, u.name`).all();
-  const hotels = await ownerHotels(null);
+  const [owners, hotels] = await par([() => db.prepare(`SELECT ${OWNER_COLS} FROM users u WHERE u.role='owner' ORDER BY u.company, u.name`).all(), () => ownerHotels(null)]);
   return await Promise.all(owners.map(async (o) => {
     const mine = hotels.filter((p) => p.owner_id === o.id);
     const sub = await ownerSubscription(o.id);
@@ -781,8 +801,9 @@ route('GET', '/api/owners', ADMIN, async () => {
 /** One owner: their details, their hotels, their subscription and invoices, and what they did recently. */
 route('GET', '/api/owners/:id', ADMIN, async ({ params }) => {
   const o = await db.prepare(`SELECT ${OWNER_COLS} FROM users u WHERE u.id=? AND u.role='owner'`).get(params.id) || fail(404, 'Owner not found');
-  return { owner: o, hotels: await ownerHotels(o.id), subscription: await ownerSubscription(o.id), invoices: (await invoiceRows('i.owner_id=?', [o.id])).slice(0, 12),
-    activity: await db.prepare(`SELECT action, details, at FROM audit WHERE user_id=? AND action NOT IN ('auth.logout','auth.password_ok_2fa_pending') ORDER BY id DESC LIMIT 10`).all(o.id) };
+  const [hotels, subscription, invoices, activity] = await par([() => ownerHotels(o.id), () => ownerSubscription(o.id), () => invoiceRows('i.owner_id=?', [o.id]),
+    () => db.prepare(`SELECT action, details, at FROM audit WHERE user_id=? AND action NOT IN ('auth.logout','auth.password_ok_2fa_pending') ORDER BY id DESC LIMIT 10`).all(o.id)]);
+  return { owner: o, hotels, subscription, invoices: invoices.slice(0, 12), activity };
 });
 async function ownerInput(body) {
   const v = {
@@ -867,22 +888,20 @@ const BOARD_JOINS = `LEFT JOIN users u ON u.id=s.user_id
  * same owner are added too (assigned_from = their home hotel). Someone checked in at another hotel shows busy_elsewhere.
  */
 async function staffBoard(pids, includeInactive, withAssigned = false) {
-  const rows = await db.prepare(`SELECT ${BOARD_COLS}
+  const [rows, extra] = await par([() => db.prepare(`SELECT ${BOARD_COLS}
     FROM staff s JOIN properties p ON p.id=s.property_id
     LEFT JOIN departments d ON d.id=s.department_id
     ${BOARD_JOINS}
     WHERE s.property_id IN ${inList(pids)} ${includeInactive ? '' : 'AND s.active=1'}
-    ORDER BY p.name, (u.role='manager') DESC NULLS LAST, s.name`).all(...pids);
-  if (withAssigned) {
-    const extra = await db.prepare(`SELECT ${BOARD_COLS.replace('s.property_id,', 'a.property_id, s.property_id AS home_property_id,').replace('s.position,', "COALESCE(NULLIF(a.position,''), s.position) AS position,")
+    ORDER BY p.name, (u.role='manager') DESC NULLS LAST, s.name`).all(...pids),
+  () => (withAssigned ? db.prepare(`SELECT ${BOARD_COLS.replace('s.property_id,', 'a.property_id, s.property_id AS home_property_id,').replace('s.position,', "COALESCE(NULLIF(a.position,''), s.position) AS position,")
         .replace('s.department_id,', 'a.department_id,').replace('p.name AS property_name, p.timezone', 'p.name AS property_name, p.timezone, hp.name AS assigned_from, a.id AS assignment_id')}
       FROM staff_assignments a JOIN staff s ON s.id=a.staff_id JOIN properties p ON p.id=a.property_id JOIN properties hp ON hp.id=s.property_id
       LEFT JOIN departments d ON d.id=a.department_id
       ${BOARD_JOINS}
       WHERE a.property_id IN ${inList(pids)} AND a.active=1 AND s.active=1 AND s.property_id NOT IN ${inList(pids)}
-      ORDER BY s.name`).all(...pids, ...pids);
-    rows.push(...extra);
-  }
+      ORDER BY s.name`).all(...pids, ...pids) : [])]);
+  rows.push(...extra);
   for (const r of rows) {
     r.status = statusOf(r.last_type); r.shift_done = shiftDone(r, r.in_at, r.status, r.timezone);
     r.has_photo = !!r.has_photo;
@@ -898,9 +917,9 @@ route('GET', '/api/staff', MGMT, async ({ user, query }) => {
   const pids = await propsFromQuery(user, query);
   // an owner sees who works at their hotels (name, role, department, hotel) - not each employee's details
   if (isOwnerUser(user)) {
-    const assigned = await db.prepare(`SELECT a.id, a.staff_id, a.property_id, a.position, p.name AS property_name, d.name AS department FROM staff_assignments a
-      JOIN properties p ON p.id=a.property_id LEFT JOIN departments d ON d.id=a.department_id WHERE a.active=1 AND a.property_id IN ${inList(pids)}`).all(...pids);
-    return (await staffBoard(pids, query.get('include_inactive') === '1')).filter((r) => r.account_role !== 'manager').map((r) => ({ id: r.id, name: r.name, position: r.position, department: r.department,
+    const [board, assigned] = await par([() => staffBoard(pids, query.get('include_inactive') === '1'), () => db.prepare(`SELECT a.id, a.staff_id, a.property_id, a.position, p.name AS property_name, d.name AS department FROM staff_assignments a
+      JOIN properties p ON p.id=a.property_id LEFT JOIN departments d ON d.id=a.department_id WHERE a.active=1 AND a.property_id IN ${inList(pids)}`).all(...pids)]);
+    return board.filter((r) => r.account_role !== 'manager').map((r) => ({ id: r.id, name: r.name, position: r.position, department: r.department,
       property_id: r.property_id, property_name: r.property_name, active: r.active, employment_status: r.employment_status, status: r.status,
       busy_elsewhere: r.busy_elsewhere || null, assignments: assigned.filter((a) => a.staff_id === r.id) }));
   }
@@ -928,11 +947,21 @@ async function staffProfile(user, s, daysParam) {
   const tz = s.timezone;
   const today = todayIn(tz);
   const from = addDays(today, -(days - 1));
-  const [live] = await addClock((await staffBoard([s.property_id], true, true)).filter((r) => r.id === s.id));
-  const evs = await db.prepare(`SELECT id, staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events
-    WHERE staff_id=? AND local_date>=? AND local_date<=? ORDER BY at, id`).all(s.id, from, addDays(today, 1));
+  const [[live], evs, leave, allProps, todayEvents, lifetime, upcomingLeave, assignments] = await par([
+    async () => await addClock((await staffBoard([s.property_id], true, true)).filter((r) => r.id === s.id)),
+    () => db.prepare(`SELECT id, staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events
+    WHERE staff_id=? AND local_date>=? AND local_date<=? ORDER BY at, id`).all(s.id, from, addDays(today, 1)),
+    () => leaveMap([s.id], from, today),
+    () => db.prepare('SELECT id, name FROM properties').all(),
+    () => db.prepare(`SELECT e.id, e.type, e.reason_type, e.note, e.at, e.late_minutes, u.name AS recorded_by_name,
+      (SELECT status FROM correction_requests c WHERE c.event_id=e.id ORDER BY c.id DESC LIMIT 1) AS correction_status
+    FROM events e LEFT JOIN users u ON u.id=e.recorded_by WHERE e.staff_id=? AND e.local_date=? ORDER BY e.at, e.id`).all(s.id, today),
+    () => db.prepare("SELECT MIN(local_date) AS first_shift, COUNT(*) AS shifts FROM events WHERE staff_id=? AND type='in'").get(s.id),
+    () => db.prepare(`SELECT id, type, start_date, end_date, status, reason FROM leave_requests WHERE staff_id=? AND end_date>=? AND status IN ('approved','pending') ORDER BY start_date`).all(s.id, today),
+    () => db.prepare(`SELECT a.id, a.property_id, a.position, p.name AS property_name, d.name AS department FROM staff_assignments a
+    JOIN properties p ON p.id=a.property_id LEFT JOIN departments d ON d.id=a.department_id WHERE a.staff_id=? AND a.active=1 ORDER BY p.name`).all(s.id),
+  ]);
   const shifts = buildShifts(evs).filter((x) => x.date >= from && x.date <= today);
-  const leave = await leaveMap([s.id], from, today);
 
   const byDay = new Map();
   for (const sh of shifts) byDay.set(sh.date, (byDay.get(sh.date) || 0) + sh.workedMs);
@@ -957,7 +986,7 @@ async function staffProfile(user, s, daysParam) {
     scheduledDays: chart.filter((c) => c.scheduled && c.date <= today).length,
   };
 
-  const propName = new Map((await db.prepare('SELECT id, name FROM properties').all()).map((p) => [p.id, p.name]));
+  const propName = new Map(allProps.map((p) => [p.id, p.name]));
   const history = [
     ...shifts.map((x) => ({ date: x.date, start: new Date(x.start).toISOString(), end: x.end ? new Date(x.end).toISOString() : null,
       open: x.open, stale: !!x.stale, workedMs: x.workedMs, breakMs: x.liveBreakMs ?? x.breakMs, breaks: x.breaks, late: x.late,
@@ -966,13 +995,6 @@ async function staffProfile(user, s, daysParam) {
     ...leaveDates.map((c) => ({ date: c.date, leave: c.leave })),
   ].sort((a, b) => (a.date === b.date ? (b.start || '').localeCompare(a.start || '') : b.date.localeCompare(a.date)));
 
-  const todayEvents = await db.prepare(`SELECT e.id, e.type, e.reason_type, e.note, e.at, e.late_minutes, u.name AS recorded_by_name,
-      (SELECT status FROM correction_requests c WHERE c.event_id=e.id ORDER BY c.id DESC LIMIT 1) AS correction_status
-    FROM events e LEFT JOIN users u ON u.id=e.recorded_by WHERE e.staff_id=? AND e.local_date=? ORDER BY e.at, e.id`).all(s.id, today);
-  const lifetime = await db.prepare("SELECT MIN(local_date) AS first_shift, COUNT(*) AS shifts FROM events WHERE staff_id=? AND type='in'").get(s.id);
-  const upcomingLeave = await db.prepare(`SELECT id, type, start_date, end_date, status, reason FROM leave_requests WHERE staff_id=? AND end_date>=? AND status IN ('approved','pending') ORDER BY start_date`).all(s.id, today);
-  const assignments = await db.prepare(`SELECT a.id, a.property_id, a.position, p.name AS property_name, d.name AS department FROM staff_assignments a
-    JOIN properties p ON p.id=a.property_id LEFT JOIN departments d ON d.id=a.department_id WHERE a.staff_id=? AND a.active=1 ORDER BY p.name`).all(s.id);
   const { photo, ...plain } = s;
   const profile = { ...plain, ...live, emergency_name: s.emergency_name, emergency_phone: s.emergency_phone, address: s.address, notes: s.notes, created_at: s.created_at,
     assigned: !!s.assigned, home_property_name: s.home_property_name || null };
@@ -1373,11 +1395,12 @@ route('GET', '/api/breaks', MANAGER, async ({ user, query }) => {
   const today = todayIn(p.timezone);
   const from = isDate(query.get('from') || '') ? query.get('from') : today;
   const to = isDate(query.get('to') || '') ? query.get('to') : today;
-  const evs = await db.prepare(`SELECT id, staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events
-    WHERE property_id IN ${inList(pids)} AND local_date>=? AND local_date<=? ORDER BY at, id`).all(...pids, addDays(from, -1), addDays(to, 1));
-  const names = new Map((await db.prepare(`SELECT id, name, position FROM staff WHERE id IN (SELECT DISTINCT staff_id FROM events WHERE property_id IN ${inList(pids)} AND local_date>=?)`).all(...pids, addDays(from, -1))).map((s) => [s.id, s]));
-  const reviews = new Map((await db.prepare(`SELECT r.event_id, r.reviewed_at, r.note, u.name AS reviewed_by_name FROM break_reviews r LEFT JOIN users u ON u.id=r.reviewed_by
-    WHERE r.event_id IN (SELECT id FROM events WHERE property_id IN ${inList(pids)} AND local_date>=?)`).all(...pids, addDays(from, -1))).map((r) => [r.event_id, r]));
+  const [evs, people, reviewed] = await par([() => db.prepare(`SELECT id, staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events
+    WHERE property_id IN ${inList(pids)} AND local_date>=? AND local_date<=? ORDER BY at, id`).all(...pids, addDays(from, -1), addDays(to, 1)),
+  () => db.prepare(`SELECT id, name, position FROM staff WHERE id IN (SELECT DISTINCT staff_id FROM events WHERE property_id IN ${inList(pids)} AND local_date>=?)`).all(...pids, addDays(from, -1)),
+  () => db.prepare(`SELECT r.event_id, r.reviewed_at, r.note, u.name AS reviewed_by_name FROM break_reviews r LEFT JOIN users u ON u.id=r.reviewed_by
+    WHERE r.event_id IN (SELECT id FROM events WHERE property_id IN ${inList(pids)} AND local_date>=?)`).all(...pids, addDays(from, -1))]);
+  const names = new Map(people.map((s) => [s.id, s])); const reviews = new Map(reviewed.map((r) => [r.event_id, r]));
   const rows = [];
   for (const sh of buildShifts(evs)) {
     for (const b of sh.breakList) {
@@ -1500,13 +1523,20 @@ const approvedLeaveOn = async (staffId, date) => { const l = (await leaveMap([st
 route('GET', '/api/me/today', EMPLOYEE, async ({ user }) => {
   const s = await ownStaff(user);
   const tz = s.timezone; const today = todayIn(tz); const now = Date.now();
-  const [live] = await addClock((await staffBoard([s.property_id], true)).filter((r) => r.id === s.id));
   const monday = addDays(today, -((weekdayOf(today) + 6) % 7));
-  const evs = await db.prepare('SELECT id, staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events WHERE staff_id=? AND local_date>=? ORDER BY at, id').all(s.id, addDays(monday, -1));
+  const [[live], leaveDays, docs, onLeaveToday, leave, places, tasks, evs] = await par([
+    async () => await addClock((await staffBoard([s.property_id], true)).filter((r) => r.id === s.id)),
+    () => leaveMap([s.id], today, addDays(today, 14)),
+    () => documentsOf(s.id),
+    () => approvedLeaveOn(s.id, today),
+    () => db.prepare("SELECT id, type, start_date, end_date, status FROM leave_requests WHERE staff_id=? AND end_date>=? AND status IN ('approved','pending') ORDER BY start_date LIMIT 4").all(s.id, today),
+    () => workplaces(s),
+    () => ownTasks(s, true),
+    () => db.prepare('SELECT id, staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events WHERE staff_id=? AND local_date>=? ORDER BY at, id').all(s.id, addDays(monday, -1)),
+  ]);
   const week = buildShifts(evs).filter((x) => x.date >= monday && x.date <= today);
   // an overnight shift that began yesterday is still "today" while it is open
   const since = live.status !== 'off' && live.in_at ? live.in_at : null;
-  const leaveDays = await leaveMap([s.id], today, addDays(today, 14));
   const worked = live.in_at ? shiftDateOf(s, Date.parse(live.in_at), tz) : null; // the shift they last checked in for
   let nextShift = null;
   for (let i = 0; i <= 14 && !nextShift; i++) {
@@ -1515,16 +1545,12 @@ route('GET', '/api/me/today', EMPLOYEE, async ({ user }) => {
     const inst = shiftInstances(s, d, tz).find((x) => x.end > now && `${d}#${x.part}` !== worked);
     if (inst) nextShift = { date: d, start: inst.part ? s.split_start : s.shift_start, end: inst.part ? s.split_end : s.shift_end };
   }
-  const docs = await documentsOf(s.id);
   const docCount = (st) => docs.documents.filter((d) => d.status === st).length;
   return {
     staff: stripPay(user, live), today, nextShift,
     events: evs.filter((e) => e.local_date === today || (since && e.at >= since)).map(({ id, type, reason_type, note, at, late_minutes }) => ({ id, type, reason_type, note, at, late_minutes })),
     weekHours: round1(week.reduce((a, x) => a + x.workedMs, 0) / 3600000), weekShifts: week.length,
-    worksToday: worksOn(s, today), onLeaveToday: await approvedLeaveOn(s.id, today),
-    leave: await db.prepare("SELECT id, type, start_date, end_date, status FROM leave_requests WHERE staff_id=? AND end_date>=? AND status IN ('approved','pending') ORDER BY start_date LIMIT 4").all(s.id, today),
-    workplaces: await workplaces(s),
-    tasks: await ownTasks(s, true),
+    worksToday: worksOn(s, today), onLeaveToday, leave, workplaces: places, tasks,
     documents: { missing: docs.missing.length, rejected: docCount('rejected'), pending: docCount('pending') },
   };
 });
@@ -1691,8 +1717,10 @@ route('POST', '/api/documents/:id/review', MANAGER, async ({ user, body, params,
 async function employeeAlerts(user, s) {
   const st = await rulesForUser(user); const now = Date.now(); const out = []; const tz = s.timezone; const today = todayIn(tz);
   const add = (id, severity, type, at, title, message, link = '#/dashboard') => out.push({ id, severity, type, at, title, message, link });
-  const last = await db.prepare('SELECT type, at, reason_type FROM events WHERE staff_id=? ORDER BY at DESC, id DESC LIMIT 1').get(s.id);
-  const lastIn = await db.prepare("SELECT at FROM events WHERE staff_id=? AND type='in' ORDER BY at DESC, id DESC LIMIT 1").get(s.id);
+  const [last, lastIn, onLeave, tasks, { documents, missing }] = await par([
+    () => db.prepare('SELECT type, at, reason_type FROM events WHERE staff_id=? ORDER BY at DESC, id DESC LIMIT 1').get(s.id),
+    () => db.prepare("SELECT at FROM events WHERE staff_id=? AND type='in' ORDER BY at DESC, id DESC LIMIT 1").get(s.id),
+    () => approvedLeaveOn(s.id, today), () => ownTasks(s, true), () => documentsOf(s.id)]);
   const status = statusOf(last?.type); const nowIso = new Date(now).toISOString();
   if (status === 'on_break') {
     const limit = st.break_limits[last.reason_type] ?? 15; const left = limit - (now - Date.parse(last.at)) / 60000;
@@ -1703,7 +1731,7 @@ async function employeeAlerts(user, s) {
     const over = (now - nearestInstance(s, Date.parse(lastIn.at), tz).end) / 60000;
     if (over > st.missing_checkout_minutes) add(`my_no_out:${lastIn.at}`, 'critical', 'missing_checkout', lastIn.at, "You haven't checked out", `Your shift ended ${fmtMin(over)} ago and you are still marked as working`);
   }
-  if (status === 'off' && worksOn(s, today) && !await approvedLeaveOn(s.id, today)) {
+  if (status === 'off' && worksOn(s, today) && !onLeave) {
     const worked = lastIn ? shiftDateOf(s, Date.parse(lastIn.at), tz) : null;
     for (const inst of shiftInstances(s, today, tz)) {
       if (`${today}#${inst.part}` === worked || now > inst.end) continue;
@@ -1712,9 +1740,8 @@ async function employeeAlerts(user, s) {
       else if (mins <= -st.grace_minutes) add(`my_no_in:${today}:${inst.part}`, 'warning', 'not_checked_in', new Date(inst.start).toISOString(), "You haven't checked in", `Your shift started at ${clockIn(inst.start, tz)}`);
     }
   }
-  const due = (await ownTasks(s, true)).filter((t) => t.due_date && t.due_date <= today);
+  const due = tasks.filter((t) => t.due_date && t.due_date <= today);
   for (const t of due) add(`my_task:${t.id}:${t.status}`, t.status === 'overdue' ? 'warning' : 'info', 'task', nowIso, t.status === 'overdue' ? `Overdue task: ${t.title}` : `Task due today: ${t.title}`, t.created_by_name ? `From ${t.created_by_name}` : '', '#/tasks');
-  const { documents, missing } = await documentsOf(s.id);
   if (missing.length) add(`my_docs:${missing.join(',')}`, 'warning', 'document', nowIso, `${missing.length} required document${missing.length > 1 ? 's' : ''} missing`, missing.map(documentLabel).join(', '), '#/documents');
   for (const d of documents.filter((x) => x.expires_on && x.expires_on <= addDays(today, 30))) {
     const gone = d.expires_on < today;
@@ -1727,13 +1754,14 @@ const noteRow = (n) => ({ id: `n:${n.id}`, severity: n.severity, type: n.type, a
 /** For the bell: alerts about now, and messages not read yet. */
 async function employeeNotifications(user) {
   const s = await ownStaff(user);
-  const unread = await db.prepare('SELECT * FROM staff_notifications WHERE staff_id=? AND read_at IS NULL ORDER BY id DESC LIMIT 50').all(s.id);
-  return [...await employeeAlerts(user, s), ...unread.map(noteRow)].sort((a, b) => SEVERITY[a.severity] - SEVERITY[b.severity] || String(b.at).localeCompare(String(a.at)));
+  const [alerts, unread] = await par([() => employeeAlerts(user, s), () => db.prepare('SELECT * FROM staff_notifications WHERE staff_id=? AND read_at IS NULL ORDER BY id DESC LIMIT 50').all(s.id)]);
+  return [...alerts, ...unread.map(noteRow)].sort((a, b) => SEVERITY[a.severity] - SEVERITY[b.severity] || String(b.at).localeCompare(String(a.at)));
 }
 /** For the Notifications page: the same alerts, and every message of the last months, read or not. */
 route('GET', '/api/me/notifications', EMPLOYEE, async ({ user }) => {
   const s = await ownStaff(user);
-  return { alerts: await employeeAlerts(user, s), messages: (await db.prepare('SELECT * FROM staff_notifications WHERE staff_id=? ORDER BY created_at DESC, id DESC LIMIT 100').all(s.id)).map(noteRow) };
+  const [alerts, messages] = await par([() => employeeAlerts(user, s), () => db.prepare('SELECT * FROM staff_notifications WHERE staff_id=? ORDER BY created_at DESC, id DESC LIMIT 100').all(s.id)]);
+  return { alerts, messages: messages.map(noteRow) };
 });
 /** Marks chosen messages (ids) as read, or all of them. */
 route('POST', '/api/me/notifications/read', [...MANAGER, 'employee'], async ({ user, body }) => {
@@ -1748,13 +1776,13 @@ route('POST', '/api/me/notifications/read', [...MANAGER, 'employee'], async ({ u
 // Owners read departments too (to place a shared employee at another of their hotels); managers change them.
 route('GET', '/api/departments', MGMT, async ({ user, query }) => {
   const pids = await propsFromQuery(user, query);
-  const desig = await db.prepare(`SELECT id, department_id, name FROM designations WHERE property_id IN ${inList(pids)} ORDER BY name`).all(...pids);
-  return (await db.prepare(`SELECT d.id, d.property_id, d.name, d.created_at, p.name AS property_name,
+  const [desig, deps] = await par([() => db.prepare(`SELECT id, department_id, name FROM designations WHERE property_id IN ${inList(pids)} ORDER BY name`).all(...pids),
+  () => db.prepare(`SELECT d.id, d.property_id, d.name, d.created_at, p.name AS property_name,
       (SELECT COUNT(*) FROM staff s WHERE s.department_id=d.id AND s.active=1) AS staff_count,
       (SELECT COUNT(*) FROM staff s WHERE s.department_id=d.id AND s.active=1
         AND (SELECT type FROM events WHERE staff_id=s.id ORDER BY at DESC, id DESC LIMIT 1) IN ('in','break_end','break_start')) AS working_now
-    FROM departments d JOIN properties p ON p.id=d.property_id WHERE d.property_id IN ${inList(pids)} ORDER BY p.name, d.name`).all(...pids))
-    .map((d) => ({ ...d, designations: desig.filter((x) => x.department_id === d.id).map(({ id, name }) => ({ id, name })) }));
+    FROM departments d JOIN properties p ON p.id=d.property_id WHERE d.property_id IN ${inList(pids)} ORDER BY p.name, d.name`).all(...pids)]);
+  return deps.map((d) => ({ ...d, designations: desig.filter((x) => x.department_id === d.id).map(({ id, name }) => ({ id, name })) }));
 });
 route('POST', '/api/departments', MANAGER, async ({ user, body, ip }) => {
   await needPerm(user, 'departments_manage', 'managing departments');
@@ -1822,20 +1850,23 @@ async function rosterFor(pids, weekParam, onlyStaffId) {
   const staff = await db.prepare(`SELECT s.id, s.name, s.position, s.shift_start, s.shift_end, s.split_start, s.split_end, s.work_days, s.hire_date, s.created_at, s.user_id, s.property_id,
       d.name AS department, d.id AS department_id, p.timezone FROM staff s JOIN properties p ON p.id=s.property_id LEFT JOIN departments d ON d.id=s.department_id
     WHERE s.property_id IN ${inList(pids)} AND s.active=1 ${onlyStaffId ? 'AND s.id=?' : ''} ORDER BY d.name IS NULL, d.name, s.name`).all(...pids, ...(onlyStaffId ? [onlyStaffId] : []));
-  const ids = staff.map((s) => s.id);
-  const leave = await leaveMap(ids, start, end);
+  const ids = staff.map((s) => s.id); const userIds = staff.map((s) => s.user_id).filter(Boolean);
+  const [leave, evs, managers] = await par([
+    () => leaveMap(ids, start, end),
+    () => (ids.length ? db.prepare(`SELECT staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events
+      WHERE staff_id IN ${inList(ids)} AND local_date>=? AND local_date<=? ORDER BY at, id`).all(...ids, start, addDays(end, 1)) : []),
+    () => (userIds.length ? db.prepare(`SELECT id FROM users WHERE role='manager' AND id IN ${inList(userIds)}`).all(...userIds) : []),
+  ]);
   const worked = new Map();
   if (ids.length) {
-    for (const sh of buildShifts(await db.prepare(`SELECT staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events
-      WHERE staff_id IN ${inList(ids)} AND local_date>=? AND local_date<=? ORDER BY at, id`).all(...ids, start, addDays(end, 1))).filter((x) => x.date >= start && x.date <= end)) {
+    for (const sh of buildShifts(evs).filter((x) => x.date >= start && x.date <= end)) {
       const k = `${sh.staff_id}|${sh.date}`;
       const w = worked.get(k) || { ms: 0, late: 0 };
       w.ms += sh.workedMs; w.late = Math.max(w.late, sh.late);
       worked.set(k, w);
     }
   }
-  const userIds = staff.map((s) => s.user_id).filter(Boolean);
-  const managerIds = new Set(userIds.length ? (await db.prepare(`SELECT id FROM users WHERE role='manager' AND id IN ${inList(userIds)}`).all(...userIds)).map((u) => u.id) : []);
+  const managerIds = new Set(managers.map((u) => u.id));
   const rows = staff.map((s) => ({
     id: s.id, name: s.name, position: s.position, department: s.department, department_id: s.department_id, is_manager: managerIds.has(s.user_id),
     shift_start: s.shift_start, shift_end: s.shift_end, split_start: s.split_start, split_end: s.split_end, work_days: s.work_days,
@@ -2012,9 +2043,10 @@ async function todayRoster(p, rows) {
 
 async function hoursChart(props, days = 7) {
   const chart = Array.from({ length: days }, () => ({ hours: 0 }));
-  for (const p of props) {
+  const all = await par(props.map((p) => () => { const today = todayIn(p.timezone); return shiftsFor([p.id], addDays(today, -(days - 1)), today); }));
+  for (const [i, p] of props.entries()) {
     const today = todayIn(p.timezone); const from = addDays(today, -(days - 1));
-    for (const s of await shiftsFor([p.id], from, today)) {
+    for (const s of all[i]) {
       const idx = Math.round((Date.parse(s.date) - Date.parse(from)) / 86400000);
       if (chart[idx]) chart[idx].hours += s.workedMs / 3600000;
     }
@@ -2037,39 +2069,65 @@ async function recentEvents(pids, limit = 12) {
  */
 async function announcementsFor(user, includeInactive = false) {
   const base = `SELECT a.*, u.name AS author, u.company AS author_company FROM announcements a LEFT JOIN users u ON u.id=a.created_by`;
-  const hotel = new Map((await db.prepare('SELECT id, name FROM properties').all()).map((p) => [p.id, p.name]));
-  const ownerName = new Map((await db.prepare("SELECT id, name, company FROM users WHERE role='owner'").all()).map((o) => [o.id, `${o.name} (${o.company})`]));
+  const read = (where, ...args) => () => db.prepare(`${base} WHERE ${where} ORDER BY a.id DESC`).all(...args);
+  const active = includeInactive ? '' : 'AND a.active=1';
+  const [hotels, owners, received, sent] = await par([
+    () => db.prepare('SELECT id, name FROM properties').all(),
+    () => db.prepare("SELECT id, name, company FROM users WHERE role='owner'").all(),
+    isOwnerUser(user) ? read("a.audience='owners' AND a.active=1 AND (a.targets='' OR (','||a.targets||',') LIKE ?)", `%,${user.id},%`)
+      : user.role === 'manager' ? read("a.audience='managers' AND a.active=1 AND (','||a.targets||',') LIKE ?", `%,${Number(user.property_id)},%`) : () => [],
+    isAdminUser(user) ? read(`a.audience='owners' ${active}`) : isOwnerUser(user) ? read(`a.audience='managers' AND a.created_by=? ${active}`, user.id) : () => [],
+  ]);
+  const hotel = new Map(hotels.map((p) => [p.id, p.name]));
+  const ownerName = new Map(owners.map((o) => [o.id, `${o.name} (${o.company})`]));
   const shape = (a, direction) => {
     const ids = a.targets ? a.targets.split(',').map(Number).filter(Boolean) : [];
     const names = ids.map((i) => (a.audience === 'owners' ? ownerName : hotel).get(i)).filter(Boolean);
     return { ...a, direction, target_ids: ids, target_names: names, to_label: a.audience === 'owners' ? (names.length ? names.join(', ') : 'All owners') : names.join(', ') };
   };
-  if (isAdminUser(user)) {
-    return (await db.prepare(`${base} WHERE a.audience='owners' ${includeInactive ? '' : 'AND a.active=1'} ORDER BY a.id DESC`).all()).map((a) => shape(a, 'out'));
-  }
-  if (isOwnerUser(user)) {
-    const inbox = (await db.prepare(`${base} WHERE a.audience='owners' AND a.active=1 AND (a.targets='' OR (','||a.targets||',') LIKE ?) ORDER BY a.id DESC`).all(`%,${user.id},%`)).map((a) => shape(a, 'in'));
-    const sent = (await db.prepare(`${base} WHERE a.audience='managers' AND a.created_by=? ${includeInactive ? '' : 'AND a.active=1'} ORDER BY a.id DESC`).all(user.id)).map((a) => shape(a, 'out'));
-    return [...inbox, ...sent];
-  }
-  if (user.role === 'manager') {
-    return (await db.prepare(`${base} WHERE a.audience='managers' AND a.active=1 AND (','||a.targets||',') LIKE ? ORDER BY a.id DESC`).all(`%,${Number(user.property_id)},%`)).map((a) => shape(a, 'in'));
-  }
-  return [];
+  return [...received.map((a) => shape(a, 'in')), ...sent.map((a) => shape(a, 'out'))];
 }
 
 // ---------------------------------------------------------- notifications
 const SEVERITY = { critical: 0, warning: 1, info: 2 };
 async function computeNotifications(user, pids) {
   const now = Date.now(); const out = [];
-  const props = new Map((await db.prepare(`SELECT id, name, timezone, owner_id, active, latitude FROM properties WHERE id IN ${inList(pids)}`).all(...pids)).map((p) => [p.id, p]));
   const rules = new Map(); const rulesOf = async (p) => { if (!rules.has(p.owner_id)) rules.set(p.owner_id, await getRules(p.owner_id)); return rules.get(p.owner_id); };
   // an owner hears about their managers (late, not in, no check-out); a manager about everyone at their hotel
   const owner = isOwnerUser(user);
   // someone working at another hotel right now is that hotel's to watch
-  const board = (await staffBoard(pids, false, !owner)).filter((r) => (!owner || r.account_role === 'manager') && !r.busy_elsewhere);
   const utcToday = new Date().toISOString().slice(0, 10);
-  const leave = await leaveMap(board.map((r) => r.id), addDays(utcToday, -2), addDays(utcToday, 1)); // covers yesterday and today in every time zone
+  const none = () => []; const forOwner = (f) => (owner ? f : none); const forManager = (f) => (owner ? none : f);
+  // everything below is read at the same time
+  const [propRows, { board, leave }, lateRows, announced, noManager, requests, toReview, taskRows, answered, docRows, pendingLeave] = await par([
+    () => db.prepare(`SELECT id, name, timezone, owner_id, active, latitude FROM properties WHERE id IN ${inList(pids)}`).all(...pids),
+    async () => {
+      const rows = (await staffBoard(pids, false, !owner)).filter((r) => (!owner || r.account_role === 'manager') && !r.busy_elsewhere);
+      return { board: rows, leave: await leaveMap(rows.map((r) => r.id), addDays(utcToday, -2), addDays(utcToday, 1)) }; // covers yesterday and today in every time zone
+    },
+    () => db.prepare(`SELECT e.id, e.at, e.late_minutes, e.note, e.local_date, e.property_id, s.id AS sid, s.name FROM events e JOIN staff s ON s.id=e.staff_id
+      WHERE e.property_id IN ${inList(pids)} AND e.type='in' AND e.local_date>=? AND e.late_minutes>0 ${owner ? "AND s.user_id IN (SELECT id FROM users WHERE role='manager')" : ''} ORDER BY e.id`).all(...pids, addDays(utcToday, -1)),
+    () => announcementsFor(user),
+    forOwner(() => db.prepare(`SELECT id, name FROM properties p WHERE owner_id=? AND active=1 AND NOT EXISTS (SELECT 1 FROM users u WHERE u.property_id=p.id AND u.role='manager' AND u.active=1)`).all(user.id)),
+    forOwner(() => db.prepare(`SELECT c.id, c.created_at, c.reason, s.name, p.id AS pid, p.name AS pname FROM correction_requests c JOIN staff s ON s.id=c.staff_id
+        JOIN properties p ON p.id=c.property_id WHERE c.status='pending' AND p.owner_id=?`).all(user.id)),
+    // emergency and medical breaks from the last week that the manager has not reviewed yet
+    forManager(() => db.prepare(`SELECT e.id, e.reason_type, e.note, e.at, s.id AS sid, s.name, p.id AS pid, p.name AS pname, p.timezone FROM events e
+      JOIN staff s ON s.id=e.staff_id JOIN properties p ON p.id=e.property_id
+      WHERE e.type='break_start' AND e.reason_type IN ${inList(REVIEW_BREAKS)} AND e.property_id IN ${inList(pids)} AND e.at>=?
+      AND NOT EXISTS (SELECT 1 FROM break_reviews r WHERE r.event_id=e.id)`).all(...REVIEW_BREAKS, ...pids, new Date(now - 7 * 864e5).toISOString())),
+    // tasks that are late, and the ones finished in the last day
+    forManager(() => db.prepare(`SELECT t.id, t.title, t.due_date, t.done_at, t.done_note, t.created_at, s.name, p.timezone FROM staff_tasks t JOIN staff s ON s.id=t.staff_id JOIN properties p ON p.id=t.property_id
+      WHERE t.property_id IN ${inList(pids)} AND s.active=1 AND ((t.done_at IS NULL AND t.due_date IS NOT NULL) OR t.done_at>=?)`).all(...pids, new Date(now - 864e5).toISOString())),
+    // the owner's answer to the manager's own correction requests
+    forManager(() => db.prepare("SELECT id, status, decided_at, decision_note FROM correction_requests WHERE requested_by=? AND status IN ('approved','rejected') AND decided_at>=?")
+      .all(user.id, new Date(now - 3 * 864e5).toISOString())),
+    forManager(() => db.prepare(`SELECT s.id, s.name, p.id AS pid, p.name AS pname, COUNT(*) AS c, MAX(d.created_at) AS at FROM staff_documents d JOIN staff s ON s.id=d.staff_id
+      JOIN properties p ON p.id=s.property_id WHERE d.status='pending' AND s.active=1 AND s.property_id IN ${inList(pids)} GROUP BY s.id, s.name, p.id, p.name`).all(...pids)),
+    forManager(() => db.prepare(`SELECT l.property_id, p.name, COUNT(*) AS c, MAX(l.created_at) AS at FROM leave_requests l JOIN properties p ON p.id=l.property_id
+    WHERE l.status='pending' AND l.property_id IN ${inList(pids)} GROUP BY l.property_id, p.name`).all(...pids)),
+  ]);
+  const props = new Map(propRows.map((p) => [p.id, p]));
   for (const s of board) {
     const p = props.get(s.property_id); const tz = p.timezone; const st = await rulesOf(p);
     const base = { staff_id: s.id, staff_name: s.name, property_id: p.id, property_name: p.name, timezone: tz };
@@ -2109,8 +2167,8 @@ async function computeNotifications(user, pids) {
     }
   }
   for (const p of props.values()) {
-    const rows = await db.prepare(`SELECT e.id, e.at, e.late_minutes, e.note, s.id AS sid, s.name FROM events e JOIN staff s ON s.id=e.staff_id
-      WHERE e.property_id=? AND e.type='in' AND e.local_date=? AND e.late_minutes>0 ${owner ? "AND s.user_id IN (SELECT id FROM users WHERE role='manager')" : ''}`).all(p.id, todayIn(p.timezone));
+    const today = todayIn(p.timezone);
+    const rows = lateRows.filter((e) => e.property_id === p.id && e.local_date === today);
     for (const e of rows) out.push({ id: `late:${e.id}`, severity: 'info', type: 'late', at: e.at, staff_id: e.sid, staff_name: e.name,
       property_id: p.id, property_name: p.name, timezone: p.timezone,
       title: `${e.name} checked in late`, message: `${e.late_minutes} min after shift start${e.note ? ` - "${e.note}"` : ''}` });
@@ -2118,35 +2176,28 @@ async function computeNotifications(user, pids) {
   if (isOwnerUser(user)) {
     for (const p of props.values()) if (p.active && p.latitude == null && (await rulesOf(p)).require_location) out.push({ id: `no_location:${p.id}`, severity: 'warning', type: 'no_location', at: new Date(now).toISOString(), property_id: p.id, property_name: p.name, link: `#/properties/${p.id}`,
       title: `Set the location of ${p.name}`, message: 'Nobody can check in or out there until you do. Open the hotel and select Edit hotel.' });
-    for (const p of await db.prepare(`SELECT id, name FROM properties p WHERE owner_id=? AND active=1 AND NOT EXISTS (SELECT 1 FROM users u WHERE u.property_id=p.id AND u.role='manager' AND u.active=1)`).all(user.id)) {
+    for (const p of noManager) {
       out.push({ id: `no_manager:${p.id}`, severity: 'warning', type: 'no_manager', at: new Date().toISOString(), property_id: p.id, property_name: p.name, link: '#/managers',
         title: `${p.name} has no manager`, message: 'Create a manager account under Managers so attendance can be recorded there' });
     }
-    for (const a of (await announcementsFor(user)).filter((x) => x.direction === 'in')) out.push({ id: `ann:${a.id}`, severity: a.priority === 'high' ? 'warning' : 'info', type: 'announcement',
+    for (const a of announced.filter((x) => x.direction === 'in')) out.push({ id: `ann:${a.id}`, severity: a.priority === 'high' ? 'warning' : 'info', type: 'announcement',
       at: a.created_at, title: a.title, message: a.body, author: a.author, link: '#/announcements' });
     // a manager asked to fix their own attendance
-    for (const c of await db.prepare(`SELECT c.id, c.created_at, c.reason, s.name, p.id AS pid, p.name AS pname FROM correction_requests c JOIN staff s ON s.id=c.staff_id
-        JOIN properties p ON p.id=c.property_id WHERE c.status='pending' AND p.owner_id=?`).all(user.id)) {
+    for (const c of requests) {
       out.push({ id: `corr_req:${c.id}`, severity: 'warning', type: 'correction_request', at: c.created_at, property_id: c.pid, property_name: c.pname, link: '#/logs',
         title: `${c.name} asks you to correct their attendance`, message: `"${c.reason}" · approve or reject under Manager attendance` });
     }
     return out.sort((a, b) => SEVERITY[a.severity] - SEVERITY[b.severity] || String(b.at).localeCompare(String(a.at)));
   } else {
-    for (const a of await announcementsFor(user)) out.push({ id: `ann:${a.id}`, severity: a.priority === 'high' ? 'warning' : 'info', type: 'announcement',
+    for (const a of announced) out.push({ id: `ann:${a.id}`, severity: a.priority === 'high' ? 'warning' : 'info', type: 'announcement',
       at: a.created_at, title: a.title, message: a.body, author: a.author });
   }
-  // emergency and medical breaks from the last week that the manager has not reviewed yet
-  for (const b of await db.prepare(`SELECT e.id, e.reason_type, e.note, e.at, s.id AS sid, s.name, p.id AS pid, p.name AS pname, p.timezone FROM events e
-      JOIN staff s ON s.id=e.staff_id JOIN properties p ON p.id=e.property_id
-      WHERE e.type='break_start' AND e.reason_type IN ${inList(REVIEW_BREAKS)} AND e.property_id IN ${inList(pids)} AND e.at>=?
-      AND NOT EXISTS (SELECT 1 FROM break_reviews r WHERE r.event_id=e.id)`).all(...REVIEW_BREAKS, ...pids, new Date(now - 7 * 864e5).toISOString())) {
+  for (const b of toReview) {
     out.push({ id: `break_review:${b.id}`, severity: 'warning', type: 'break_review', at: b.at, staff_id: b.sid, staff_name: b.name,
       property_id: b.pid, property_name: b.pname, timezone: b.timezone, link: '#/breaks',
       title: `${b.reason_type} break to review: ${b.name}`, message: `${b.note ? `"${b.note}" · ` : ''}mark it reviewed under Breaks` });
   }
-  // tasks that are late, and the ones finished in the last day
-  for (const t of await db.prepare(`SELECT t.id, t.title, t.due_date, t.done_at, t.done_note, t.created_at, s.name, p.timezone FROM staff_tasks t JOIN staff s ON s.id=t.staff_id JOIN properties p ON p.id=t.property_id
-      WHERE t.property_id IN ${inList(pids)} AND s.active=1 AND ((t.done_at IS NULL AND t.due_date IS NOT NULL) OR t.done_at>=?)`).all(...pids, new Date(now - 864e5).toISOString())) {
+  for (const t of taskRows) {
     if (t.done_at) out.push({ id: `task_done:${t.id}:${t.done_at}`, severity: 'info', type: 'task', at: t.done_at, link: '#/tasks', title: `${t.name} finished a task`, message: `${t.title}${t.done_note ? ` - "${t.done_note}"` : ''}` });
     else if (t.due_date < todayIn(t.timezone)) out.push({ id: `task_late:${t.id}:${t.due_date}`, severity: 'warning', type: 'task', at: new Date(now).toISOString(), link: '#/tasks', title: `Task overdue: ${t.title}`, message: `${t.name}, due ${dayText(t.due_date)}` });
   }
@@ -2160,19 +2211,14 @@ async function computeNotifications(user, pids) {
   }
   for (const p of props.values()) if (p.latitude == null && (await rulesOf(p)).require_location) out.push({ id: `no_location:${p.id}`, severity: 'warning', type: 'no_location', at: new Date(now).toISOString(), property_id: p.id, property_name: p.name, link: '#/settings',
     title: 'The hotel\'s location is not set', message: 'Nobody can check in or out until the owner sets it under My Hotels' });
-  // the owner's answer to the manager's own correction requests
-  for (const c of await db.prepare("SELECT id, status, decided_at, decision_note FROM correction_requests WHERE requested_by=? AND status IN ('approved','rejected') AND decided_at>=?")
-    .all(user.id, new Date(now - 3 * 864e5).toISOString())) {
+  for (const c of answered) {
     out.push({ id: `corr_done:${c.id}`, severity: c.status === 'rejected' ? 'warning' : 'info', type: 'correction_request', at: c.decided_at, link: '#/mytime',
       title: `Your owner ${c.status} your correction request`, message: c.decision_note ? `"${c.decision_note}"` : (c.status === 'approved' ? 'Your attendance entry was updated' : '') });
   }
-  for (const r of await db.prepare(`SELECT s.id, s.name, p.id AS pid, p.name AS pname, COUNT(*) AS c, MAX(d.created_at) AS at FROM staff_documents d JOIN staff s ON s.id=d.staff_id
-      JOIN properties p ON p.id=s.property_id WHERE d.status='pending' AND s.active=1 AND s.property_id IN ${inList(pids)} GROUP BY s.id, s.name, p.id, p.name`).all(...pids)) {
+  for (const r of docRows) {
     out.push({ id: `docs:${r.id}:${r.at}`, severity: 'info', type: 'document', at: r.at, staff_id: r.id, staff_name: r.name, property_id: r.pid, property_name: r.pname,
       title: `${r.c} document${r.c > 1 ? 's' : ''} from ${r.name} to check`, message: 'Approve or reject them on their staff page' });
   }
-  const pendingLeave = await db.prepare(`SELECT l.property_id, p.name, COUNT(*) AS c, MAX(l.created_at) AS at FROM leave_requests l JOIN properties p ON p.id=l.property_id
-    WHERE l.status='pending' AND l.property_id IN ${inList(pids)} GROUP BY l.property_id, p.name`).all(...pids);
   for (const l of pendingLeave) out.push({ id: `leave_req:${l.property_id}:${l.c}:${l.at}`, severity: 'info', type: 'leave_request', at: l.at, property_id: l.property_id, property_name: l.name,
     link: '#/leave', title: `${l.c} leave application${l.c > 1 ? 's' : ''} waiting`, message: multiProp(user) ? `At ${l.name}` : 'Approve or reject them under Leave' });
   return out.sort((a, b) => SEVERITY[a.severity] - SEVERITY[b.severity] || String(b.at).localeCompare(String(a.at)));
@@ -2181,19 +2227,24 @@ async function computeNotifications(user, pids) {
 /** The super admin hears about the platform: owners, hotels without an owner and account security - nothing from inside a hotel. */
 async function platformNotifications(user) {
   const now = new Date().toISOString(); const out = [];
-  for (const o of await db.prepare("SELECT id, name, company FROM users WHERE role='owner' AND active=1 AND default_password=1").all()) {
+  const [initial, empty, due, none] = await par([
+    () => db.prepare("SELECT id, name, company FROM users WHERE role='owner' AND active=1 AND default_password=1").all(),
+    () => db.prepare("SELECT id, name, company FROM users u WHERE role='owner' AND active=1 AND NOT EXISTS (SELECT 1 FROM properties p WHERE p.owner_id=u.id)").all(),
+    () => invoiceRows("i.status='due'", []),
+    () => db.prepare('SELECT COUNT(*) AS c FROM properties WHERE owner_id IS NULL').get()]);
+  for (const o of initial) {
     out.push({ id: `owner_pw:${o.id}`, severity: 'warning', type: 'security', at: now, link: `#/owners/${o.id}`,
       title: `${o.name} still uses the initial password`, message: `${o.company} - reset their password so only they can sign in` });
   }
-  for (const o of await db.prepare("SELECT id, name, company FROM users u WHERE role='owner' AND active=1 AND NOT EXISTS (SELECT 1 FROM properties p WHERE p.owner_id=u.id)").all()) {
+  for (const o of empty) {
     out.push({ id: `owner_empty:${o.id}`, severity: 'info', type: 'no_manager', at: now, link: `#/owners/${o.id}`,
       title: `${o.name} has no hotels yet`, message: `Add a hotel for ${o.company}, or the owner can register one after signing in` });
   }
-  for (const i of (await invoiceRows("i.status='due'", [])).filter((x) => x.overdue)) {
+  for (const i of due.filter((x) => x.overdue)) {
     out.push({ id: `overdue:${i.id}`, severity: 'warning', type: 'billing', at: i.due_on, link: '#/billing',
       title: `${i.owner_name} has an overdue invoice`, message: `${i.number} for $${i.amount} was due ${i.due_on} (${i.company})` });
   }
-  const unowned = (await db.prepare('SELECT COUNT(*) AS c FROM properties WHERE owner_id IS NULL').get()).c;
+  const unowned = none.c;
   if (unowned) out.push({ id: `unowned:${unowned}`, severity: 'warning', type: 'no_manager', at: now, link: '#/owners',
     title: `${unowned} hotel${unowned > 1 ? 's have' : ' has'} no owner`, message: 'Open an owner and tick their hotels so someone looks after them' });
   if (!user.totp_enabled) out.push({ id: 'security:my_2fa', severity: 'info', type: 'security', at: now, link: '#/profile',
@@ -2207,10 +2258,20 @@ route('GET', '/api/dashboard', MANAGER, async ({ user, query }) => {
   const pids = await propsFromQuery(user, query);
   if (pids.length !== 1) fail(400, 'Choose a property');
   const p = await db.prepare('SELECT id, name, type, city, address, phone, timezone FROM properties WHERE id=?').get(pids[0]);
-  const board = await staffBoard(pids, false, true);
-  const roster = await todayRoster(p, board.filter((r) => !r.busy_elsewhere));
-  const shiftsToday = await shiftsFor(pids, roster.today, roster.today);
-  const lateToday = (await db.prepare("SELECT COUNT(*) AS c FROM events WHERE property_id=? AND type='in' AND local_date=? AND late_minutes>0").get(p.id, roster.today)).c;
+  const today = todayIn(p.timezone);
+  const [{ board, roster }, shiftsToday, { c: lateToday }, chart, recent, announcements, breaksToReview, leaveWaiting, onLeaveToday] = await par([
+    async () => { const rows = await staffBoard(pids, false, true); return { board: rows, roster: await todayRoster(p, rows.filter((r) => !r.busy_elsewhere)) }; },
+    () => shiftsFor(pids, today, today),
+    () => db.prepare("SELECT COUNT(*) AS c FROM events WHERE property_id=? AND type='in' AND local_date=? AND late_minutes>0").get(p.id, today),
+    () => hoursChart([p]),
+    () => recentEvents(pids, 10),
+    () => (multiProp(user) ? [] : announcementsFor(user)),
+    () => db.prepare(`SELECT COUNT(*) AS c FROM events e WHERE e.property_id=? AND e.type='break_start' AND e.reason_type IN ${inList(REVIEW_BREAKS)} AND e.at>=?
+        AND NOT EXISTS (SELECT 1 FROM break_reviews r WHERE r.event_id=e.id)`).get(p.id, ...REVIEW_BREAKS, new Date(Date.now() - 7 * 864e5).toISOString()),
+    () => db.prepare("SELECT COUNT(*) AS c FROM leave_requests WHERE property_id=? AND status='pending'").get(p.id),
+    () => db.prepare(`SELECT s.id, s.name, s.position, l.type, l.end_date FROM leave_requests l JOIN staff s ON s.id=l.staff_id
+      WHERE l.property_id=? AND l.status='approved' AND l.start_date<=? AND l.end_date>=? ORDER BY s.name`).all(p.id, today, today),
+  ]);
   return {
     property: p,
     kpis: { staff: board.length, onDuty: board.filter((r) => r.status === 'on_duty').length, onBreak: board.filter((r) => r.status === 'on_break').length,
@@ -2218,38 +2279,46 @@ route('GET', '/api/dashboard', MANAGER, async ({ user, query }) => {
       hoursToday: round1(shiftsToday.reduce((a, s) => a + s.workedMs, 0) / 3600000) },
     working: board.filter((r) => r.status !== 'off').map((r) => stripPay(user, r)),
     missing: roster.missing,
-    chart: await hoursChart([p]),
-    recent: await recentEvents(pids, 10),
-    announcements: multiProp(user) ? [] : await announcementsFor(user),
-    pending: { breaks: (await db.prepare(`SELECT COUNT(*) AS c FROM events e WHERE e.property_id=? AND e.type='break_start' AND e.reason_type IN ${inList(REVIEW_BREAKS)} AND e.at>=?
-        AND NOT EXISTS (SELECT 1 FROM break_reviews r WHERE r.event_id=e.id)`).get(p.id, ...REVIEW_BREAKS, new Date(Date.now() - 7 * 864e5).toISOString())).c,
-      leave: (await db.prepare("SELECT COUNT(*) AS c FROM leave_requests WHERE property_id=? AND status='pending'").get(p.id)).c },
-    onLeaveToday: await db.prepare(`SELECT s.id, s.name, s.position, l.type, l.end_date FROM leave_requests l JOIN staff s ON s.id=l.staff_id
-      WHERE l.property_id=? AND l.status='approved' AND l.start_date<=? AND l.end_date>=? ORDER BY s.name`).all(p.id, roster.today, roster.today),
+    chart, recent, announcements, pending: { breaks: breaksToReview.c, leave: leaveWaiting.c }, onLeaveToday,
   };
 });
 
 // ----------------------------------------------- owner overview: all of the owner's hotels
 route('GET', '/api/overview', OWNER, async ({ user }) => {
   const ids = await scopeIds(user);
-  const props = await db.prepare(`SELECT p.id, p.name, p.type, p.city, p.timezone, p.active, o.name AS owner_name, o.company AS owner_company
-    FROM properties p LEFT JOIN users o ON o.id=p.owner_id WHERE p.id IN ${inList(ids)} ORDER BY p.name`).all(...ids);
-  const board = await staffBoard(ids, false);
-  const notifications = await computeNotifications(user, ids);
-  const managers = await db.prepare(`SELECT u.id, u.name, u.email, u.last_login, u.default_password, u.property_id, u.active, u.totp_enabled,
+  const inScope = inList(ids); const au = auditScope(user);
+  const dayAgo = new Date(Date.now() - 864e5).toISOString();
+  const [props, board, notifications, counts, activity, managers] = await par([
+    () => db.prepare(`SELECT p.id, p.name, p.type, p.city, p.timezone, p.active, o.name AS owner_name, o.company AS owner_company
+    FROM properties p LEFT JOIN users o ON o.id=p.owner_id WHERE p.id IN ${inList(ids)} ORDER BY p.name`).all(...ids),
+    () => staffBoard(ids, false),
+    () => computeNotifications(user, ids),
+    () => db.prepare(`SELECT
+      (SELECT COUNT(*) FROM users WHERE role='manager' AND active=1 AND property_id IN ${inScope}) AS managers,
+      (SELECT COUNT(*) FROM staff s LEFT JOIN users u ON u.id=s.user_id WHERE s.active=1 AND (u.role IS NULL OR u.role<>'manager') AND s.property_id IN ${inScope}) AS employees,
+      (SELECT COUNT(*) FROM correction_requests WHERE status='pending' AND property_id IN ${inScope}) AS corrections,
+      (SELECT COUNT(*) FROM departments WHERE property_id IN ${inScope}) AS departments,
+      (SELECT COUNT(*) FROM leave_requests WHERE status='pending' AND property_id IN ${inScope}) AS leave,
+      (SELECT COUNT(*) FROM audit a WHERE a.action='auth.login' AND a.at>=? AND ${au.sql}) AS signins`).get(...ids, ...ids, ...ids, ...ids, ...ids, dayAgo, ...au.args),
+    () => db.prepare(`SELECT a.id, a.action, a.details, a.at, u.name AS user_name, u.role FROM audit a LEFT JOIN users u ON u.id=a.user_id
+    WHERE a.action NOT LIKE 'punch.%' AND a.action NOT LIKE 'self.%' AND a.action NOT IN ('auth.logout','auth.password_ok_2fa_pending') AND ${au.sql}
+    ORDER BY a.id DESC LIMIT 12`).all(...au.args),
+    () => db.prepare(`SELECT u.id, u.name, u.email, u.last_login, u.default_password, u.property_id, u.active, u.totp_enabled,
       (SELECT COUNT(*) FROM events e WHERE e.recorded_by=u.id AND e.at >= ?) AS punches_24h
-    FROM users u WHERE u.role='manager' AND u.property_id IN ${inList(ids)} ORDER BY u.name`).all(new Date(Date.now() - 864e5).toISOString(), ...ids);
-  const perProp = await Promise.all(props.map(async (p) => {
-    const rows = board.filter((r) => r.property_id === p.id);
-    const roster = await todayRoster(p, rows);
-    const weekShifts = await shiftsFor([p.id], addDays(roster.today, -6), roster.today);
+    FROM users u WHERE u.role='manager' AND u.property_id IN ${inList(ids)} ORDER BY u.name`).all(dayAgo, ...ids),
+  ]);
+  const chartJob = hoursChart(props); chartJob.catch(() => {}); // reads the same week of shifts as below (sent once, see readOnce)
+  const perProp = await par(props.map((p) => async () => {
+    const rows = board.filter((r) => r.property_id === p.id); const today = todayIn(p.timezone);
+    const [roster, weekShifts, late] = await par([() => todayRoster(p, rows), () => shiftsFor([p.id], addDays(today, -6), today),
+      () => db.prepare("SELECT COUNT(*) AS c FROM events WHERE property_id=? AND type='in' AND local_date=? AND late_minutes>0").get(p.id, today)]);
     const todayShifts = weekShifts.filter((s) => s.date === roster.today);
     const alerts = notifications.filter((n) => n.property_id === p.id && n.severity !== 'info');
     return { ...p, today: roster.today, staff: rows.length,
       onDuty: rows.filter((r) => r.status === 'on_duty').length, onBreak: rows.filter((r) => r.status === 'on_break').length,
       scheduled: roster.scheduled, present: roster.present, notIn: roster.missing.length,
       attendance: roster.scheduled ? Math.round((roster.present / roster.scheduled) * 100) : null,
-      lateToday: (await db.prepare("SELECT COUNT(*) AS c FROM events WHERE property_id=? AND type='in' AND local_date=? AND late_minutes>0").get(p.id, roster.today)).c,
+      lateToday: late.c,
       hoursToday: round1(todayShifts.reduce((a, s) => a + s.workedMs, 0) / 3600000),
       hoursWeek: round1(weekShifts.reduce((a, s) => a + s.workedMs, 0) / 3600000),
       alerts: alerts.length, critical: alerts.filter((n) => n.severity === 'critical').length,
@@ -2257,28 +2326,15 @@ route('GET', '/api/overview', OWNER, async ({ user }) => {
   }));
   const sum = (k) => perProp.reduce((a, p) => a + p[k], 0);
   const scheduled = sum('scheduled'); const present = sum('present');
-  const count = async (sql, ...a) => (await db.prepare(sql).get(...a)).c;
-  const inScope = inList(ids);
-  const au = auditScope(user);
-  const platform = {
-    properties: props.length, activeProperties: props.filter((p) => p.active).length,
-    managers: await count(`SELECT COUNT(*) AS c FROM users WHERE role='manager' AND active=1 AND property_id IN ${inScope}`, ...ids),
-    employees: await count(`SELECT COUNT(*) AS c FROM staff s LEFT JOIN users u ON u.id=s.user_id WHERE s.active=1 AND (u.role IS NULL OR u.role<>'manager') AND s.property_id IN ${inScope}`, ...ids),
-    pendingCorrections: await count(`SELECT COUNT(*) AS c FROM correction_requests WHERE status='pending' AND property_id IN ${inScope}`, ...ids),
-    departments: await count(`SELECT COUNT(*) AS c FROM departments WHERE property_id IN ${inScope}`, ...ids),
-    pendingLeave: await count(`SELECT COUNT(*) AS c FROM leave_requests WHERE status='pending' AND property_id IN ${inScope}`, ...ids),
-    signIns24h: await count(`SELECT COUNT(*) AS c FROM audit a WHERE a.action='auth.login' AND a.at>=? AND ${au.sql}`, new Date(Date.now() - 864e5).toISOString(), ...au.args),
-  };
-  const activity = await db.prepare(`SELECT a.id, a.action, a.details, a.at, u.name AS user_name, u.role FROM audit a LEFT JOIN users u ON u.id=a.user_id
-    WHERE a.action NOT LIKE 'punch.%' AND a.action NOT LIKE 'self.%' AND a.action NOT IN ('auth.logout','auth.password_ok_2fa_pending') AND ${au.sql}
-    ORDER BY a.id DESC LIMIT 12`).all(...au.args);
+  const platform = { properties: props.length, activeProperties: props.filter((p) => p.active).length, managers: counts.managers, employees: counts.employees,
+    pendingCorrections: counts.corrections, departments: counts.departments, pendingLeave: counts.leave, signIns24h: counts.signins };
   return {
     platform, activity,
     totals: { properties: props.length, hotels: props.filter((p) => p.type !== 'Motel').length, motels: props.filter((p) => p.type === 'Motel').length,
       staff: board.length, onDuty: sum('onDuty'), onBreak: sum('onBreak'), scheduled, present, notIn: sum('notIn'),
       attendance: scheduled ? Math.round((present / scheduled) * 100) : null, lateToday: sum('lateToday'),
       hoursToday: round1(sum('hoursToday')), hoursWeek: round1(sum('hoursWeek')) },
-    properties: perProp, chart: await hoursChart(props), notifications,
+    properties: perProp, chart: await chartJob, notifications,
     managers: managers.map((m) => ({ ...m, property_name: props.find((p) => p.id === m.property_id)?.name || '-' })),
   };
 });
@@ -2287,7 +2343,7 @@ route('GET', '/api/overview', OWNER, async ({ user }) => {
 /** Week (last 7 days) and month (last 30 days) of shifts for a set of staff, worked out in each hotel's own time zone. */
 async function managerStats(rows) {
   const out = new Map();
-  for (const r of rows) {
+  await par(rows.map((r) => async () => {
     const today = todayIn(r.timezone);
     const evs = await db.prepare(`SELECT staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events
       WHERE staff_id=? AND local_date>=? AND local_date<=? ORDER BY at, id`).all(r.id, addDays(today, -29), addDays(today, 1));
@@ -2297,7 +2353,7 @@ async function managerStats(rows) {
     out.set(r.id, { hoursToday: hrs(sh.filter((x) => x.date === today)), hoursWeek: hrs(week), hoursMonth: hrs(sh), shiftsMonth: sh.length,
       daysWeek: new Set(week.map((x) => x.date)).size, lateMonth: sh.filter((x) => x.late > 0).length,
       onTimeRate: sh.length ? Math.round((sh.filter((x) => !(x.late > 0)).length / sh.length) * 100) : null });
-  }
+  }));
   return out;
 }
 const managerRow = (r, st) => ({ staff_id: r.id, user_id: r.user_id, name: r.name, position: r.position, phone: r.phone, email: r.email,
@@ -2309,29 +2365,37 @@ route('GET', '/api/owner/hotels/:id', OWNER, async ({ user, params }) => {
   const pid = Number(params.id);
   await assertProperty(user, pid);
   const p = await db.prepare('SELECT id, name, type, address, city, phone, timezone, active, created_at, latitude, longitude, geo_radius FROM properties WHERE id=?').get(pid) || fail(404, 'Hotel not found');
-  const board = await staffBoard([pid], false);
-  const mgrRows = board.filter((r) => r.account_role === 'manager');
-  const emp = board.filter((r) => r.account_role !== 'manager');
-  const st = await managerStats(mgrRows);
-  const roster = await todayRoster(p, board);
-  const today = roster.today;
-  const weekShifts = await shiftsFor([pid], addDays(today, -6), today);
-  const departments = (await db.prepare(`SELECT d.id, d.name, (SELECT COUNT(*) FROM staff s LEFT JOIN users u ON u.id=s.user_id WHERE s.department_id=d.id AND s.active=1 AND (u.role IS NULL OR u.role<>'manager')) AS people
-    FROM departments d WHERE d.property_id=? ORDER BY d.name`).all(pid))
-    .map((d) => ({ ...d, working: emp.filter((r) => r.department_id === d.id && r.status !== 'off').length }));
+  const today = todayIn(p.timezone);
+  const isMgr = (r) => r.account_role === 'manager';
+  const [{ board, st, roster }, weekShifts, late, onLeave, chart, alerts, deps] = await par([
+    async () => {
+      const rows = await staffBoard([pid], false);
+      const [stats2, today2] = await par([() => managerStats(rows.filter(isMgr)), () => todayRoster(p, rows)]);
+      return { board: rows, st: stats2, roster: today2 };
+    },
+    () => shiftsFor([pid], addDays(today, -6), today),
+    () => db.prepare("SELECT COUNT(*) AS c FROM events WHERE property_id=? AND type='in' AND local_date=? AND late_minutes>0").get(pid, today),
+    () => db.prepare("SELECT COUNT(*) AS c FROM leave_requests WHERE property_id=? AND status='approved' AND start_date<=? AND end_date>=?").get(pid, today, today),
+    () => hoursChart([p]),
+    () => computeNotifications(user, [pid]),
+    () => db.prepare(`SELECT d.id, d.name, (SELECT COUNT(*) FROM staff s LEFT JOIN users u ON u.id=s.user_id WHERE s.department_id=d.id AND s.active=1 AND (u.role IS NULL OR u.role<>'manager')) AS people
+    FROM departments d WHERE d.property_id=? ORDER BY d.name`).all(pid),
+  ]);
+  const mgrRows = board.filter(isMgr); const emp = board.filter((r) => !isMgr(r));
+  const departments = deps.map((d) => ({ ...d, working: emp.filter((r) => r.department_id === d.id && r.status !== 'off').length }));
   return {
     hotel: p,
     managers: mgrRows.map((r) => managerRow(r, st)),
     kpis: { employees: emp.length, managers: mgrRows.length, working: board.filter((r) => r.status !== 'off').length, onBreak: board.filter((r) => r.status === 'on_break').length,
       scheduled: roster.scheduled, present: roster.present, notIn: roster.missing.length,
       attendance: roster.scheduled ? Math.round((roster.present / roster.scheduled) * 100) : null,
-      lateToday: (await db.prepare("SELECT COUNT(*) AS c FROM events WHERE property_id=? AND type='in' AND local_date=? AND late_minutes>0").get(pid, today)).c,
+      lateToday: late.c,
       hoursWeek: round1(weekShifts.reduce((a, x) => a + x.workedMs, 0) / 3600000),
-      onLeave: (await db.prepare("SELECT COUNT(*) AS c FROM leave_requests WHERE property_id=? AND status='approved' AND start_date<=? AND end_date>=?").get(pid, today, today)).c },
+      onLeave: onLeave.c },
     departments,
     employees: emp.map((r) => ({ id: r.id, name: r.name, position: r.position, department: r.department, status: r.status })),
-    chart: await hoursChart([p]),
-    alerts: (await computeNotifications(user, [pid])).filter((n) => n.property_id === pid),
+    chart,
+    alerts: alerts.filter((n) => n.property_id === pid),
   };
 });
 
@@ -2366,12 +2430,22 @@ route('GET', '/api/owner/manager-attendance', OWNER, async ({ user, query }) => 
 
 // ----------------------------------------------- platform home (super admin): owners and their hotels
 route('GET', '/api/platform', ADMIN, async ({ user }) => {
-  const owners = await db.prepare(`SELECT ${OWNER_COLS} FROM users u WHERE u.role='owner' ORDER BY u.company, u.name`).all();
-  const hotels = await db.prepare('SELECT p.id, p.name, p.type, p.city, p.active, p.owner_id, p.created_at FROM properties p ORDER BY p.name').all();
-  const subs = new Map(await Promise.all(owners.map(async (o) => [o.id, await ownerSubscription(o.id)])));
   const month = new Date().toISOString().slice(0, 7);
   const au = auditScope(user);
-  const due = await invoiceRows("i.status='due'", []);
+  const [{ owners, subs }, hotels, due, collected, signIns, revenue, activity, notifications] = await par([
+    async () => {
+      const list = await db.prepare(`SELECT ${OWNER_COLS} FROM users u WHERE u.role='owner' ORDER BY u.company, u.name`).all();
+      return { owners: list, subs: new Map(await par(list.map((o) => async () => [o.id, await ownerSubscription(o.id)]))) };
+    },
+    () => db.prepare('SELECT p.id, p.name, p.type, p.city, p.active, p.owner_id, p.created_at FROM properties p ORDER BY p.name').all(),
+    () => invoiceRows("i.status='due'", []),
+    () => db.prepare("SELECT COALESCE(SUM(amount),0) AS s FROM owner_invoices WHERE status='paid' AND paid_on LIKE ?").get(`${month}%`),
+    () => db.prepare("SELECT COUNT(*) AS c FROM audit a JOIN users u ON u.id=a.user_id WHERE u.role='owner' AND a.action='auth.login' AND a.at>=?").get(new Date(Date.now() - 864e5).toISOString()),
+    () => revenueByMonth(),
+    () => db.prepare(`SELECT a.id, a.action, a.details, a.at, u.name AS user_name, u.role FROM audit a LEFT JOIN users u ON u.id=a.user_id
+      WHERE a.action NOT IN ('auth.logout','auth.password_ok_2fa_pending') AND ${au.sql} ORDER BY a.id DESC LIMIT 12`).all(...au.args),
+    () => platformNotifications(user),
+  ]);
   return {
     totals: {
       owners: owners.length, activeOwners: owners.filter((o) => o.active).length,
@@ -2380,9 +2454,9 @@ route('GET', '/api/platform', ADMIN, async ({ user }) => {
       mrr: money([...subs.values()].filter((x) => x.billed).reduce((a, x) => a + x.monthly, 0)),
       trials: [...subs.values()].filter((x) => x.status === 'trial').length, pastDue: [...subs.values()].filter((x) => x.status === 'past_due').length,
       outstanding: money(due.reduce((a, i) => a + i.amount, 0)), overdueInvoices: due.filter((i) => i.overdue).length,
-      collectedThisMonth: money((await db.prepare("SELECT COALESCE(SUM(amount),0) AS s FROM owner_invoices WHERE status='paid' AND paid_on LIKE ?").get(`${month}%`)).s),
+      collectedThisMonth: money(collected.s),
       ownersWith2fa: owners.filter((o) => o.active && o.totp_enabled).length,
-      ownerSignIns24h: (await db.prepare("SELECT COUNT(*) AS c FROM audit a JOIN users u ON u.id=a.user_id WHERE u.role='owner' AND a.action='auth.login' AND a.at>=?").get(new Date(Date.now() - 864e5).toISOString())).c,
+      ownerSignIns24h: signIns.c,
     },
     owners: owners.map((o) => {
       const mine = hotels.filter((h) => h.owner_id === o.id);
@@ -2391,11 +2465,9 @@ route('GET', '/api/platform', ADMIN, async ({ user }) => {
         plan_name: sub.plan_name ?? null, subscription_status: sub.status, monthly: sub.billed ? sub.monthly : 0,
         outstanding: money(due.filter((i) => i.owner_id === o.id).reduce((a, i) => a + i.amount, 0)) };
     }),
-    revenue: await revenueByMonth(),
+    revenue,
     unowned: hotels.filter((h) => !h.owner_id).map(({ id, name, city }) => ({ id, name, city })),
-    activity: await db.prepare(`SELECT a.id, a.action, a.details, a.at, u.name AS user_name, u.role FROM audit a LEFT JOIN users u ON u.id=a.user_id
-      WHERE a.action NOT IN ('auth.logout','auth.password_ok_2fa_pending') AND ${au.sql} ORDER BY a.id DESC LIMIT 12`).all(...au.args),
-    notifications: await platformNotifications(user),
+    activity, notifications,
   };
 });
 
@@ -2410,11 +2482,11 @@ route('GET', '/api/reports', MANAGER, async ({ user, query }) => {
   const to = isDate(query.get('to') || '') ? query.get('to') : today;
   if (from > to) fail(400, '"From" must be before "To"');
   if ((Date.parse(to) - Date.parse(from)) / 864e5 > 366) fail(400, 'Choose at most one year');
-  const evs = await db.prepare(`SELECT id, staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events
-    WHERE property_id IN ${inList(pids)} AND local_date>=? AND local_date<=? ORDER BY at, id`).all(...pids, from, addDays(to, 1));
-  const shifts = buildShifts(evs).filter((s) => s.date >= from && s.date <= to);
+  const [evs, leaveList, staff] = await par([() => db.prepare(`SELECT id, staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events
+    WHERE property_id IN ${inList(pids)} AND local_date>=? AND local_date<=? ORDER BY at, id`).all(...pids, from, addDays(to, 1)),
+  () => leaveRows(`l.property_id IN ${inList(pids)} AND l.status IN ('approved','pending') AND l.start_date<=? AND l.end_date>=?`, [...pids, to, from]),
   // everyone at this hotel, plus people shared from another hotel who worked here in the range
-  const staff = await db.prepare(`SELECT s.id, s.name, s.position, s.active, s.employment_status, s.hourly_rate, s.shift_start, s.shift_end, s.split_start, s.split_end,
+  () => db.prepare(`SELECT s.id, s.name, s.position, s.active, s.employment_status, s.hourly_rate, s.shift_start, s.shift_end, s.split_start, s.split_end,
       s.work_days, s.hire_date, s.created_at, s.property_id, d.name AS department, p.name AS property_name, NULL AS assigned_from
     FROM staff s JOIN properties p ON p.id=s.property_id LEFT JOIN departments d ON d.id=s.department_id WHERE s.property_id IN ${inList(pids)}
     UNION ALL
@@ -2423,7 +2495,8 @@ route('GET', '/api/reports', MANAGER, async ({ user, query }) => {
     FROM staff_assignments a JOIN staff s ON s.id=a.staff_id JOIN properties p ON p.id=a.property_id JOIN properties hp ON hp.id=s.property_id
     LEFT JOIN departments d ON d.id=a.department_id WHERE a.property_id IN ${inList(pids)} AND s.property_id NOT IN ${inList(pids)}
       AND (a.active=1 OR EXISTS (SELECT 1 FROM events e WHERE e.staff_id=s.id AND e.property_id=a.property_id AND e.local_date>=? AND e.local_date<=?))
-    ORDER BY 2`).all(...pids, ...pids, ...pids, from, to);
+    ORDER BY 2`).all(...pids, ...pids, ...pids, from, to)]);
+  const shifts = buildShifts(evs).filter((s) => s.date >= from && s.date <= to);
   const ids = staff.map((s) => s.id);
   const leave = await leaveMap(ids, from, to);
   const dates = []; for (let d = from; d <= to; d = addDays(d, 1)) dates.push(d);
@@ -2487,7 +2560,7 @@ route('GET', '/api/reports', MANAGER, async ({ user, query }) => {
     d.people++; for (const f of ['days', 'hours', 'paidHours', 'overtimeHours', 'breakHours', 'late', 'early', 'absences', 'leaveDays']) d[f] = round1(d[f] + r[f]);
     byDept.set(k, d);
   }
-  const leaveRowsInRange = (await leaveRows(`l.property_id IN ${inList(pids)} AND l.status IN ('approved','pending') AND l.start_date<=? AND l.end_date>=?`, [...pids, to, from]))
+  const leaveRowsInRange = leaveList
     .map((l) => ({ id: l.id, staff_name: l.staff_name, department: l.department, type: l.type, start_date: l.start_date, end_date: l.end_date, status: l.status, reason: l.reason,
       days: Math.round((Date.parse(l.end_date < to ? l.end_date : to) - Date.parse(l.start_date > from ? l.start_date : from)) / 864e5) + 1 }));
   const totals = rows.reduce((t, r) => { for (const f of ['hours', 'paidHours', 'overtimeHours', 'breakHours', 'paidBreakHours', 'deductedBreakHours', 'late', 'early', 'absences', 'leaveDays']) t[f] = round1((t[f] || 0) + r[f]); return t; }, { people: rows.length });
@@ -2574,40 +2647,44 @@ route('GET', '/api/audit', ['superadmin', 'owner', 'manager'], async ({ user, qu
 /** Billed and collected per month over the last 6 months, from owners' invoices. */
 async function revenueByMonth() {
   const now = new Date();
-  return await Promise.all(Array.from({ length: 6 }, (_, i) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5 + i, 1)).toISOString().slice(0, 7)).map(async (m) => ({
-    month: m,
-    billed: money((await db.prepare("SELECT COALESCE(SUM(amount),0) AS s FROM owner_invoices WHERE status<>'void' AND period_start LIKE ?").get(`${m}%`)).s),
-    collected: money((await db.prepare("SELECT COALESCE(SUM(amount),0) AS s FROM owner_invoices WHERE status='paid' AND paid_on LIKE ?").get(`${m}%`)).s),
-  })));
+  const [billed, paid] = await par([
+    () => db.prepare("SELECT substr(period_start,1,7) AS m, SUM(amount) AS s FROM owner_invoices WHERE status<>'void' GROUP BY m").all(),
+    () => db.prepare("SELECT substr(paid_on,1,7) AS m, SUM(amount) AS s FROM owner_invoices WHERE status='paid' GROUP BY m").all()]);
+  const of = (rows, m) => money(rows.find((r) => r.m === m)?.s ?? 0);
+  return Array.from({ length: 6 }, (_, i) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5 + i, 1)).toISOString().slice(0, 7))
+    .map((m) => ({ month: m, billed: of(billed, m), collected: of(paid, m) }));
 }
 /** Platform analytics for the super admin: owners, hotels, registrations, subscriptions and sign-ins - no hotel-internal data. */
 async function platformAnalytics(user, days) {
   const now = new Date();
   const months = Array.from({ length: 12 }, (_, i) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 11 + i, 1)).toISOString().slice(0, 7));
-  const hotelRegs = await db.prepare('SELECT substr(created_at,1,7) AS m, COUNT(*) AS c FROM properties GROUP BY m').all();
-  const ownerRegs = await db.prepare("SELECT substr(created_at,1,7) AS m, COUNT(*) AS c FROM users WHERE role='owner' GROUP BY m").all();
   const pick = (rows, m) => rows.find((r) => r.m === m)?.c || 0;
-  const owners = await Promise.all((await db.prepare(`SELECT u.id, u.name, u.company, u.active, u.last_login, u.totp_enabled,
+  const since = new Date(Date.now() - days * 864e5).toISOString();
+  const au = auditScope(user);
+  const auditCount = async (cond) => (await db.prepare(`SELECT COUNT(*) AS c FROM audit a WHERE ${cond} AND a.at>=? AND ${au.sql}`).get(since, ...au.args)).c;
+  const [hotelRegs, ownerRegs, byType, subscriptions, revenue, ownerSignIns, failedSignIns, newHotels, newOwners, owners] = await par([
+    () => db.prepare('SELECT substr(created_at,1,7) AS m, COUNT(*) AS c FROM properties GROUP BY m').all(),
+    () => db.prepare("SELECT substr(created_at,1,7) AS m, COUNT(*) AS c FROM users WHERE role='owner' GROUP BY m").all(),
+    () => db.prepare('SELECT type AS label, COUNT(*) AS c FROM properties GROUP BY type ORDER BY c DESC, label').all(),
+    () => db.prepare("SELECT COALESCE(s.status,'none') AS label, COUNT(*) AS c FROM users u LEFT JOIN owner_subscriptions s ON s.owner_id=u.id WHERE u.role='owner' GROUP BY label ORDER BY c DESC, label").all(),
+    () => revenueByMonth(),
+    () => auditCount("a.action='auth.login' AND a.user_id IN (SELECT id FROM users WHERE role='owner')"),
+    () => auditCount("a.action IN ('auth.login_failed','auth.2fa_failed')"),
+    () => db.prepare('SELECT COUNT(*) AS c FROM properties WHERE created_at>=?').get(since),
+    () => db.prepare("SELECT COUNT(*) AS c FROM users WHERE role='owner' AND created_at>=?").get(since),
+    async () => Promise.all((await db.prepare(`SELECT u.id, u.name, u.company, u.active, u.last_login, u.totp_enabled,
       (SELECT COUNT(*) FROM properties p WHERE p.owner_id=u.id) AS hotels,
       (SELECT COUNT(*) FROM properties p WHERE p.owner_id=u.id AND p.active=1) AS active_hotels,
       (SELECT COUNT(*) FROM users m WHERE m.role='manager' AND m.active=1 AND m.property_id IN (SELECT id FROM properties WHERE owner_id=u.id)) AS managers
     FROM users u WHERE u.role='owner' ORDER BY hotels DESC, u.company`).all())
-    .map(async (o) => { const sub = await ownerSubscription(o.id); return { ...o, plan_name: sub.plan_name ?? null, subscription_status: sub.status, monthly: sub.billed ? sub.monthly : 0 }; }));
-  const since = new Date(Date.now() - days * 864e5).toISOString();
-  const au = auditScope(user);
-  const auditCount = async (cond) => (await db.prepare(`SELECT COUNT(*) AS c FROM audit a WHERE ${cond} AND a.at>=? AND ${au.sql}`).get(since, ...au.args)).c;
+    .map(async (o) => { const sub = await ownerSubscription(o.id); return { ...o, plan_name: sub.plan_name ?? null, subscription_status: sub.status, monthly: sub.billed ? sub.monthly : 0 }; })),
+  ]);
   return {
     days, scope: 'platform',
     registrations: months.map((m) => ({ month: m, count: pick(hotelRegs, m), owners: pick(ownerRegs, m) })),
     owners,
-    byType: await db.prepare('SELECT type AS label, COUNT(*) AS c FROM properties GROUP BY type ORDER BY c DESC, label').all(),
-    subscriptions: await db.prepare("SELECT COALESCE(s.status,'none') AS label, COUNT(*) AS c FROM users u LEFT JOIN owner_subscriptions s ON s.owner_id=u.id WHERE u.role='owner' GROUP BY label ORDER BY c DESC, label").all(),
-    revenue: await revenueByMonth(),
-    usage: {
-      ownerSignIns: await auditCount("a.action='auth.login' AND a.user_id IN (SELECT id FROM users WHERE role='owner')"),
-      failedSignIns: await auditCount("a.action IN ('auth.login_failed','auth.2fa_failed')"),
-      hotelsRegistered: (await db.prepare('SELECT COUNT(*) AS c FROM properties WHERE created_at>=?').get(since)).c,
-      ownersCreated: (await db.prepare("SELECT COUNT(*) AS c FROM users WHERE role='owner' AND created_at>=?").get(since)).c,
+    byType, subscriptions, revenue,
+    usage: { ownerSignIns, failedSignIns, hotelsRegistered: newHotels.c, ownersCreated: newOwners.c,
     },
   };
 }
@@ -2617,38 +2694,41 @@ route('GET', '/api/analytics', MULTI, async ({ user, query }) => {
   const ids = await scopeIds(user); const inScope = inList(ids);
   const au = auditScope(user);
   const props = await db.prepare(`SELECT id, name, type, city, timezone, active, created_at FROM properties WHERE id IN ${inScope} ORDER BY name`).all(...ids);
-  const perProperty = await Promise.all(props.map(async (p) => {
+  const since = new Date(Date.now() - days * 864e5).toISOString();
+  const ua = auditScope(user, 'u.id');
+  const auditCount = async (cond) => (await db.prepare(`SELECT COUNT(*) AS c FROM audit a WHERE ${cond} AND a.at>=? AND ${au.sql}`).get(since, ...au.args)).c;
+  const [perProperty, regRows, byPosition, byDepartment, signIns, failedSignIns, corrections, punches, leaveApplications, roles, twoFactor] = await par([() => Promise.all(props.map(async (p) => {
     const to = todayIn(p.timezone); const from = addDays(to, -(days - 1));
-    const sh = await shiftsFor([p.id], from, to);
+    const [sh, { c: staff }, { d: leaveDays }] = await par([() => shiftsFor([p.id], from, to),
+      () => db.prepare('SELECT COUNT(*) AS c FROM staff WHERE property_id=? AND active=1').get(p.id),
+      () => db.prepare(`SELECT COALESCE(SUM(LEAST(end_date, ?)::date - GREATEST(start_date, ?)::date + 1), 0) AS d FROM leave_requests
+        WHERE property_id=? AND status='approved' AND start_date<=? AND end_date>=?`).get(to, from, p.id, to, from)]);
     const late = sh.filter((x) => x.late > 0).length;
-    const staff = (await db.prepare('SELECT COUNT(*) AS c FROM staff WHERE property_id=? AND active=1').get(p.id)).c;
     const hours = sh.reduce((a, x) => a + x.workedMs, 0) / 3600000;
     return { id: p.id, name: p.name, type: p.type, city: p.city, active: p.active, staff,
       shifts: sh.length, hours: round1(hours), avgPerStaff: staff ? round1(hours / staff) : 0,
       lateRate: sh.length ? Math.round((late / sh.length) * 100) : null, late,
-      leaveDays: (await db.prepare(`SELECT COALESCE(SUM(LEAST(end_date, ?)::date - GREATEST(start_date, ?)::date + 1), 0) AS d FROM leave_requests
-        WHERE property_id=? AND status='approved' AND start_date<=? AND end_date>=?`).get(to, from, p.id, to, from)).d };
-  }));
+      leaveDays };
+  })),
+    () => db.prepare(`SELECT substr(created_at,1,7) AS m, COUNT(*) AS c FROM properties WHERE id IN ${inScope} GROUP BY m`).all(...ids),
+    () => db.prepare(`SELECT COALESCE(NULLIF(position,''),'Unassigned') AS label, COUNT(*) AS c FROM staff WHERE active=1 AND property_id IN ${inScope} GROUP BY label ORDER BY c DESC, label`).all(...ids),
+    () => db.prepare(`SELECT COALESCE(d.name,'No department') AS label, COUNT(*) AS c FROM staff s LEFT JOIN departments d ON d.id=s.department_id
+    WHERE s.active=1 AND s.property_id IN ${inScope} GROUP BY label ORDER BY c DESC, label`).all(...ids),
+    () => auditCount("a.action='auth.login'"),
+    () => auditCount("a.action IN ('auth.login_failed','auth.2fa_failed')"),
+    () => auditCount("a.action IN ('event.corrected','correction.approved')"),
+    () => db.prepare(`SELECT COUNT(*) AS c FROM events WHERE at>=? AND property_id IN ${inScope}`).get(since, ...ids),
+    () => db.prepare(`SELECT COUNT(*) AS c FROM leave_requests WHERE created_at>=? AND property_id IN ${inScope}`).get(since, ...ids),
+    () => db.prepare(`SELECT u.role, COUNT(*) AS c FROM users u WHERE u.active=1 AND ${ua.sql} GROUP BY u.role`).all(...ua.args),
+    () => db.prepare(`SELECT COUNT(*) AS c FROM users u WHERE u.active=1 AND u.totp_enabled=1 AND ${ua.sql}`).get(...ua.args),
+  ]);
   // property registrations per month, last 12 months
   const now = new Date();
   const months = Array.from({ length: 12 }, (_, i) => { const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 11 + i, 1)); return d.toISOString().slice(0, 7); });
-  const regs = new Map((await db.prepare(`SELECT substr(created_at,1,7) AS m, COUNT(*) AS c FROM properties WHERE id IN ${inScope} GROUP BY m`).all(...ids)).map((r) => [r.m, r.c]));
+  const regs = new Map(regRows.map((r) => [r.m, r.c]));
   const registrations = months.map((m) => ({ month: m, count: regs.get(m) || 0 }));
-  const byPosition = await db.prepare(`SELECT COALESCE(NULLIF(position,''),'Unassigned') AS label, COUNT(*) AS c FROM staff WHERE active=1 AND property_id IN ${inScope} GROUP BY label ORDER BY c DESC, label`).all(...ids);
-  const byDepartment = await db.prepare(`SELECT COALESCE(d.name,'No department') AS label, COUNT(*) AS c FROM staff s LEFT JOIN departments d ON d.id=s.department_id
-    WHERE s.active=1 AND s.property_id IN ${inScope} GROUP BY label ORDER BY c DESC, label`).all(...ids);
-  const since = new Date(Date.now() - days * 864e5).toISOString();
-  const auditCount = async (cond) => (await db.prepare(`SELECT COUNT(*) AS c FROM audit a WHERE ${cond} AND a.at>=? AND ${au.sql}`).get(since, ...au.args)).c;
-  const ua = auditScope(user, 'u.id');
-  const usage = {
-    signIns: await auditCount("a.action='auth.login'"),
-    failedSignIns: await auditCount("a.action IN ('auth.login_failed','auth.2fa_failed')"),
-    punches: (await db.prepare(`SELECT COUNT(*) AS c FROM events WHERE at>=? AND property_id IN ${inScope}`).get(since, ...ids)).c,
-    corrections: await auditCount("a.action IN ('event.corrected','correction.approved')"),
-    leaveApplications: (await db.prepare(`SELECT COUNT(*) AS c FROM leave_requests WHERE created_at>=? AND property_id IN ${inScope}`).get(since, ...ids)).c,
-    accounts: Object.fromEntries((await db.prepare(`SELECT u.role, COUNT(*) AS c FROM users u WHERE u.active=1 AND ${ua.sql} GROUP BY u.role`).all(...ua.args)).map((r) => [r.role, r.c])),
-    twoFactor: (await db.prepare(`SELECT COUNT(*) AS c FROM users u WHERE u.active=1 AND u.totp_enabled=1 AND ${ua.sql}`).get(...ua.args)).c,
-  };
+  const usage = { signIns, failedSignIns, punches: punches.c, corrections, leaveApplications: leaveApplications.c,
+    accounts: Object.fromEntries(roles.map((r) => [r.role, r.c])), twoFactor: twoFactor.c };
   return { days, perProperty, registrations, byPosition, byDepartment, usage };
 });
 
@@ -2659,7 +2739,7 @@ const ROLE_INFO = [
   { key: 'owner', name: 'Owner', scope: 'Owns one or more hotels and the managers who run them',
     does: ['Sees each of their hotels and who manages it', "Creates manager accounts and follows each manager's hours", 'Sets the attendance rules and permissions for their hotels', 'Sends announcements to their managers; reads announcements from the platform'] },
   { key: 'manager', name: 'Hotel Manager', scope: 'Runs the daily work of one hotel',
-    does: ['Check-ins, breaks and check-outs for the staff', 'Shifts, roster, break reviews and leave', 'Departments, job titles and staff records', "Reads the owner's announcements and the hotel rules", 'Gives employees their sign-in and checks their documents'] },
+    does: ['Follows check-ins, breaks and check-outs, and assigns tasks', 'Shifts, roster, break reviews and leave', 'Departments, job titles and staff records', "Reads the owner's announcements and the hotel rules", 'Gives employees their sign-in and checks their documents'] },
   { key: 'employee', name: 'Employee', scope: 'Sees and records only their own work',
     does: ['Checks in and out and takes breaks, once per shift', 'Follows their own hours, shifts and attendance history', 'Applies for leave and is told the decision', 'Keeps their contact details, photo and documents up to date'] },
 ];
@@ -2680,9 +2760,11 @@ route('GET', '/api/roles', ADMIN, async () => {
 const SUB_STATUSES = ['trial', 'active', 'past_due', 'cancelled'];
 route('GET', '/api/billing', ADMIN, async () => {
   const today = new Date().toISOString().slice(0, 10);
-  const plans = await db.prepare(`SELECT pl.*, (SELECT COUNT(*) FROM owner_subscriptions s WHERE s.plan_id=pl.id AND s.status<>'cancelled') AS owners FROM plans pl ORDER BY price_monthly`).all();
-  const invoices = await invoiceRows('1=1', []);
-  const owners = await Promise.all((await db.prepare("SELECT id, name, company, email, active FROM users WHERE role='owner' ORDER BY company, name").all()).map(async (o) => {
+  const [plans, invoices, revenue, list] = await par([
+    () => db.prepare(`SELECT pl.*, (SELECT COUNT(*) FROM owner_subscriptions s WHERE s.plan_id=pl.id AND s.status<>'cancelled') AS owners FROM plans pl ORDER BY price_monthly`).all(),
+    () => invoiceRows('1=1', []), () => revenueByMonth(),
+    () => db.prepare("SELECT id, name, company, email, active FROM users WHERE role='owner' ORDER BY company, name").all()]);
+  const owners = await Promise.all(list.map(async (o) => {
     const sub = await ownerSubscription(o.id);
     return { owner_id: o.id, owner_name: o.name, company: o.company, email: o.email, owner_active: o.active,
       plan_id: sub.plan_id ?? null, plan_name: sub.plan_name ?? null, price_per_hotel: sub.price_per_hotel ?? 0, hotels: sub.hotels,
@@ -2691,7 +2773,7 @@ route('GET', '/api/billing', ADMIN, async () => {
       overdue: invoices.some((i) => i.owner_id === o.id && i.overdue) };
   }));
   const month = today.slice(0, 7);
-  return { today, plans, subscriptions: owners, invoices, revenue: await revenueByMonth(),
+  return { today, plans, subscriptions: owners, invoices, revenue,
     totals: { mrr: money(owners.filter((x) => x.billed).reduce((a, x) => a + x.monthly, 0)), active: owners.filter((x) => x.status === 'active').length,
       trial: owners.filter((x) => x.status === 'trial').length, pastDue: owners.filter((x) => x.status === 'past_due').length,
       billedHotels: owners.filter((x) => x.billed).reduce((a, x) => a + x.hotels, 0),
@@ -2761,16 +2843,21 @@ route('GET', '/api/admin/health', ADMIN, async () => {
   // platform tables only: what happens inside a hotel (staff, attendance, leave) is the owner's data and is shown as one total
   const tables = await Promise.all(['properties', 'users', 'announcements', 'owner_subscriptions', 'owner_invoices', 'audit', 'sessions', 'recovery_codes']
     .map(async (t) => ({ name: t, rows: (await db.prepare(`SELECT COUNT(*) AS c FROM ${t}${t === 'users' ? " WHERE role<>'employee'" : ''}`).get()).c })));
-  let hotelRows = 0;
-  for (const t of ['staff', 'departments', 'designations', 'events', 'leave_requests', 'break_reviews', 'correction_requests', 'staff_assignments', 'staff_documents', 'staff_notifications']) hotelRows += (await db.prepare(`SELECT COUNT(*) AS c FROM ${t}`).get()).c;
+  const hotelTables = ['staff', 'departments', 'designations', 'events', 'leave_requests', 'break_reviews', 'correction_requests', 'staff_assignments', 'staff_documents', 'staff_notifications'];
+  const since = new Date(Date.now() - 864e5).toISOString();
+  let backupError = null;
+  const [{ c: hotelRows }, backups, errors, info, security] = await par([
+    () => db.prepare(`SELECT ${hotelTables.map((t) => `(SELECT COUNT(*) FROM ${t})`).join(' + ')} AS c`).get(),
+    () => listBackups().catch((e) => { backupError = e.message; return []; }),
+    () => db.prepare('SELECT at, location AS "where", message FROM error_log ORDER BY id DESC LIMIT 20').all(),
+    () => db.prepare("SELECT pg_database_size(current_database()) AS size, current_setting('server_version') AS version").get(),
+    () => db.prepare(`SELECT (SELECT COUNT(*) FROM sessions WHERE expires_at>?) AS active_sessions,
+      (SELECT COUNT(*) FROM audit WHERE action IN ('auth.login_failed','auth.2fa_failed') AND at>=?) AS failed_24h,
+      (SELECT COUNT(*) FROM login_attempts WHERE locked_until>?) AS locked_now`).get(Date.now(), since, Date.now()),
+  ]);
   tables.push({ name: 'hotel data (owners)', rows: hotelRows });
   const mem = process.memoryUsage();
-  let backups = []; let backupError = null;
-  try { backups = await listBackups(); } catch (e) { backupError = e.message; }
-  const since = new Date(Date.now() - 864e5).toISOString();
-  const errors = (await db.prepare('SELECT at, location AS "where", message FROM error_log ORDER BY id DESC LIMIT 20').all());
   const recentErrors = errors.some((e) => Date.now() - Date.parse(e.at) < 3600000);
-  const info = await db.prepare("SELECT pg_database_size(current_database()) AS size, current_setting('server_version') AS version").get();
   return {
     status: integrity !== 'ok' ? 'error' : recentErrors || backupError ? 'degraded' : 'healthy',
     app: { started_at: STARTED_AT.toISOString(), uptime_s: Math.round(process.uptime()), node: process.version,
@@ -2778,9 +2865,7 @@ route('GET', '/api/admin/health', ADMIN, async () => {
       memory_rss: mem.rss, heap_used: mem.heapUsed, requests: stats.requests, pid: process.pid, serverless: IS_SERVERLESS },
     database: { integrity, check_ms: checkMs, size: info.size, engine: `PostgreSQL ${info.version}`, tables },
     storage: { location: storageLabel(), backups_size: backups.reduce((a, b) => a + b.size, 0), error: backupError },
-    security: { active_sessions: (await db.prepare('SELECT COUNT(*) AS c FROM sessions WHERE expires_at>?').get(Date.now())).c,
-      failed_24h: (await db.prepare("SELECT COUNT(*) AS c FROM audit WHERE action IN ('auth.login_failed','auth.2fa_failed') AND at>=?").get(since)).c,
-      locked_now: (await db.prepare('SELECT COUNT(*) AS c FROM login_attempts WHERE locked_until>?').get(Date.now())).c },
+    security,
     errors, backups,
   };
 });
@@ -2843,9 +2928,10 @@ route('GET', '/api/cron/maintenance', null, async ({ req }) => {
   catch (e) { recordError('scheduled maintenance', e); throw e; }
 });
 
-route('GET', '/api/meta', ANY, () => ({ propertyTypes: PROPERTY_TYPES, breakReasons: BREAK_REASONS, noteRequired: NOTE_REQUIRED, leaveTypes: LEAVE_TYPES, permissions: PERMISSIONS,
+const META = { propertyTypes: PROPERTY_TYPES, breakReasons: BREAK_REASONS, noteRequired: NOTE_REQUIRED, leaveTypes: LEAVE_TYPES, permissions: PERMISSIONS,
   reviewBreaks: REVIEW_BREAKS, employmentStatuses: EMPLOYMENT_STATUSES, workingStatuses: WORKING_STATUSES,
-  documentTypes: DOCUMENT_TYPES, maxDocumentBytes: MAX_DOCUMENT_BYTES }));
+  documentTypes: DOCUMENT_TYPES, maxDocumentBytes: MAX_DOCUMENT_BYTES };
+route('GET', '/api/meta', ANY, () => META);
 
 // ================================================================ SERVER
 const SECURITY_HEADERS = {
@@ -2915,19 +3001,21 @@ async function handleApi(req, res, url) {
         if (host !== req.headers.host) fail(403, 'Cross-origin request blocked');
       }
     }
-    await ensureReady();
     const m = r.re.exec(url.pathname);
     const params = Object.fromEntries(r.keys.map((k, i) => [k, Number(m[i + 1])]));
     // ids in the address are database integers: anything larger cannot exist
     if (Object.values(params).some((v) => !Number.isSafeInteger(v) || v > 2147483647)) fail(404, 'Not found');
-    const user = r.roles ? await readSession(req) : null;
+    // the session and the platform settings are needed by every page: read together
+    const [, user] = await par([ensureReady, () => (r.roles ? readSession(req) : null), () => (r.roles ? getSettings() : null)])
+      .catch(async (e) => { await ensureReady(); throw e; }); // a database without tables is reported as exactly that
     if (r.roles && !user) fail(401, 'Please sign in');
     if (Array.isArray(r.roles) && !r.roles.includes(user.role)) fail(403, 'Your role does not have access to that');
     if (user && await mustSetup2fa(user) && !SETUP_2FA_ALLOWED.has(`${req.method} ${url.pathname}`)) fail(403, 'Set up 2-step verification to continue');
     // a password set by someone else must be replaced before anything else works (checked here, not just in the browser)
     if (user && user.must_change_password && !PASSWORD_CHANGE_ALLOWED.has(`${req.method} ${url.pathname}`)) fail(403, 'Choose your own password to continue');
     const body = req.method === 'GET' ? {} : await readBody(req, r.bodyLimit);
-    const result = await r.handler({ req, res, url, query: url.searchParams, params, body, user, ip });
+    const run = () => r.handler({ req, res, url, query: url.searchParams, params, body, user, ip });
+    const [result] = await Promise.all([req.method === 'GET' ? readOnce(run) : run(), user ? touchSession(user) : null]);
     if (!res.headersSent) send(res, 200, result);
   } catch (err) {
     if (res.headersSent) return res.end();

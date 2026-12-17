@@ -115,7 +115,7 @@ shifts, breaks, leave, departments, reports).
   **Set shift** and **Notify shift** give a manager their working hours and tell them about it.
 - **Hotel location**: under **My Hotels → Edit hotel**, the position and the permitted distance for check-in and check-out.
 - **All Employees**: names, job titles, departments, hotels and employment status. Contact details, pay and attendance stay with the manager.
-  **Share** lets someone also work at another of the owner's hotels: that hotel's manager can check them in and out, but only their own manager can edit them.
+  **Share** lets someone also work at another of the owner's hotels: they can check in there too, but only their own manager can edit them.
 - **Manager attendance**: which manager worked at which hotel, when they checked in and out, breaks and hours, with CSV, Excel and PDF export.
   **Correction requests** from managers about their own times are approved or rejected here.
 - **Reports & Analytics**: hotel comparison, hours, punctuality, workforce by department and role, and usage.

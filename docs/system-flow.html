@@ -192,7 +192,7 @@ flowchart TD
     C -->|Yes| C1[Refused: shift completed,<br/>next check-in at the next shift]
     C -->|No| S{Inside their allotted shift?<br/>Opens 15 min before the start}
     S -->|No| S1[Check-in is closed,<br/>the next shift is shown]
-    S -->|Yes| D[Employee or manager taps Check in]
+    S -->|Yes| D[The person taps Check in]
     D --> G1{GPS: within the hotel's<br/>permitted radius?}
     G1 -->|No| G2[Refused, with the distance<br/>and noted in the audit log]
     G1 -->|Yes| E{Later than the grace period?}
@@ -203,10 +203,10 @@ flowchart TD
     G -->|Yes| H[The break is recorded with its reason:<br/>Lunch, Tea/Coffee, Emergency, Medical, Personal, Other]
     H --> I{Break longer than allowed?}
     I -->|Yes| I1[Alert: break overdue]
-    I -->|No| J[Employee or manager taps End break]
+    I -->|No| J[The person taps End break]
     I1 --> J
     J --> F
-    G -->|No| K[Employee or manager taps Check out]
+    G -->|No| K[The person taps Check out]
     K --> K1{GPS: within the hotel's<br/>permitted radius?}
     K1 -->|No| K2[Refused: check out at the hotel]
     K1 -->|Yes| L[Hours worked = time on duty minus unpaid breaks]
@@ -362,7 +362,7 @@ ShiftDesk keeps the billing records; it does not charge cards.
 | Rule | What happens |
 |---|---|
 | One check-in per shift | After checking in and out, no new check-in until the next scheduled shift. Overnight shifts count as the day they started. |
-| Everyone checks in for themselves | A manager can't check an employee in or out. If a time is wrong or missing, the manager corrects it with a reason. |
+| Everyone checks in for themselves | A manager can't check an employee in or out. If a recorded time is wrong, the manager corrects it with a reason. |
 | Check-in only during the allotted shift | It opens 15 minutes before the start (the owner can change this) and closes when the shift ends. It stays closed on days off and approved leave. A late check-out is always possible. |
 | Check-in and check-out only at the hotel | The device's location must be within the hotel's permitted radius (200 m unless the owner changes it). A hotel without a location can't record either until the owner sets it. |
 | Shifts are set one level up | The manager sets the employees' shifts; the owner sets the managers'. Each change notifies the person. |

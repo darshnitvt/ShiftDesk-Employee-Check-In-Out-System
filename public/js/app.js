@@ -140,7 +140,8 @@ const pill = (status, label) => `<span class="pill ${status}"><span class="dot">
 const S = {
   me: null, settings: null, meta: null, props: [],
   prop: localStorage.getItem('sd-prop') || '',
-  timers: [], observers: [], crumbs: [],
+  timers: [], shellTimers: [], observers: [], crumbs: [],
+  page: null, opening: null, // the open page, and the page being opened right now (see router)
 };
 const isAdmin = () => S.me?.role === 'superadmin';
 const isOwner = () => S.me?.role === 'owner';
@@ -156,13 +157,32 @@ const homeTz = () => (isMulti() ? S.settings.timezone : S.me.timezone);
 /** Short label under the signed-in person's name. */
 const roleTag = () => (isAdmin() ? 'Super Admin' : isOwner() ? `Owner${S.me.company ? ` · ${S.me.company}` : ''}` : `${ROLE_LABEL[S.me.role]} · ${S.me.property_name}`);
 
+/*
+ * Pages opened before are shown at once from the last answer, then checked with the server and redrawn if something changed (see router).
+ * Only opening a page reads these copies: buttons, filters and refreshes always ask the server. Saving anything throws all copies away.
+ */
+const CACHE = new Map(); // address -> { text, at }
+const CACHE_MS = 3 * 60000;
+let cacheVersion = 0;
+function clearCache() { CACHE.clear(); cacheVersion++; }
+
 async function api(method, url, body) {
+  const page = method === 'GET' && url !== '/api/notifications' ? S.opening : null;
+  if (page) {
+    page.urls.add(url);
+    const hit = CACHE.get(url);
+    if (hit && (page.fresh || Date.now() - hit.at < CACHE_MS)) { page.fromCache = true; return JSON.parse(hit.text); }
+  }
+  if (method !== 'GET') { clearCache(); N.at = 0; }
+  const version = cacheVersion;
   const opts = { method, credentials: 'same-origin', headers: {} };
   if (method !== 'GET') { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body || {}); }
   let res;
   try { res = await fetch(url, opts); } catch { throw Object.assign(new Error('Cannot reach the server. Check your connection.'), { status: 0 }); }
-  let data = null;
-  try { data = await res.json(); } catch { /* empty */ }
+  let data = null; let text = '';
+  try { text = await res.text(); data = JSON.parse(text); } catch { /* empty */ }
+  if (method !== 'GET') clearCache();
+  else if (res.ok && data && version === cacheVersion) CACHE.set(url, { text, at: Date.now() });
   if (!res.ok) {
     const err = Object.assign(new Error(data?.error || `Request failed (${res.status})`), { status: res.status });
     if (res.status === 401 && S.me && !url.includes('/auth/')) { S.me = null; toast('Your session has ended. Please sign in again.', 'error'); viewLogin(); }
@@ -172,7 +192,11 @@ async function api(method, url, body) {
 }
 
 function every(ms, fn) { S.timers.push(setInterval(fn, ms)); }
-function clearTimers() { S.timers.forEach(clearInterval); S.timers = []; S.observers.forEach((o) => o.disconnect()); S.observers = []; }
+/** Stops what the current page started; with shell = true also the clock and the notification check around it. */
+function clearTimers(shell = true) {
+  S.timers.forEach(clearInterval); S.timers = []; S.observers.forEach((o) => o.disconnect()); S.observers = [];
+  if (shell) { S.shellTimers.forEach(clearInterval); S.shellTimers = []; }
+}
 
 /* ============================================================ ui helpers */
 function toast(msg, kind = 'ok') {
@@ -355,7 +379,8 @@ function tile(label, value, sub, dot, ic) {
 function setMeters(root = document) { $$('.meter-fill[data-w]', root).forEach((m) => { m.style.width = `${Math.max(0, Math.min(100, Number(m.dataset.w)))}%`; }); }
 
 /* ============================================================ notifications */
-const N = { list: [], loaded: false, toasted: new Set(), dismissed: new Set(JSON.parse(localStorage.getItem('sd-dismissed') || '[]')) };
+const N = { list: [], loaded: false, at: 0, // at: when the list was last asked for
+  toasted: new Set(), dismissed: new Set(JSON.parse(localStorage.getItem('sd-dismissed') || '[]')) };
 const NOTE_ICON = { break_overdue: 'coffee', break_ending: 'coffee', missing_checkout: 'logout', not_checked_in: 'clock', overtime: 'timer', overtime_soon: 'timer',
   late: 'alert', security: 'lock', no_manager: 'building', announcement: 'megaphone', break_request: 'coffee', break_review: 'heart', leave_request: 'plane', billing: 'card',
   correction_request: 'edit', document: 'note', shift_soon: 'clock', shift_changed: 'calendar', shift_notice: 'calendar', task: 'check', department: 'layers', no_location: 'pin' };
@@ -370,6 +395,7 @@ async function markRead(ids) {
   await api('POST', '/api/me/notifications/read', { ids: own.map((id) => Number(id.slice(2))) });
 }
 async function pollNotifications() {
+  N.at = Date.now();
   try { N.list = await api('GET', '/api/notifications'); } catch { return; }
   const ids = new Set(N.list.map((n) => n.id));
   N.dismissed = new Set([...N.dismissed].filter((id) => ids.has(id))); saveDismissed();
@@ -470,13 +496,16 @@ const routeAllowed = (k) => ROUTES[k] && ROUTES[k].roles.includes(S.me.role) && 
 
 async function loadSession() {
   try {
-    const d = await api('GET', '/api/me');
-    S.me = d.user; S.settings = d.settings;
-    if (S.me.must_setup_2fa || S.me.must_change_password) { S.props = []; S.meta = await api('GET', '/api/meta'); return true; }
-    [S.props, S.meta] = await Promise.all([api('GET', '/api/properties'), api('GET', '/api/meta')]);
+    // theme.js already asked while this file was loading
+    const early = window.sdStart; window.sdStart = null;
+    const res = early ? await early : null;
+    if (res?.status === 401) return false;
+    startSession(res?.ok ? await res.json() : await api('GET', '/api/me'));
     return true;
   } catch { return false; }
 }
+/** Signing in and GET /api/me give the same answer: the person, the rules, their hotels and the fixed lists. */
+function startSession(d) { S.me = d.user; S.settings = d.settings; S.props = d.props; S.meta = d.meta; }
 
 async function router() {
   clearTimers();
@@ -489,18 +518,49 @@ async function router() {
   if (!r || !routeAllowed(name) || (idPart && !r.detail)) { location.replace('#/dashboard'); return; }
   S.crumbs = isMulti() ? [[routeTitle(name)]] : [[S.me.property_name], [routeTitle(name)]];
   renderShell(name);
+  S.shellTimers = S.timers; S.timers = [];
   const content = $('#content');
   content.innerHTML = skeleton();
   window.scrollTo(0, 0);
-  try {
-    if (idPart) await r.detail(content, Number(idPart)); else await r.render(content);
-    content.classList.remove('enter'); void content.offsetWidth; content.classList.add('enter');
-  } catch (err) {
-    if (err.status === 401) return;
-    content.innerHTML = `<div class="card">${emptyState(err.message, 'alert')}</div>`;
-  }
-  renderCrumbs(); setMeters(content); renderBell(); renderNotePanels();
+  const page = S.page = { draw: (el) => (idPart ? r.detail(el, Number(idPart)) : r.render(el)), urls: new Set(), fromCache: false, fresh: false, touched: false };
+  if (!await drawPage(page, content) || S.page !== page) return;
+  page.shown = new Map([...page.urls].map((u) => [u, CACHE.get(u)?.text]));
+  if (page.fromCache) refreshPage(page); // shown from the copy: now see whether the server has something newer
+  else { content.classList.remove('enter'); void content.offsetWidth; content.classList.add('enter'); }
 }
+async function drawPage(page, content) {
+  S.opening = page;
+  try { await page.draw(content); } catch (err) {
+    if (err.status === 401) return false;
+    if (S.page === page) content.innerHTML = `<div class="card">${emptyState(err.message, 'alert')}</div>`;
+  } finally { if (S.opening === page) S.opening = null; }
+  if (S.page !== page) return false;
+  renderCrumbs(); setMeters(content); renderBell(); renderNotePanels();
+  return true;
+}
+/**
+ * Gets the open page's data again and, only if it changed, draws the page again in place: no empty screen and no jump to the top.
+ * Left alone while a window or menu is open, and after opening from a copy once someone has started using the page.
+ */
+async function refreshPage(page = S.page, always = false) {
+  if (!page || page.busy || document.hidden) return;
+  const before = new Map([...page.urls].map((u) => [u, page.shown?.get(u) ?? CACHE.get(u)?.text]));
+  page.busy = true;
+  try { await Promise.all([...page.urls].map((u) => api('GET', u))); } catch { return; } finally { page.busy = false; }
+  const inUse = () => $('.modal-backdrop') || $('.dropdown:not(.hidden)') || (!always && page.touched);
+  if (S.page !== page || !S.me || inUse()) return;
+  const now = new Map([...page.urls].map((u) => [u, CACHE.get(u)?.text]));
+  if ([...now.values()].includes(undefined) || [...now].every(([u, t]) => t === before.get(u))) return; // something was saved meanwhile, or nothing changed
+  const top = window.scrollY; const old = $('#content');
+  const content = document.createElement('main'); content.className = 'content'; content.id = 'content';
+  clearTimers(false); page.fresh = true;
+  old.replaceWith(content); // a new element, so that nothing listens twice
+  await drawPage(page, content);
+  page.fresh = false; page.shown = now;
+  if (S.page === page) window.scrollTo(0, top);
+}
+for (const type of ['pointerdown', 'keydown', 'input']) document.addEventListener(type, (e) => { if (S.page && e.target.closest?.('#content')) S.page.touched = true; }, true);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && S.me && S.shellTimers.length && Date.now() - N.at > 30000) pollNotifications(); });
 window.addEventListener('hashchange', router);
 
 /* ============================================================ shell */
@@ -592,7 +652,9 @@ function renderShell(active) {
   $('#btn-pw').onclick = () => { closeDropdowns(); changePasswordModal(false); };
   $('#banner-pw')?.addEventListener('click', () => changePasswordModal(false));
   $('#dismiss-all').onclick = (e) => { e.stopPropagation(); const ids = visibleNotes().map((n) => n.id); ids.forEach((id) => N.dismissed.add(id)); saveDismissed(); renderBell(); renderNotePanels(); markRead(ids).catch(() => {}); };
-  pollNotifications(); every(30000, pollNotifications);
+  // opening another page does not ask again straight away, unless something was saved
+  if (Date.now() - N.at > 15000) pollNotifications();
+  every(30000, () => { if (!document.hidden) pollNotifications(); });
 }
 
 /** Shown instead of "Check in" once today's shift has been checked in and out. */
@@ -704,7 +766,7 @@ function viewForcePassword() {
 
 /* ============================================================ login */
 function viewLogin() {
-  clearTimers();
+  clearTimers(); clearCache(); S.page = null; N.at = 0;
   $('#modal-root').innerHTML = '';
   if (location.hash !== '#/login') history.replaceState(null, '', '#/login');
   $('#app').className = '';
@@ -735,13 +797,13 @@ function viewLogin() {
     try {
       const r = await api('POST', '/api/auth/login', { username: f.username.value.trim(), password: f.password.value });
       if (r.two_factor) return loginCodeStep(r.ticket, f.username.value.trim().toLowerCase());
-      await afterLogin();
+      afterLogin(r);
     } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); } finally { btn.disabled = false; }
   });
   setTimeout(() => f.username.focus(), 30);
 }
-async function afterLogin() {
-  await loadSession();
+function afterLogin(d) {
+  startSession(d);
   N.toasted.clear(); N.loaded = false;
   if (location.hash === '#/dashboard') router(); else location.hash = '#/dashboard';
 }
@@ -787,7 +849,7 @@ function loginCodeStep(ticket, username) {
     try {
       const r = await api('POST', '/api/auth/2fa', { ticket, code: recovery ? input.value.trim() : input.value.replace(/\D/g, '') });
       if (recovery) toast(`Signed in with a recovery code. ${r.user.recovery_codes_left} left - make new ones in My Profile if you are running low.`);
-      await afterLogin();
+      afterLogin(r);
     } catch (ex) {
       err.textContent = ex.message; err.classList.remove('hidden'); input.value = ''; input.focus();
       if (/again/.test(ex.message) && /password|sign in/i.test(ex.message)) setTimeout(() => viewLogin(), 2500);
@@ -889,9 +951,9 @@ const weekLegend = '<span><i class="sw-brand"></i>Previous days</span><span><i c
 
 /* ============================================================ owner overview */
 async function viewOverview(el) {
-  const d = await api('GET', '/api/overview');
+  const [d, props] = await Promise.all([api('GET', '/api/overview'), api('GET', '/api/properties')]);
   const tz = S.settings.timezone; const t = d.totals;
-  S.props = await api('GET', '/api/properties');
+  S.props = props;
   el.innerHTML = `
     ${pageHead({ eyebrow: esc(fDateLong(new Date(), tz)), title: `${greeting(tz)}, ${esc(firstName(S.me.name))}`,
     sub: `${isOwner() ? esc(S.me.company || 'Your hotels') : 'Platform overview'} · ${d.platform.activeProperties} active propert${d.platform.activeProperties === 1 ? 'y' : 'ies'} · <b>${t.onDuty + t.onBreak}</b> people working right now`,
@@ -929,7 +991,7 @@ async function viewOverview(el) {
   $('#ov-prop').onclick = () => propertyModal(null, () => router());
   $('#ov-mgr').onclick = () => userModal(null, () => router());
   $('#ov-ann').onclick = () => announcementModal(() => router());
-  every(60000, () => { if (!$('.modal-backdrop') && !$('.dropdown:not(.hidden)')) router(); });
+  every(60000, () => refreshPage(S.page, true));
 }
 const ACTION_LABEL = { 'auth.login': 'signed in', 'auth.login_failed': 'failed sign-in', 'auth.2fa_failed': 'entered a wrong 2-step code', 'auth.login_blocked': 'sign-in blocked',
   'user.created': 'created an account', 'user.updated': 'updated an account', 'user.password_reset': 'reset a password', 'user.password_changed': 'changed their password',
@@ -1006,7 +1068,7 @@ async function viewPropertyDashboard(el, pid) {
       ${tile('Late arrivals today', k.lateToday, `Grace period ${S.settings.grace_minutes} min · ${fHours(k.hoursToday)} worked`, 'critical')}
     </div>
     <div class="grid-2">
-      <div class="card"><div class="card-head"><div class="grow"><h3>Working right now</h3><div class="sub">Live status · break time counts down against its allowance</div></div>${isMulti() ? '' : `<a class="btn btn-ghost btn-sm" href="#/clock">Time clock</a>`}</div>
+      <div class="card"><div class="card-head"><div class="grow"><h3>Working right now</h3><div class="sub">Live status · break time counts down against its allowance</div></div>${isMulti() ? '' : `<a class="btn btn-ghost btn-sm" href="#/clock">Live attendance</a>`}</div>
         <ul class="people">${d.working.map((s) => workingRow(s, tz)).join('') || `<li>${emptyState('Nobody is on shift right now', 'users')}</li>`}</ul>
         ${d.missing.length ? `<div class="subhead">Not checked in yet</div><ul class="people">${d.missing.map((m) => `<li><a class="person" href="#/staff/${m.id}">${avatar(m.name, 'sm')}<span class="grow"><span class="n">${esc(m.name)}</span><span class="s">${esc(m.position)}</span></span>
           ${pill('late', `Due ${fTime(m.start, tz)}`)}</a></li>`).join('')}</ul>` : ''}
@@ -1022,7 +1084,7 @@ async function viewPropertyDashboard(el, pid) {
   chartWithTable(el, '#pd-chart', '#pd-toggle', weekChartData(d.chart), { format: fHours, noun: 'hours worked', legend: weekLegend }, ['Day', 'Hours worked']);
   if (isMulti()) $$('#pd-staff, #pd-rep', el).forEach((a) => a.addEventListener('click', () => { S.prop = String(pid); localStorage.setItem('sd-prop', S.prop); }));
   renderNotePanels();
-  every(30000, () => { if (!$('.modal-backdrop') && !$('.dropdown:not(.hidden)')) router(); });
+  every(30000, () => refreshPage(S.page, true));
 }
 function workingRow(s, tz) {
   let right;
@@ -1113,7 +1175,7 @@ async function viewClock(el) {
   $('#clock-refresh').onclick = () => load().then(() => toast('Board refreshed'));
   await load();
   every(15000, () => { if (!$('.modal-backdrop')) draw(); });
-  every(30000, () => { if (!$('.modal-backdrop')) load().catch(() => {}); });
+  every(30000, () => { if (!$('.modal-backdrop') && !document.hidden) load().catch(() => {}); });
 }
 
 function punchModal(s, type, tz, done) {
@@ -2101,7 +2163,7 @@ async function viewOwnerHotel(el, pid) {
   chartWithTable(el, '#oh-chart', '#oh-toggle', weekChartData(d.chart), { format: fHours, noun: 'hours worked', legend: weekLegend }, ['Day', 'Hours worked']);
   $('#oh-edit').onclick = () => propertyModal(propById(pid) || { ...h, owner_id: S.me.id }, () => router());
   $('#oh-mgr').onclick = () => userModal(null, () => router(), pid);
-  every(60000, () => { if (!$('.modal-backdrop') && !$('.dropdown:not(.hidden)')) router(); });
+  every(60000, () => refreshPage(S.page, true));
 }
 
 /** The owner's managers: who runs which hotel, whether they are working now, and how many hours they put in. */
@@ -2199,7 +2261,7 @@ async function viewOwnerEmployees(el) {
   async function shareModal(x) {
     const others = S.props.filter((p) => p.id !== x.property_id);
     openModal({
-      title: `Share ${x.name} with another hotel`, sub: `${esc(x.name)} stays an employee of ${esc(x.property_name)}. That hotel's manager can also check them in and out. Only their own manager can edit their details.`,
+      title: `Share ${x.name} with another hotel`, sub: `${esc(x.name)} stays an employee of ${esc(x.property_name)}. They can also check in there, and that hotel's manager sees their attendance. Only their own manager can edit their details.`,
       body: `<div class="field"><label for="sh-prop">Also works at</label><select class="select" id="sh-prop" name="property_id">${others.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select></div>
         <div class="form-grid"><div class="field"><label for="sh-dep">Department there</label><select class="select" id="sh-dep" name="department_id"></select></div>
         <div class="field"><label for="sh-pos">Job title there</label><input class="input" id="sh-pos" name="position" maxlength="60" value="${esc(x.position || '')}"></div></div>`,
@@ -2955,7 +3017,7 @@ async function viewBreaks(el) {
     })));
   };
   await draw();
-  every(20000, () => { if (!$('.modal-backdrop') && !$('.dropdown:not(.hidden)')) draw().catch(() => {}); });
+  every(20000, () => { if (!$('.modal-backdrop') && !$('.dropdown:not(.hidden)') && !document.hidden) draw().catch(() => {}); });
 }
 
 /* ============================================================ departments (manager) */
@@ -3030,7 +3092,7 @@ async function viewAnalytics(el) {
       </div>
       <div class="tiles">
         ${tile('Sign-ins', u.signIns.toLocaleString(), `${u.failedSignIns} failed attempts`, u.failedSignIns > 20 ? 'warning' : null, 'lock')}
-        ${tile('Attendance punches', u.punches.toLocaleString(), 'Check-ins, check-outs and breaks recorded by managers', null, 'clock')}
+        ${tile('Attendance punches', u.punches.toLocaleString(), 'Check-ins, check-outs and breaks recorded', null, 'clock')}
         ${tile('Corrections', u.corrections, 'Attendance entries fixed (incl. approved requests)', null, 'edit')}
         ${tile('Managers with 2-step', `${mgrs + admins ? Math.round((u.twoFactor / (mgrs + admins)) * 100) : 0}%`, `${u.twoFactor} of ${mgrs + admins} manager accounts`, null, 'shield')}
       </div>
