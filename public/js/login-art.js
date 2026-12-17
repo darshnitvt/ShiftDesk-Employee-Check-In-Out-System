@@ -36,7 +36,7 @@ export const loginArt = (theme) => `<section class="sd-art" data-theme="${theme}
 <circle class="sd-f-s7" cx="625" cy="392" r="146"/>
 <circle class="sd-f-s8" cx="625" cy="392" r="110"/>
 </g>
-<g fill="#ffffff"><circle cx="300" cy="58" r="2"/><circle cx="388" cy="112" r="1.6"/><circle cx="470" cy="46" r="2.2"/><circle cx="560" cy="96" r="1.6"/><circle cx="690" cy="52" r="2"/><circle cx="790" cy="118" r="2.2"/><circle cx="40" cy="420" r="2"/><circle cx="150" cy="452" r="1.6"/><circle cx="92" cy="500" r="1.4"/><circle cx="246" cy="408" r="2"/></g>
+<g fill="#ffffff"><circle cx="300" cy="58" r="2"/><circle cx="388" cy="112" r="1.6"/><circle cx="470" cy="46" r="2.2"/><circle cx="560" cy="96" r="1.6"/><circle cx="690" cy="52" r="2"/><circle cx="790" cy="118" r="2.2"/></g>
 <path class="sd-f-hill" d="M-20 600C60 520 130 540 200 560S330 500 420 548 560 590 640 556 780 520 860 566V800H-20z"/>
 
 <g>
@@ -109,7 +109,7 @@ export const loginArt = (theme) => `<section class="sd-art" data-theme="${theme}
 </svg>
 <div class="sd-copy">
 <div class="sd-brand"><span class="sd-mark"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>ShiftDesk</div>
-<h2>Every shift, <br>accounted for.</h2>
+<h2>Every shift, <br><span>accounted for.</span></h2>
 <p>Attendance, shifts, breaks and leave for every motel you run, each in its property's own time zone.</p>
 </div>
 </section>`;
