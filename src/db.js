@@ -149,6 +149,19 @@ export function decryptSecret(stored) {
 }
 
 // ---------- passwords (scrypt, per-user salt, constant-time compare) ----------
+/** The same encryption for files: 12 bytes iv, 16 bytes tag, then the data. */
+export function encryptBuffer(buf) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', key(), iv);
+  const data = Buffer.concat([c.update(buf), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), data]);
+}
+export function decryptBuffer(buf) {
+  const d = crypto.createDecipheriv('aes-256-gcm', key(), buf.subarray(0, 12));
+  d.setAuthTag(buf.subarray(12, 28));
+  return Buffer.concat([d.update(buf.subarray(28)), d.final()]);
+}
+
 export function hashPassword(pw) {
   const salt = crypto.randomBytes(16);
   const hash = crypto.scryptSync(pw, salt, 64, { N: 16384, r: 8, p: 1 });
@@ -173,7 +186,7 @@ export const REVIEW_BREAKS = ['Emergency', 'Medical'];
 export const EMPLOYMENT_STATUSES = ['Active', 'Probation', 'Seasonal', 'Suspended', 'Inactive'];
 export const WORKING_STATUSES = ['Active', 'Probation', 'Seasonal'];
 
-/** What each owner lets their managers do. Employees do not sign in: their manager records everything for them. */
+/** What each owner lets their managers and employees do. */
 export const PERMISSIONS = {
   manager: [
     ['staff_manage', 'Add and edit staff', 'Create staff records and edit their details, contacts and positions'],
@@ -183,7 +196,13 @@ export const PERMISSIONS = {
     ['breaks_review', 'Review emergency and medical breaks', 'Mark emergency and medical breaks as reviewed after they happen'],
     ['departments_manage', 'Manage departments', 'Create, rename and remove departments and their job titles'],
     ['reports_view', 'View reports', 'See hours, overtime, breaks and leave reports and export them'],
+    ['employee_accounts', 'Manage employee sign-ins', 'Create employee logins, reset passwords and 2-step verification, and switch access on or off'],
     ['property_edit', 'Edit hotel details', 'Change the hotel\'s front-desk phone number and address'],
+  ],
+  employee: [
+    ['self_clock', 'Check themselves in and out', 'Record their own check-in, breaks and check-out (one check-in per shift, server time only)'],
+    ['leave_apply', 'Apply for leave', 'Send leave applications to the manager, who approves or rejects them'],
+    ['history_view', 'See their attendance history', 'Their own hours, breaks, late arrivals and absences'],
   ],
 };
 const OFF_BY_DEFAULT = ['property_edit'];
@@ -201,6 +220,7 @@ const DEFAULTS = {
   // breaks that count as paid working time; every other break is deducted from paid hours
   paid_breaks: ['Tea/Coffee'],
   require_2fa_managers: false,
+  require_2fa_employees: false,
   require_2fa_owners: false,
   require_2fa_admins: false,
   session_hours: 8,
@@ -457,7 +477,6 @@ async function seed() {
 
   await db.prepare('INSERT INTO announcements (title, body, property_id, priority, created_by, created_at) VALUES (?,?,?,?,?,?)')
     .run('Holiday rota due Friday', 'Please submit your property\'s holiday-season staffing plan by Friday. Overtime over the holidays must be pre-approved.', null, 'normal', 1, nowIso);
-  // Employees do not get sign-ins: their manager records their attendance.
   await audit(null, 'system.initialized', 'Initial properties, accounts and attendance history created');
 }
 

@@ -144,13 +144,13 @@ const S = {
 const isAdmin = () => S.me?.role === 'superadmin';
 const isOwner = () => S.me?.role === 'owner';
 const isManager = () => S.me?.role === 'manager';
-/** Super admins and owners look after several properties; a manager has one. */
+const isEmployee = () => S.me?.role === 'employee';
+/** Super admins and owners look after several properties; a manager or employee has one. */
 const isMulti = () => isAdmin() || isOwner();
-/** Day-to-day permissions for managers (set by their owner). Super admins and owners don't run hotel operations.
- *  Employees do not sign in: their manager records everything for them. */
+/** Permissions for managers and employees (set by the owner). Super admins and owners don't run hotel operations. */
 const can = (perm) => !isMulti() && !!S.me?.permissions?.[perm];
-const ROLE_LABEL = { superadmin: 'Super Admin', owner: 'Owner', manager: 'Hotel Manager' };
-const PANEL = { superadmin: 'Super Admin Panel', owner: 'Owner Panel', manager: 'Manager Panel' };
+const ROLE_LABEL = { superadmin: 'Super Admin', owner: 'Owner', manager: 'Hotel Manager', employee: 'Employee' };
+const PANEL = { superadmin: 'Super Admin Panel', owner: 'Owner Panel', manager: 'Manager Panel', employee: 'Employee Portal' };
 const homeTz = () => (isMulti() ? S.settings.timezone : S.me.timezone);
 /** Short label under the signed-in person's name. */
 const roleTag = () => (isAdmin() ? 'Super Admin' : isOwner() ? `Owner${S.me.company ? ` · ${S.me.company}` : ''}` : `${ROLE_LABEL[S.me.role]} · ${S.me.property_name}`);
@@ -352,10 +352,17 @@ function setMeters(root = document) { $$('.meter-fill[data-w]', root).forEach((m
 const N = { list: [], loaded: false, toasted: new Set(), dismissed: new Set(JSON.parse(localStorage.getItem('sd-dismissed') || '[]')) };
 const NOTE_ICON = { break_overdue: 'coffee', break_ending: 'coffee', missing_checkout: 'logout', not_checked_in: 'clock', overtime: 'timer', overtime_soon: 'timer',
   late: 'alert', security: 'lock', no_manager: 'building', announcement: 'megaphone', break_request: 'coffee', break_review: 'heart', leave_request: 'plane', billing: 'card',
-  correction_request: 'edit' };
+  correction_request: 'edit', document: 'note', shift_soon: 'clock', shift_changed: 'calendar' };
 const visibleNotes = (pid) => N.list.filter((n) => !N.dismissed.has(n.id) && (!pid || n.property_id === Number(pid)));
 function saveDismissed() { localStorage.setItem('sd-dismissed', JSON.stringify([...N.dismissed])); }
 
+/** An employee's messages (n:12) are marked as read on the server, so they stay read on every device. */
+async function markRead(ids) {
+  const own = ids.filter((id) => id.startsWith('n:'));
+  if (!own.length) return;
+  N.list = N.list.filter((n) => !own.includes(n.id)); renderBell(); renderNotePanels();
+  await api('POST', '/api/me/notifications/read', { ids: own.map((id) => Number(id.slice(2))) });
+}
 async function pollNotifications() {
   try { N.list = await api('GET', '/api/notifications'); } catch { return; }
   const ids = new Set(N.list.map((n) => n.id));
@@ -371,7 +378,7 @@ async function pollNotifications() {
 }
 
 function noteItem(n) {
-  const href = isOwner() && n.staff_id ? `#/managers/${n.staff_id}` : isMulti() && ['break_request', 'leave_request'].includes(n.type) ? `#/properties/${n.property_id}`
+  const href = isEmployee() ? n.link : isOwner() && n.staff_id ? `#/managers/${n.staff_id}` : isMulti() && ['break_request', 'leave_request'].includes(n.type) ? `#/properties/${n.property_id}`
     : ['break_request', 'break_review', 'leave_request', 'correction_request'].includes(n.type) ? n.link : n.staff_id ? `#/staff/${n.staff_id}` : n.link || '';
   return `<li class="note-item ${n.severity}">
     <span class="note-ic">${icon(NOTE_ICON[n.type] || 'bell')}</span>
@@ -389,7 +396,7 @@ function renderBell() {
   b.dataset.count = urgent ? String(urgent > 99 ? '99+' : urgent) : list.length ? '•' : '';
   b.setAttribute('aria-label', `Notifications${urgent ? `, ${urgent} need attention` : ''}`);
   const panel = $('#note-dropdown .note-list');
-  if (panel) panel.innerHTML = list.length ? list.map(noteItem).join('') : `<li>${emptyState("You're all caught up", 'check', 'Alerts about breaks, late arrivals and missed check-outs appear here.')}</li>`;
+  if (panel) panel.innerHTML = list.length ? list.map(noteItem).join('') : `<li>${emptyState("You're all caught up", 'check', isEmployee() ? 'Messages about your leave, documents and shifts appear here.' : 'Alerts about breaks, late arrivals and missed check-outs appear here.')}</li>`;
 }
 function renderNotePanels() {
   $$('[data-note-panel]').forEach((p) => {
@@ -398,12 +405,12 @@ function renderNotePanels() {
     const count = $(`[data-note-count="${p.dataset.notePanel}"]`);
     if (count) count.innerHTML = list.length ? pill(list.some((n) => n.severity === 'critical') ? 'late' : list.some((n) => n.severity === 'warning') ? 'on_break' : 'brand', `${list.length} active`) : pill('on_duty', 'All clear');
     p.innerHTML = list.length ? `<ul class="note-list">${list.slice(0, limit).map(noteItem).join('')}</ul>${list.length > limit ? `<button class="btn btn-ghost btn-sm more-notes" data-open-bell>View all ${list.length} alerts</button>` : ''}`
-      : emptyState('All clear', 'check', 'No breaks running over, no missed check-ins.');
+      : emptyState('All clear', 'check', isEmployee() ? 'Nothing needs your attention.' : 'No breaks running over, no missed check-ins.');
   });
 }
 document.addEventListener('click', (e) => {
   const d = e.target.closest('[data-dismiss]');
-  if (d) { e.preventDefault(); e.stopPropagation(); N.dismissed.add(d.dataset.dismiss); saveDismissed(); renderBell(); renderNotePanels(); return; }
+  if (d) { e.preventDefault(); e.stopPropagation(); N.dismissed.add(d.dataset.dismiss); saveDismissed(); renderBell(); renderNotePanels(); markRead([d.dataset.dismiss]).catch(() => {}); return; }
   if (e.target.closest('[data-open-bell]')) { e.stopPropagation(); window.scrollTo(0, 0); toggleDropdown('note-dropdown', true); return; }
   if (e.target.closest('#bell')) { e.stopPropagation(); toggleDropdown('note-dropdown'); return; }
   if (e.target.closest('#user-btn')) { e.stopPropagation(); toggleDropdown('user-dropdown'); return; }
@@ -421,20 +428,23 @@ function toggleDropdown(id, force) {
 function closeDropdowns() { $$('.dropdown').forEach((d) => d.classList.add('hidden')); $$('[aria-controls]').forEach((b) => b.setAttribute('aria-expanded', 'false')); }
 
 /* ============================================================ router */
-const ALL = ['superadmin', 'owner', 'manager'];
-// Each role has its own panel: super admin -> owners; owner -> hotels and managers; manager -> one hotel.
-// Employees do not sign in (removed 2026-12-10): the manager records everything for them.
+const ALL = ['superadmin', 'owner', 'manager', 'employee'];
+// Each role has its own panel: super admin -> owners; owner -> hotels and managers; manager -> one hotel;
+// employee -> only their own record.
 const ROUTES = {
   dashboard: { title: 'Dashboard', icon: 'dashboard', roles: ALL,
-    render: (el) => (isAdmin() ? viewPlatformHome(el) : isOwner() ? viewOverview(el) : viewPropertyDashboard(el, S.me.property_id)) },
+    render: (el) => (isAdmin() ? viewPlatformHome(el) : isOwner() ? viewOverview(el) : isEmployee() ? viewEmployeeHome(el) : viewPropertyDashboard(el, S.me.property_id)) },
+  attendance: { title: 'My attendance', icon: 'list', roles: ['employee'], perm: 'history_view', render: (el) => viewMyAttendance(el) },
+  documents: { title: 'My documents', icon: 'note', roles: ['employee'], render: (el) => viewMyDocuments(el) },
+  notifications: { title: 'Notifications', icon: 'bell', roles: ['employee'], render: (el) => viewMyNotifications(el) },
   owners: { title: 'Owners', icon: 'briefcase', roles: ['superadmin'], render: viewOwners, detail: viewOwnerDetail },
   properties: { title: 'My Hotels', icon: 'building', roles: ['owner'], render: viewProperties, detail: viewOwnerHotel },
   managers: { title: 'Managers', icon: 'shield', roles: ['owner'], render: viewOwnerManagers, detail: (el, id) => viewProfile(el, id) },
   staff: { title: () => (isOwner() ? 'All Employees' : 'Staff'), icon: 'users', roles: ['owner', 'manager'], render: (el) => (isOwner() ? viewOwnerEmployees(el) : viewStaff(el)), detail: viewProfile },
   clock: { title: 'Time clock', icon: 'clock', roles: ['manager'], render: viewClock },
   breaks: { title: 'Breaks', icon: 'coffee', roles: ['manager'], render: viewBreaks },
-  shifts: { title: 'Shifts', icon: 'calendar', roles: ['manager'], render: viewShifts },
-  leave: { title: 'Leave', icon: 'plane', roles: ['manager'], render: viewLeave },
+  shifts: { title: () => (isEmployee() ? 'My shifts' : 'Shifts'), icon: 'calendar', roles: ['manager', 'employee'], render: (el) => (isEmployee() ? viewMyShifts(el) : viewShifts(el)) },
+  leave: { title: () => (isEmployee() ? 'My leave' : 'Leave'), icon: 'plane', roles: ['manager', 'employee'], render: (el) => (isEmployee() ? viewMyLeave(el) : viewLeave(el)) },
   departments: { title: 'Departments', icon: 'layers', roles: ['manager'], render: viewDepartments },
   logs: { title: () => (isOwner() ? 'Manager attendance' : 'Attendance logs'), icon: 'list', roles: ['owner', 'manager'], render: (el) => (isOwner() ? viewOwnerManagerLogs(el) : viewLogs(el)) },
   mytime: { title: 'My attendance', icon: 'timer', roles: ['manager'], render: (el) => viewProfile(el, S.me.staff_id) },
@@ -492,7 +502,8 @@ function navGroups() {
     ['Platform Management', ['settings', 'billing', 'system', 'profile']]]
     : isOwner() ? [['Overview', ['dashboard', 'properties', 'managers', 'staff']], ['Insights', ['logs', 'reports', 'announcements', 'audit']], ['Account', ['settings', 'profile']]]
     : isManager() ? [['Daily operations', ['dashboard', 'clock', 'breaks', 'shifts', 'leave', 'logs']], ['Team', ['staff', 'departments']], ['Insights', ['reports', 'audit']],
-      ['From the owner', ['announcements', 'settings']], ['Account', ['mytime', 'profile']]] : [];
+      ['From the owner', ['announcements', 'settings']], ['Account', ['mytime', 'profile']]]
+    : [['My work', ['dashboard', 'attendance', 'shifts', 'leave']], ['My record', ['documents', 'notifications', 'profile']]];
   return groups.map(([l, keys]) => [l, keys.filter(routeAllowed)]).filter(([, keys]) => keys.length);
 }
 function setCrumbs(list) { S.crumbs = list; renderCrumbs(); }
@@ -509,6 +520,7 @@ function renderShell(active) {
     `<a href="#/${k}" title="${esc(routeTitle(k))}" class="${k === active ? 'active' : ''}" ${k === active ? 'aria-current="page"' : ''}>${icon(ROUTES[k].icon)}<span>${esc(routeTitle(k))}</span></a>`).join('')}`).join('');
   const bottom = (isAdmin() ? [['dashboard', 'Home'], ['owners', 'Owners'], ['reports', 'Reports'], ['billing', 'Billing']]
     : isOwner() ? [['dashboard', 'Home'], ['properties', 'Hotels'], ['managers', 'Managers'], ['logs', 'Attendance']]
+    : isEmployee() ? [['dashboard', 'Home'], ['attendance', 'Attendance'], ['leave', 'Leave'], ['notifications', 'Alerts']]
     : [['dashboard', 'Home'], ['clock', 'Clock'], ['breaks', 'Breaks'], ['leave', 'Leave']]).filter(([k]) => routeAllowed(k));
   $('#app').className = '';
   $('#app').innerHTML = `
@@ -516,7 +528,7 @@ function renderShell(active) {
     <aside class="sidebar" id="sidebar">
       <a class="brand" href="#/dashboard"><span class="brand-mark">${icon('clock')}</span>
         <span class="brand-text"><span class="brand-name">Workforce Control</span><span class="brand-sub panel-name">${esc(PANEL[S.me.role])}</span></span></a>
-      <a class="side-user" href="#/profile" title="My Profile">${avatar(S.me.name, 'sm')}<span class="side-text"><b>${esc(S.me.name)}</b>
+      <a class="side-user" href="#/profile" title="My Profile">${meAvatar('sm')}<span class="side-text"><b>${esc(S.me.name)}</b>
         <span class="role-chip ${esc(S.me.role)}">${esc(ROLE_LABEL[S.me.role])}</span></span></a>
       ${isAdmin() ? '' : isOwner() ? (S.me.company ? `<div class="side-card"><span class="side-ic">${icon('briefcase')}</span><span class="side-text"><b>${esc(S.me.company)}</b><span>${S.props.length} propert${S.props.length === 1 ? 'y' : 'ies'}</span></span></div>` : '') : `<div class="side-card"><span class="side-ic">${icon('building')}</span><span class="side-text"><b>${esc(S.me.property_name)}</b><span>${esc(S.me.property_city || '')}</span></span></div>`}
       <nav class="nav" aria-label="Main">${navHtml}</nav>
@@ -540,9 +552,9 @@ function renderShell(active) {
         </div>
         ${themeBtn()}
         <div class="dd-wrap">
-          <button class="user-btn" id="user-btn" aria-haspopup="true" aria-controls="user-dropdown" aria-expanded="false" aria-label="Account menu">${avatar(S.me.name, 'sm')}<span class="user-name">${esc(firstName(S.me.name))}</span></button>
+          <button class="user-btn" id="user-btn" aria-haspopup="true" aria-controls="user-dropdown" aria-expanded="false" aria-label="Account menu">${meAvatar('sm')}<span class="user-name">${esc(firstName(S.me.name))}</span></button>
           <div class="dropdown user-dropdown hidden" id="user-dropdown">
-            <div class="dd-user">${avatar(S.me.name)}<div><b>${esc(S.me.name)}</b><span class="mono-sm">${esc(S.me.username)}</span><span class="role-tag">${esc(roleTag())}</span></div></div>
+            <div class="dd-user">${meAvatar()}<div><b>${esc(S.me.name)}</b><span class="mono-sm">${esc(S.me.username)}</span><span class="role-tag">${esc(roleTag())}</span></div></div>
             <a class="dd-item" href="#/profile">${icon('user')}My Profile</a>
             <a class="dd-item" href="#/profile">${icon('shield')}MFA &amp; sign-in security</a>
             <button class="dd-item" id="btn-pw">${icon('key')}Change password</button>
@@ -572,7 +584,7 @@ function renderShell(active) {
   $('#side-logout').onclick = logout;
   $('#btn-pw').onclick = () => { closeDropdowns(); changePasswordModal(false); };
   $('#banner-pw')?.addEventListener('click', () => changePasswordModal(false));
-  $('#dismiss-all').onclick = (e) => { e.stopPropagation(); visibleNotes().forEach((n) => N.dismissed.add(n.id)); saveDismissed(); renderBell(); renderNotePanels(); };
+  $('#dismiss-all').onclick = (e) => { e.stopPropagation(); const ids = visibleNotes().map((n) => n.id); ids.forEach((id) => N.dismissed.add(id)); saveDismissed(); renderBell(); renderNotePanels(); markRead(ids).catch(() => {}); };
   pollNotifications(); every(30000, pollNotifications);
 }
 
@@ -600,7 +612,7 @@ function myProfileModal(done = () => router()) {
 function changePasswordModal(forced) {
   openModal({
     title: forced ? 'Set a new password' : 'Change password',
-    sub: forced ? 'Your password was set by the owner. Choose your own to continue.' : 'Other devices signed in to this account will be signed out.',
+    sub: forced ? `Your password was set by ${isEmployee() ? 'your manager' : 'someone else'}. Choose your own to continue.` : 'Other devices signed in to this account will be signed out.',
     dismissable: !forced, submit: 'Update password',
     body: `<div class="field"><label for="pw-cur">Current password</label><input class="input" id="pw-cur" name="current" type="password" autocomplete="current-password" required></div>
       <div class="field"><label for="pw-new">New password</label><input class="input" id="pw-new" name="next" type="password" autocomplete="new-password" minlength="8" required>
@@ -646,9 +658,9 @@ function viewLogin() {
       <div class="row"><span class="brand-mark">${icon('clock')}</span><b class="login-brand">ShiftDesk</b></div>
       <div>
         <h2>Every shift,<br>accounted for.</h2>
-        <p>One platform for owners and every hotel manager - attendance, shifts, breaks and leave, each in its property's own time zone.</p>
+        <p>One platform for owners, hotel managers and their teams - attendance, shifts, breaks and leave, each in its property's own time zone.</p>
         <ul>
-          <li>${icon('check')}Managers record check-ins, breaks, check-outs and leave for their team</li>
+          <li>${icon('check')}Employees check in, take breaks and apply for leave from any device</li>
           <li>${icon('check')}Alerts when breaks run over or someone misses a shift</li>
           <li>${icon('check')}Late arrivals and overtime flagged automatically</li>
           <li>${icon('check')}Hours, overtime, breaks and leave reports with CSV, Excel and PDF export</li>
@@ -660,7 +672,7 @@ function viewLogin() {
       <div class="theme-float">${themeBtn()}</div>
       <form class="login-form" id="login-form" novalidate>
         <span class="brand-mark lg">${icon('clock')}</span>
-        <div><h1>Sign in</h1><p class="muted">Welcome back. Sign in to manage attendance.</p></div>
+        <div><h1>Sign in</h1><p class="muted">Welcome back.</p></div>
         <div class="field"><label for="l-user">Username</label><input class="input input-lg" id="l-user" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="name_manager_hotel@shiftdesk" required></div>
         <div class="field"><label for="l-pw">Password</label>
           <div class="input-group"><input class="input input-lg" id="l-pw" name="password" type="password" autocomplete="current-password" required>
@@ -670,8 +682,9 @@ function viewLogin() {
         <div class="login-help"><b>Your username</b>
           <span>Super admin: <code>firstname_admin@shiftdesk</code></span>
           <span>Owner: <code>firstname_owner@shiftdesk</code></span>
-          <span>Manager: <code>firstname_manager_hotelname@shiftdesk</code></span></div>
-        <p class="hint center">Forgot your password? Managers ask their owner; owners ask the ShiftDesk super admin.</p>
+          <span>Manager: <code>firstname_manager_hotelname@shiftdesk</code></span>
+          <span>Employee: <code>firstname_employee_hotelname@shiftdesk</code></span></div>
+        <p class="hint center">Forgot your password? Employees ask their manager; managers ask their owner; owners ask the ShiftDesk super admin.</p>
       </form>
     </section>
   </div>`;
@@ -899,6 +912,7 @@ const ACTION_LABEL = { 'auth.login': 'signed in', 'auth.login_failed': 'failed s
   'self.in': 'checked in', 'self.out': 'checked out', 'self.break_start': 'started a break', 'self.break_end': 'ended a break',
   'break.reviewed': 'reviewed an emergency/medical break', 'correction.requested': 'asked the owner to correct an entry', 'correction.approved': 'approved a correction request',
   'correction.rejected': 'rejected a correction request', 'correction.cancelled': 'cancelled a correction request', 'designation.created': 'added a job title', 'designation.deleted': 'removed a job title',
+  'document.uploaded': 'uploaded a document', 'document.deleted': 'deleted a document', 'document.opened': 'opened a staff document', 'document.approved': 'approved a document', 'document.rejected': 'rejected a document',
   'staff.photo_updated': 'updated a staff photo', 'staff.photo_removed': 'removed a staff photo', 'staff.assigned': 'shared an employee with another hotel', 'staff.unassigned': 'stopped sharing an employee',
   'auth.session_revoked': 'signed out a device', 'auth.sessions_revoked': 'signed out all other devices', 'user.recovery_code_used': 'signed in with a recovery code',
   'user.recovery_codes_created': 'made new recovery codes', 'property.details_updated': 'updated hotel phone/address' };
@@ -1258,9 +1272,12 @@ async function staffModal(s, pid, done) {
       if (f.elements.hourly_rate) body.hourly_rate = val(f, 'hourly_rate');
       if (f.elements.employment_status) body.employment_status = val(f, 'employment_status');
       if (!wd) throw new Error('Choose at least one working day');
-      const id = s ? (await api('PUT', `/api/staff/${s.id}`, body), s.id) : (await api('POST', '/api/staff', body)).id;
+      const r = await api(s ? 'PUT' : 'POST', s ? `/api/staff/${s.id}` : '/api/staff', body);
+      const id = s ? s.id : r.id;
       if (photo !== undefined) await api('PUT', `/api/staff/${id}/photo`, { data: photo });
-      close(); toast(s ? 'Profile updated' : `${body.name} added`); await done();
+      close(); await done();
+      if (r.username) openModal({ title: 'The username changed too', body: `<p class="muted">It is made from the first name. Tell ${esc(firstName(body.name))} to sign in with this username from now on:</p><p><code>${esc(r.username)}</code></p>`, submit: 'Done', cancel: '', onSubmit: async (f2, close2) => close2() });
+      else toast(s ? 'Profile updated' : `${body.name} added`);
     },
   });
 }
@@ -1312,7 +1329,7 @@ async function viewProfile(el, id) {
             ${dl('briefcase', `Job title at ${esc(s.property_name)}`, `${esc(s.position || 'Not set')}${isMgrAccount ? '<br><span class="faint">Runs this property</span>' : ''}`)}
             ${dl('layers', 'Department', s.department ? esc(s.department) : '<span class="faint">Not assigned</span>')}
             ${dl('building', 'Property', `${esc(s.property_name)}${s.assigned ? `<br><span class="faint">Home hotel: ${esc(s.home_property_name)} (their record is kept there)</span>` : ''}<br><span class="faint">${esc(tzShort(tz))} · local time ${esc(fTime(new Date(), tz))}</span>`)}
-            ${isMgrAccount ? dl('key', 'Sign-in', `<span class="pill brand">${icon('shield', 'pill-ic')}Manager account</span><br><code class="mono-sm">${esc(s.username)}</code>`) : dl('check', 'Employment status', `${empStatusPill(s.employment_status)}<br><span class="faint">Checked in and out by the hotel manager</span>`)}
+            ${isMgrAccount ? dl('key', 'Sign-in', `<span class="pill brand">${icon('shield', 'pill-ic')}Manager account</span><br><code class="mono-sm">${esc(s.username)}</code>`) : dl('check', 'Employment status', `${empStatusPill(s.employment_status)}`)}
             ${d.assignments.length ? dl('layers', 'Also works at', d.assignments.map((a) => `${esc(a.property_name)}${a.position ? ` · ${esc(a.position)}` : ''}`).join('<br>')) : ''}
           </dl></div>
           <div class="card"><div class="card-head"><h3>Contact &amp; details</h3></div><dl class="dl">
@@ -1324,6 +1341,8 @@ async function viewProfile(el, id) {
             ${dl('calendar', 'Hired', s.hire_date ? `${esc(fYmd(s.hire_date, { month: 'long', day: 'numeric', year: 'numeric' }))}<br><span class="faint">${esc(tenure(s.hire_date))}</span>` : '<span class="faint">Not recorded</span>')}
             ${s.notes ? dl('note', 'Notes', esc(s.notes)) : ''}
           </dl></div>
+          ${isManager() && !mine && !isMgrAccount && !s.assigned && can('employee_accounts') ? accountCard(s) : ''}
+          ${isManager() && !mine && !isMgrAccount && !s.assigned && can('staff_manage') ? '<div class="card" id="pf-docs"></div>' : ''}
           ${d.upcomingLeave.length ? `<div class="card"><div class="card-head"><div class="grow"><h3>Upcoming leave</h3></div></div><ul class="people">${d.upcomingLeave.map((l) => `<li><div class="person">${icon('plane')}<span class="grow"><span class="n">${esc(l.type)}</span><span class="s">${esc(fRange(l.start_date, l.end_date))}</span></span>${leavePill(l.status)}</div></li>`).join('')}</ul></div>` : ''}
           <div class="card"><div class="card-head"><div class="grow"><h3>Today</h3><div class="sub">${esc(fDateLong(new Date(), tz))}</div></div></div>
             ${d.today.length ? `<ol class="timeline">${d.today.map((e) => `<li class="${e.type}"><span class="tl-dot">${icon(EVENT[e.type].icon)}</span><div><b>${esc(EVENT[e.type].label)}</b>${e.reason_type ? ` · ${esc(e.reason_type)}` : ''} <span class="num muted">${esc(fTime(e.at, tz))}</span>
@@ -1354,6 +1373,8 @@ async function viewProfile(el, id) {
       $('#pf-acc-edit')?.addEventListener('click', async () => userModal(await account(), render));
       $('#pf-acc-reset')?.addEventListener('click', async () => resetModal(await account(), render));
     }
+    bindAccountCard(el, s, render);
+    if ($('#pf-docs')) staffDocuments($('#pf-docs'), s);
     $('#pf-leave')?.addEventListener('click', () => leaveModal({ staff: [s], done: render }));
     $$('[data-punch]', el).forEach((b) => b.addEventListener('click', () => punchModal(s, b.dataset.punch, tz, render)));
     bindExport('pf-exp', () => historyExport(s.name, d, tz));
@@ -2217,9 +2238,10 @@ async function viewOwnerSettings(el) {
           ${S.meta.breakReasons.map((r) => numField(`break_${r}`, r, s.break_limits[r] ?? 15, 5, 120, '')).join('')}</div></div>
         <div class="card"><div class="card-head"><div class="grow"><h3>${icon('clock', 'h-ic')}Breaks counted as work time</h3><div class="sub">Switched on: the break counts as work time in reports. Switched off: it is taken off the hours.</div></div></div>
           <div class="card-pad sec-stack">${S.meta.breakReasons.map((r) => `<div class="switch-row"><div class="grow"><b>${esc(r)}</b></div>${toggle(`paid.${r}`, (s.paid_breaks || []).includes(r), `${r} break counts as work time`, `paid-${r.replace(/\W/g, '')}`)}</div>`).join('')}</div></div>
-        ${Object.keys(d.permissions).filter((role) => role === 'manager').map((role) => permCard(role, 'What managers may do', 'Daily operations at their own hotel', 'shield')).join('')}
+        ${permCard('manager', 'What managers may do', 'Daily operations at their own hotel', 'shield')}
+        ${permCard('employee', 'What employees may do', 'In the Employee Portal, for their own record only', 'user')}
       </div>
-      <div class="banner info">${icon('shield')}<span><b>Always true:</b> a manager only sees their own hotel. Employees do not sign in; their manager records everything for them.</span></div>
+      <div class="banner info card-gap">${icon('shield')}<span><b>Always true:</b> a manager only sees their own hotel, and an employee only their own record. Managers can record attendance and leave for everyone, also for people without a sign-in.</span></div>
       <div class="save-bar"><div class="error-box hidden grow" id="os-err" role="alert"></div><button class="btn btn-primary" type="submit">${icon('check')}Save settings</button></div>
     </form>`;
   $('#os-form').addEventListener('submit', async (e) => {
@@ -2396,6 +2418,9 @@ async function viewSettings(el) {
           <div class="switch-row"><div class="grow"><b>Require MFA for all managers</b>
             <p class="hint">Managers who haven't turned it on are taken through the setup at their next sign-in, and can't turn it off.</p></div>
             ${toggle('require_2fa_managers', s.require_2fa_managers, 'Require MFA for all managers')}</div>
+          <div class="switch-row"><div class="grow"><b>Require MFA for all employees</b>
+            <p class="hint">Every employee then needs their own phone with an authenticator app to sign in. Their manager can reset it if a phone is lost.</p></div>
+            ${toggle('require_2fa_employees', s.require_2fa_employees, 'Require MFA for all employees')}</div>
           <div class="switch-row"><div class="grow"><b>Require MFA for all super admins</b>
             <p class="hint">${S.me.two_factor ? 'Every super admin account then needs a code from their phone to sign in.' : `Turn on MFA for your own account first, in <a href="#/profile">My Profile</a>.`}</p></div>
             ${S.me.two_factor ? toggle('require_2fa_admins', s.require_2fa_admins, 'Require MFA for all super admins') : `<span class="pill">Needs your MFA</span><input type="hidden" name="require_2fa_admins" value="">`}</div>
@@ -2420,7 +2445,7 @@ async function viewSettings(el) {
       const n = (k) => Number(val(f, k));
       const r = await api('PUT', '/api/settings', { platform_name: val(f, 'platform_name'), company_name: val(f, 'company_name'), timezone: val(f, 'timezone'),
         session_hours: n('session_hours'), require_2fa_owners: f.elements.require_2fa_owners.checked,
-        require_2fa_managers: f.elements.require_2fa_managers.checked, require_2fa_admins: f.elements.require_2fa_admins.type === 'checkbox' ? f.elements.require_2fa_admins.checked : false });
+        require_2fa_managers: f.elements.require_2fa_managers.checked, require_2fa_employees: f.elements.require_2fa_employees.checked, require_2fa_admins: f.elements.require_2fa_admins.type === 'checkbox' ? f.elements.require_2fa_admins.checked : false });
       S.settings = r.settings || r;
       toast('Platform settings saved'); router();
     } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); }
@@ -2438,12 +2463,12 @@ function toggle(name, on, label, id = `tg-${name}`) {
 /** Status line + switch for the signed-in user's own 2-step verification. */
 function twoFactorRow() {
   const on = S.me.two_factor;
-  const locked = on && ((isManager() && S.settings.require_2fa_managers) || (isAdmin() && S.settings.require_2fa_admins));
+  const locked = on && ((isManager() && S.settings.require_2fa_managers) || (isEmployee() && S.settings.require_2fa_employees) || (isOwner() && S.settings.require_2fa_owners) || (isAdmin() && S.settings.require_2fa_admins));
   return `<div class="switch-row tfa-row ${on ? 'on' : ''}">
     <span class="tfa-ic">${icon(on ? 'shield' : 'lock')}</span>
     <div class="grow"><b>2-step verification for my account</b>
       <p class="hint">${on ? `On since ${esc(fDateTime(S.me.two_factor_since, homeTz()))}. Signing in needs your password <b>and</b> a code from your phone.` : 'Off. Anyone who learns your password can sign in as you.'}
-      ${locked ? `<br>Required for every ${isAdmin() ? 'super admin' : 'manager'} by the platform's security policy.` : ''}</p></div>
+      ${locked ? `<br>Required for every ${isAdmin() ? 'super admin' : S.me.role} by the platform's security policy.` : ''}</p></div>
     ${pill(on ? 'on_duty' : 'late', on ? 'On' : 'Off')}
     ${locked ? '' : toggle('', on, '2-step verification for my account', 'tg-my2fa')}
   </div>`;
@@ -2573,7 +2598,7 @@ function twoFactorGuide() {
       <ul class="guide-tips">
         <li>${icon('clock')}<span>Codes change every 30 seconds. If one is about to change, wait for the next.</span></li>
         <li>${icon('alert')}<span>If codes are rejected, turn on <b>automatic date &amp; time</b> on your phone.</span></li>
-        <li>${icon('phone')}<span>New or lost phone? Use a recovery code, or ${isAdmin() ? 'ask another super admin' : isOwner() ? 'ask the ShiftDesk super admin' : 'ask your hotel’s owner'} to reset your 2-step verification, then set it up again.</span></li>
+        <li>${icon('phone')}<span>New or lost phone? Use a recovery code, or ${isAdmin() ? 'ask another super admin' : isOwner() ? 'ask the ShiftDesk super admin' : isEmployee() ? 'ask your manager' : 'ask your hotel’s owner'} to reset your 2-step verification, then set it up again.</span></li>
         <li>${icon('lock')}<span>ShiftDesk will never ask for your code by phone, text or email. Only type it on the sign-in page.</span></li>
       </ul>
     </div></div>`;
@@ -2581,17 +2606,17 @@ function twoFactorGuide() {
 
 /** My Profile (every role): account details, password, MFA and recent sign-ins. */
 async function viewMyProfile(el) {
-  const [activity, sessions] = await Promise.all([api('GET', '/api/me/activity'), api('GET', '/api/me/sessions')]);
+  const [activity, sessions, mine] = await Promise.all([api('GET', '/api/me/activity'), api('GET', '/api/me/sessions'), isEmployee() ? api('GET', '/api/me/details') : null]);
   const me = S.me;
   const row = (ic, k, v) => `<div class="dl-row"><span class="dl-ic">${icon(ic)}</span><div><dt>${k}</dt><dd>${v}</dd></div></div>`;
   el.innerHTML = `
     ${pageHead({ title: 'My Profile', sub: isAdmin() ? 'Your Super Admin profile, password and account security (MFA).' : 'Your profile, password and sign-in security.' })}
     <div class="settings-grid">
       <div class="settings-col">
-        <div class="card profile-card"><div class="pc-head">${avatar(me.name, 'xl')}<div class="grow"><h3>${esc(me.name)}</h3>
+        ${mine ? employeeProfileCards(mine) : `<div class="card profile-card"><div class="pc-head">${meAvatar('xl')}<div class="grow"><h3>${esc(me.name)}</h3>
           <span class="role-chip ${esc(me.role)}">${esc(ROLE_LABEL[me.role])}</span></div></div>
           <dl class="dl">
-            ${row('key', 'Username (for signing in)', `<code class="mono-sm">${esc(me.username)}</code> <button class="btn btn-xs btn-ghost" data-copy="${esc(me.username)}">${icon('copy')}Copy</button>`)}
+            ${row('key', 'Username (for signing in)', `<code class="mono-sm">${esc(me.username)}</code> <button class="btn btn-sm btn-ghost" data-copy="${esc(me.username)}">${icon('copy')}Copy</button>`)}
             ${row('mail', 'Email', me.email ? esc(me.email) : '<span class="faint">Not provided</span>')}
             ${me.staff_id || isOwner() ? row('phone', 'Contact number', me.phone ? `<a href="tel:${esc(me.phone.replace(/[^\d+]/g, ''))}">${esc(me.phone)}</a>`
     : me.role === 'manager' ? '<span class="faint">Not added yet</span> <button class="btn btn-xs btn-primary" id="mp-add-phone">Add contact number</button>' : '<span class="faint">Not provided</span>') : ''}
@@ -2600,7 +2625,7 @@ async function viewMyProfile(el) {
     : row('building', 'Property', `${esc(me.property_name)}<br><span class="faint">${esc(me.property_city || '')} · ${esc(tzShort(me.timezone))}</span>`)}
             ${me.position ? row('id', `Role at ${esc(me.property_name)}`, `${esc(me.position)}${me.department ? `<br><span class="faint">${esc(me.department)} department</span>` : ''}`) : ''}
           </dl>
-          <div class="card-pad row wrap"><button class="btn" id="mp-edit">${icon('edit')}Edit profile</button><button class="btn" id="mp-pw">${icon('key')}Change password</button></div></div>
+          <div class="card-pad row wrap"><button class="btn" id="mp-edit">${icon('edit')}Edit profile</button><button class="btn" id="mp-pw">${icon('key')}Change password</button></div></div>`}
         <div class="card"><div class="card-head"><div class="grow"><h3>${icon('shield', 'h-ic')}Multi-factor authentication (MFA)</h3><div class="sub">2-step verification with Google Authenticator or a similar app</div></div></div>
           <div class="card-pad sec-stack">${twoFactorRow()}
           ${me.two_factor ? `<div class="switch-row"><span class="tfa-ic">${icon('key')}</span><div class="grow"><b>Recovery codes</b><p class="hint">${me.recovery_codes_left} of 10 unused. Each one signs you in once if you lose your phone.</p></div>
@@ -2626,7 +2651,7 @@ async function viewMyProfile(el) {
   $('#mp-out-all')?.addEventListener('click', () => confirmModal('Sign out all other devices?', 'Every other browser and phone signed in to your account is signed out now. This device stays signed in.', 'Sign out others', async () => {
     const r = await api('POST', '/api/me/sessions/revoke-others'); toast(`${r.signed_out} device${r.signed_out === 1 ? '' : 's'} signed out`); router();
   }));
-  $('#mp-edit').onclick = () => myProfileModal();
+  if (mine) bindEmployeeProfile(el, mine); else $('#mp-edit').onclick = () => myProfileModal();
   $('#mp-add-phone')?.addEventListener('click', () => { myProfileModal(); setTimeout(() => $('#mp-phone')?.focus(), 50); });
   $('#mp-pw').onclick = () => changePasswordModal(false);
   $$('[data-copy]', el).forEach((b) => b.addEventListener('click', async () => { try { await navigator.clipboard.writeText(b.dataset.copy); toast('Username copied'); } catch { toast('Select the username and copy it', 'error'); } }));
@@ -2639,7 +2664,7 @@ async function viewForce2fa() {
   $('#app').innerHTML = `<div class="force-2fa"><div class="theme-float">${themeBtn()}</div>
     <form class="card force-card" id="f2-form" novalidate>
       <div class="row"><span class="brand-mark">${icon('shield')}</span><div class="grow"><h1>Set up 2-step verification</h1>
-        <p class="muted">${esc(S.settings.company_name)} requires it for every ${isAdmin() ? 'super admin' : 'manager'}. It takes about 2 minutes. You'll need your phone.</p></div></div>
+        <p class="muted">${esc(S.settings.company_name)} requires it for every ${isAdmin() ? 'super admin' : S.me.role}. It takes about 2 minutes. You'll need your phone.</p></div></div>
       <div class="signed-as">${icon('user')}<span>${esc(S.me.name)} · ${esc(S.me.username)}</span></div>
       <div id="f2-steps"><div class="skel skel-block"></div></div>
       <div class="error-box hidden" id="f2-err" role="alert"></div>
@@ -2944,16 +2969,17 @@ async function viewAnalytics(el) {
 /* ============================================================ roles & permissions (super admin, read-only) */
 async function viewRoles(el) {
   const d = await api('GET', '/api/roles');
-  const ROLE_IC = { superadmin: 'shield', owner: 'briefcase', manager: 'building' };
+  const ROLE_IC = { superadmin: 'shield', owner: 'briefcase', manager: 'building', employee: 'user' };
   const permCard = (role, title, sub) => `<div class="card"><div class="card-head"><div class="grow"><h3>${icon(ROLE_IC[role], 'h-ic')}${title}</h3><div class="sub">${sub}</div></div></div>
     <div class="card-pad sec-stack">${d.permissions[role].map((p) => `<div class="switch-row"><div class="grow"><b>${esc(p.label)}</b><p class="hint">${esc(p.description)}</p></div>${p.on ? pill('on_duty', 'On by default') : '<span class="pill inactive">Off by default</span>'}</div>`).join('')}</div></div>`;
   el.innerHTML = `
-    ${pageHead({ title: 'Roles & Permissions', sub: 'Three roles, each with its own panel. Every level only sees the level below it. Employees do not sign in; their manager records everything for them.' })}
+    ${pageHead({ title: 'Roles & Permissions', sub: 'Four roles, each with its own panel. Every level only sees the level below it.' })}
     <div class="role-grid">${d.roles.map((r) => `<div class="card role-card ${r.key}"><div class="rc-head"><span class="rc-ic">${icon(ROLE_IC[r.key])}</span><div class="grow"><h3>${esc(r.name)}</h3><span class="hint">${r.accounts} active account${r.accounts === 1 ? '' : 's'}</span></div></div>
       <p class="rc-scope">${esc(r.scope)}</p><ul class="rc-list">${r.does.map((x) => `<li>${icon('check')}<span>${esc(x)}</span></li>`).join('')}</ul></div>`).join('')}</div>
-    <div class="banner info">${icon('briefcase')}<span><b>Each owner decides what their managers may do</b>, under Settings in the Owner Panel. Below are the defaults a new owner starts with. ${d.ownersCustomised} owner${d.ownersCustomised === 1 ? ' has' : 's have'} changed them.</span></div>
+    <div class="banner info">${icon('briefcase')}<span><b>Each owner decides what their managers and employees may do</b>, under Settings in the Owner Panel. Below are the defaults a new owner starts with. ${d.ownersCustomised} owner${d.ownersCustomised === 1 ? ' has' : 's have'} changed them.</span></div>
     <div class="grid-2 even">
       ${permCard('manager', 'Hotel Manager - defaults', 'Daily operations within their own hotel')}
+      ${permCard('employee', 'Employee - defaults', 'Their own record only')}
     </div>`;
 }
 
@@ -3097,6 +3123,393 @@ async function viewSystem(el) {
     $('#sy-backup').onclick = async () => { try { const r = await api('POST', '/api/admin/backups'); toast(`Backup saved: ${r.name}`); draw(); } catch (e) { toast(e.message, 'error'); } };
   };
   await draw();
+}
+
+/* ============================================================ employee portal */
+// What a signed-in employee sees: only their own attendance, shifts, leave, documents and messages.
+/** The signed-in person's photo, or their initials. */
+const meAvatar = (size = '') => staffAvatar({ id: S.me.staff_id, name: S.me.name, has_photo: S.me.has_photo, photo_at: S.me.photo_at }, size);
+const fMonthDay = (ymd) => fYmd(ymd, { month: 'short', day: 'numeric' });
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+async function viewEmployeeHome(el) {
+  const tz = S.me.timezone;
+  let d; let loadedAt;
+  const workedNow = () => (d.staff.shift?.workedMs || 0) + (d.staff.status === 'on_duty' ? Date.now() - loadedAt : 0);
+  const actions = () => {
+    const s = d.staff;
+    const btn = (type, text) => `<button class="btn btn-lg ${EVENT[type].btn}" data-self="${type}">${icon(EVENT[type].icon)}${text}</button>`;
+    if (s.status === 'off' && d.onLeaveToday) return `<div class="banner info">${icon('plane')}<span>You're on approved <b>${esc(d.onLeaveToday.type.toLowerCase())} leave</b> today. Enjoy your time off.</span></div>`;
+    if (s.status === 'off' && s.shift_done) return shiftDoneNote();
+    if (!can('self_clock')) return '<p class="hint">Your manager records your check-ins, breaks and check-outs.</p>';
+    if (s.status === 'off') return btn('in', 'Check in');
+    return (s.status === 'on_duty' ? btn('break_start', 'Take a break') : btn('break_end', 'End break')) + btn('out', 'Check out');
+  };
+  const statusLine = () => {
+    const s = d.staff;
+    if (s.status === 'off') return s.last_at ? `Last activity ${esc(fDate(s.last_at, tz))}, ${esc(fTime(s.last_at, tz))}` : 'Nothing recorded yet';
+    return `Checked in at ${esc(fTime(s.in_at, tz))}${s.in_property_id && s.in_property_id !== s.property_id ? ` at ${esc(s.in_property_name)}` : ''} · worked <b class="num" id="eh-worked"></b>`;
+  };
+  const docNote = () => {
+    const x = d.documents; if (!x.missing && !x.rejected) return '';
+    return `<div class="banner warn">${icon('note')}<span class="grow"><b>${x.rejected ? `${plural(x.rejected, 'document')} to upload again` : `${plural(x.missing, 'required document')} missing`}</b> · your manager needs ${x.rejected || x.missing > 1 ? 'them' : 'it'} for your record.</span><a class="btn btn-sm" href="#/documents">Open documents</a></div>`;
+  };
+  const draw = async () => {
+    d = await api('GET', '/api/me/today'); loadedAt = Date.now();
+    const s = d.staff; const next = d.nextShift;
+    el.innerHTML = `
+      ${pageHead({ eyebrow: esc(fDateLong(new Date(), tz)), title: `${greeting(tz)}, ${esc(firstName(S.me.name))}`, sub: `<b>${esc(s.position || 'Team member')}</b> at ${esc(S.me.property_name)}${s.department ? ` · ${esc(s.department)}` : ''}` })}
+      ${docNote()}
+      <div class="clock-hero">
+        <div class="card hero-time"><div class="day" id="eh-day"></div><div class="big num" id="eh-time"></div>
+          <div class="meta"><span>${icon('building')} ${esc(S.me.property_name)}</span><span>${icon('clock')} ${esc(tzShort(tz))}</span></div></div>
+        <div class="card my-card"><div class="row">${meAvatar('lg')}<div class="grow"><h3>${esc(STATUS[s.status])}</h3><div class="hint">${statusLine()}</div></div>${pill(s.status)}</div>
+          ${s.status === 'on_break' ? `<div class="break-live">${icon('coffee')}<span class="grow"><b>${esc(s.last_reason || 'Break')}</b> since ${esc(fTime(s.last_at, tz))} · ${breakInfo(s).limit} min allowed</span><span id="eh-break"></span></div>` : ''}
+          <div class="actions">${actions()}</div></div>
+      </div>
+      <div class="tiles tiles-emp">
+        ${tile("Today's shift", d.onLeaveToday ? 'On leave' : d.worksToday ? fShiftShort(s.shift_start, s.shift_end) : 'Day off', d.worksToday && s.split_start ? `and ${fShiftShort(s.split_start, s.split_end)}` : `You work ${daysLabel(s.work_days).replace('Every', 'every')}`, null, 'clock')}
+        ${tile('Next shift', next ? (next.date === d.today ? 'Today' : next.date === addDays(d.today, 1) ? 'Tomorrow' : fYmd(next.date, { weekday: 'long' })) : '—', next ? `${fShiftShort(next.start, next.end)} · ${fMonthDay(next.date)}` : 'No shifts in the next two weeks', null, 'calendar')}
+        ${tile('This week', fHours(d.weekHours), `${plural(d.weekShifts, 'shift')} since Monday, breaks not counted`, null, 'timer')}
+        ${tile('Leave', d.leave.length ? fRange(d.leave[0].start_date, d.leave[0].end_date).replace(/, \d{4}$/, '') : 'None booked', d.leave.length ? `${d.leave[0].type} · ${d.leave[0].status === 'pending' ? 'waiting for your manager' : 'approved'}` : 'Apply under Leave', null, 'plane')}
+      </div>
+      <div class="grid-2 even">
+        <div class="card"><div class="card-head"><div class="grow"><h3>Today</h3><div class="sub">Every time recorded for you today</div></div>${can('history_view') ? '<a class="btn btn-ghost btn-sm" href="#/attendance">All attendance</a>' : ''}</div>
+          ${d.events.length ? `<ol class="timeline">${d.events.map((e) => `<li class="${e.type}"><span class="tl-dot">${icon(EVENT[e.type].icon)}</span><div><b>${esc(EVENT[e.type].label)}</b>${e.reason_type ? ` · ${esc(e.reason_type)}` : ''} <span class="num muted">${esc(fTime(e.at, tz))}</span>
+            ${e.late_minutes ? pill('late', `${e.late_minutes}m late`) : ''}${e.note ? `<div class="s">“${esc(e.note)}”</div>` : ''}</div></li>`).join('')}</ol>` : emptyState('Nothing recorded yet today', 'clock')}</div>
+        <div class="card"><div class="card-head"><div class="grow"><h3>${icon('bell', 'h-ic')}Notifications</h3></div><span data-note-count="emp"></span><a class="btn btn-ghost btn-sm" href="#/notifications">See all</a></div>
+          <div data-note-panel="emp" data-limit="5"></div></div>
+      </div>`;
+    $$('[data-self]', el).forEach((b) => b.addEventListener('click', () => selfPunchModal(b.dataset.self, d, async () => { await draw(); pollNotifications(); })));
+    renderNotePanels(); tick();
+  };
+  const tick = () => {
+    const t = $('#eh-time'); if (!t) return;
+    const now = new Date(); const [time, half] = fTimeSec(now, tz).split(/\s/);
+    t.innerHTML = `${esc(time)}<small>${esc(half || '')}</small>`; $('#eh-day').textContent = fDay(now, tz);
+    if ($('#eh-worked')) $('#eh-worked').textContent = fDur(workedNow());
+    if ($('#eh-break')) { const b = breakInfo(d.staff); $('#eh-break').innerHTML = pill(b.cls, b.text); }
+  };
+  await draw();
+  every(1000, tick);
+  // the manager may have recorded something in the meantime
+  every(30000, () => { if (!$('.modal-backdrop') && !document.hidden) draw().catch(() => {}); });
+}
+
+function selfPunchModal(type, d, done) {
+  const ev = EVENT[type]; const tz = S.me.timezone; const isBreak = type === 'break_start';
+  const reasons = S.meta.breakReasons; const limits = S.settings.break_limits || {};
+  let reason = reasons[0];
+  const worked = type === 'out' ? `<p class="hint">After checking out you can check in again at your next shift.</p>` : '';
+  openModal({
+    title: ev.title, sub: `${esc(S.me.position || 'Team member')} · ${esc(S.me.property_name)}`,
+    body: `<div class="stamp">${meAvatar('lg')}<div><div class="t" id="sp-time"></div><div class="d">${esc(fDateLong(new Date(), tz))} · ${esc(tzShort(tz))}</div></div></div>
+      ${type === 'in' && d.workplaces.length > 1 ? `<div class="field"><label for="sp-prop">Where are you working today?</label><select class="select" id="sp-prop" name="property_id">${d.workplaces.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select></div>` : ''}
+      ${isBreak ? `<div class="field"><span class="label">Reason</span><div class="chips" role="radiogroup" aria-label="Reason">${reasons.map((r, i) => `<button type="button" class="chip" role="radio" aria-checked="${i === 0}" aria-pressed="${i === 0}" data-reason="${esc(r)}">${esc(r)} <span class="count">${limits[r] ?? 15}m</span></button>`).join('')}</div></div>` : ''}
+      <div class="field"><label for="sp-note" id="sp-label">${isBreak ? 'Details' : 'Note'} (optional)</label><textarea class="textarea" id="sp-note" name="note" maxlength="300" placeholder="${{ in: 'e.g. Bus was delayed', out: 'e.g. Handed over to the evening shift', break_start: 'e.g. Lunch in the staff room', break_end: '' }[type]}"></textarea></div>${worked}`,
+    submit: `${icon(ev.icon)}Confirm ${ev.title.toLowerCase()}`, submitClass: ev.btn,
+    onOpen: (f) => {
+      const t = () => { $('#sp-time', f).textContent = fTimeSec(new Date(), tz); };
+      t(); const iv = setInterval(() => (document.body.contains(f) ? t() : clearInterval(iv)), 1000);
+      $$('[data-reason]', f).forEach((c) => c.addEventListener('click', () => {
+        reason = c.dataset.reason;
+        $$('[data-reason]', f).forEach((x) => { x.setAttribute('aria-checked', String(x === c)); x.setAttribute('aria-pressed', String(x === c)); });
+        $('#sp-label', f).textContent = S.meta.noteRequired.includes(reason) ? 'Details (required)' : 'Details (optional)';
+      }));
+      setTimeout(() => $('[data-submit]', f)?.focus(), 40); // one tap to confirm, without opening the phone's keyboard
+    },
+    onSubmit: async (f, close) => {
+      const r = await api('POST', '/api/me/punch', { type, note: val(f, 'note'), reason_type: isBreak ? reason : undefined, property_id: val(f, 'property_id') || undefined });
+      close(); toast(`${ev.label} at ${fTime(r.at, tz)}${r.late_minutes ? ` · ${r.late_minutes} min late` : ''}`); await done();
+    },
+  });
+}
+
+async function viewMyAttendance(el) {
+  let days = 30;
+  const draw = async () => {
+    const d = await api('GET', `/api/me/history?days=${days}`);
+    const s = d.staff; const tz = s.timezone; const st = d.stats;
+    el.innerHTML = `
+      ${pageHead({ title: 'My attendance', sub: 'Your hours, punctuality and every shift you worked. Is a time wrong? Ask your manager to correct it.' })}
+      <div class="row wrap range-row"><div class="seg" role="group" aria-label="Period">${[7, 14, 30, 90].map((n) => `<button class="seg-btn" data-days="${n}" aria-pressed="${n === days}">${n} days</button>`).join('')}</div>
+        <span class="grow hint">${esc(fMonthDay(d.from))} – ${esc(fYmd(d.to, { month: 'short', day: 'numeric', year: 'numeric' }))}</span>${exportButtons('ma-exp')}</div>
+      <div class="tiles">
+        ${tile('Hours worked', fHours(st.hours), `${plural(st.daysWorked, 'day')} · avg ${fHours(st.avgShift)} per shift`, null, 'timer')}
+        ${tile('On-time rate', st.onTimeRate == null ? '—' : `${st.onTimeRate}%`, st.late ? `${plural(st.late, 'late arrival')} · ${st.lateMinutes} min total` : 'No late arrivals', null, 'check')}
+        ${tile('Absences', st.absences, `of ${st.scheduledDays} scheduled days${st.leaveDays ? ` · ${st.leaveDays} on leave` : ''}`, st.absences ? 'critical' : null, st.absences ? null : 'calendar')}
+        ${tile('Breaks', st.breaks, `${fHours(st.breakHours)} in total`, null, 'coffee')}
+      </div>
+      <div class="card"><div class="card-head"><div class="grow"><h3>Hours per day</h3><div class="sub">Scheduled days with no hours are absences</div></div></div><div class="chart-box" id="ma-chart"></div></div>
+      <div class="card card-gap"><div class="card-head"><div class="grow"><h3>Shift history</h3><div class="sub">Check-in, check-out and breaks for every shift</div></div></div><div class="table-wrap">${historyTable(d, s, tz)}</div></div>`;
+    profileChart($('#ma-chart', el), d, days);
+    bindExport('ma-exp', () => historyExport(s.name, d, tz));
+    $$('[data-days]', el).forEach((b) => b.addEventListener('click', () => { days = Number(b.dataset.days); S.observers.forEach((o) => o.disconnect()); S.observers = []; draw().catch((e) => toast(e.message, 'error')); }));
+  };
+  await draw();
+}
+
+async function viewMyShifts(el) {
+  let week = '';
+  const draw = async () => {
+    const d = await api('GET', `/api/me/schedule${qs({ week })}`); week = d.start;
+    const r = d.rows[0];
+    const line = (x) => {
+      const on = x.scheduled && x.leave?.status !== 'approved';
+      const text = x.leave?.status === 'approved' ? `<b>${esc(x.leave.type)} leave</b>` : x.scheduled ? `<b>${esc(fSchedule(r, false))}</b>` : '<span class="faint">Day off</span>';
+      const right = x.leave ? leavePill(x.leave.status) : x.hours ? `<span class="num">${fHours(x.hours)} worked</span>${x.late ? pill('late', `${x.late}m late`) : ''}` : on && x.date < d.today ? pill('late', 'Absent') : x.date === d.today ? '<span class="pill brand">Today</span>' : '';
+      return `<li class="shift-day ${x.date === d.today ? 'is-today' : ''}"><span class="sd-date"><b>${esc(fYmd(x.date, { weekday: 'short' }))}</b><span>${esc(fMonthDay(x.date))}</span></span><span class="grow">${text}</span><span class="row wrap sd-right">${right}</span></li>`;
+    };
+    const shifts = r.days.filter((x) => x.scheduled && x.leave?.status !== 'approved').length;
+    el.innerHTML = `
+      ${pageHead({ title: 'My shifts', sub: 'Your weekly schedule, set by your manager.' })}
+      <div class="toolbar"><div class="seg"><button class="seg-btn" id="ms-prev" aria-label="Previous week">${icon('back')}</button><button class="seg-btn" id="ms-now">This week</button><button class="seg-btn" id="ms-next" aria-label="Next week">${icon('chevron')}</button></div>
+        <b>${esc(fRange(d.start, d.end))}</b><div class="grow"></div><span class="hint">${plural(shifts, 'shift')}</span></div>
+      <div class="card"><ul class="shift-days">${r.days.map(line).join('')}</ul></div>`;
+    $('#ms-prev').onclick = () => { week = addDays(week, -7); draw(); };
+    $('#ms-next').onclick = () => { week = addDays(week, 7); draw(); };
+    $('#ms-now').onclick = () => { week = ''; draw(); };
+  };
+  await draw();
+}
+
+async function viewMyLeave(el) {
+  const draw = async () => {
+    const all = await api('GET', '/api/me/leave');
+    const year = ymdIn(new Date(), homeTz()).slice(0, 4);
+    const daysOf = (st) => all.filter((l) => l.status === st && l.start_date.startsWith(year)).reduce((a, l) => a + dayCount(l.start_date, l.end_date), 0);
+    const waiting = all.filter((l) => l.status === 'pending').length;
+    el.innerHTML = `
+      ${pageHead({ title: 'My leave', sub: 'Apply for time off. Your manager approves or rejects it, and you get a notification.', actions: can('leave_apply') ? `<button class="btn btn-primary" id="ml-new">${icon('plus')}<span>Apply for leave</span></button>` : '' })}
+      ${can('leave_apply') ? '' : `<div class="banner info">${icon('plane')}<span>Ask your manager to record leave for you. Applying here is switched off at your hotel.</span></div>`}
+      <div class="tiles tiles-3">
+        ${tile('Waiting', waiting, waiting ? 'Your manager has not decided yet' : 'Nothing waiting', null, 'timer')}
+        ${tile(`Approved in ${year}`, plural(daysOf('approved'), 'day'), 'All kinds of leave together', null, 'check')}
+        ${tile(`Rejected in ${year}`, plural(daysOf('rejected'), 'day'), 'The reason is shown below', null, 'x')}
+      </div>
+      <div class="card"><div class="card-head"><h3>My applications</h3></div><div class="table-wrap">${all.length ? `<table class="table"><thead><tr><th>Dates</th><th>Type</th><th class="right">Days</th><th>Reason</th><th>Status</th><th></th></tr></thead><tbody>
+        ${all.map((l) => `<tr><td><span class="n2">${esc(fRange(l.start_date, l.end_date))}</span></td><td>${esc(l.type)}</td><td class="right num">${dayCount(l.start_date, l.end_date)}</td>
+          <td class="notes-cell">${esc(l.reason) || '<span class="faint">-</span>'}${l.decision_note ? `<div class="s">Manager: “${esc(l.decision_note)}”</div>` : ''}</td>
+          <td>${leavePill(l.status)}<span class="s">${l.status === 'pending' ? `sent ${esc(timeAgo(l.created_at).toLowerCase())}` : l.decided_by_name ? `by ${esc(l.decided_by_name)}` : ''}</span></td>
+          <td class="right">${l.status === 'pending' ? `<button class="btn btn-sm btn-ghost" data-cancel="${l.id}">Cancel request</button>` : ''}</td></tr>`).join('')}</tbody></table>` : emptyState('No leave yet', 'plane', can('leave_apply') ? 'Select "Apply for leave" to send your first application.' : '')}</div></div>`;
+    $('#ml-new')?.addEventListener('click', () => applyLeaveModal(draw));
+    $$('[data-cancel]', el).forEach((b) => b.addEventListener('click', () => confirmModal('Cancel this request?', 'Your manager will no longer see it as waiting.', 'Cancel request', async () => { await api('POST', `/api/me/leave/${b.dataset.cancel}/cancel`); toast('Request cancelled'); await draw(); })));
+  };
+  await draw();
+}
+function applyLeaveModal(done) {
+  const today = ymdIn(new Date(), homeTz());
+  openModal({
+    title: 'Apply for leave', sub: 'Your manager sees this straight away.',
+    body: `<div class="form-grid">
+      <div class="field full"><label for="al-type">Type of leave</label><select class="select" id="al-type" name="type">${S.meta.leaveTypes.map((t) => `<option>${esc(t)}</option>`).join('')}</select></div>
+      <div class="field"><label for="al-from">First day</label><input class="input" type="date" id="al-from" name="start_date" value="${addDays(today, 1)}" min="${addDays(today, -7)}" required></div>
+      <div class="field"><label for="al-to">Last day</label><input class="input" type="date" id="al-to" name="end_date" value="${addDays(today, 1)}" min="${addDays(today, -7)}" required></div>
+      <p class="hint full" id="al-days">1 day</p>
+      <div class="field full"><label for="al-reason">Reason</label><textarea class="textarea" id="al-reason" name="reason" maxlength="500" required placeholder="e.g. Family wedding out of state"></textarea></div></div>`,
+    submit: `${icon('plane')}Send to manager`,
+    onOpen: (f) => {
+      const sync = () => { const a = f.elements.start_date; const b = f.elements.end_date; if (b.value < a.value) b.value = a.value; $('#al-days', f).textContent = a.value && b.value ? plural(dayCount(a.value, b.value), 'day') : ''; };
+      f.elements.start_date.addEventListener('change', sync); f.elements.end_date.addEventListener('change', sync);
+    },
+    onSubmit: async (f, close) => {
+      await api('POST', '/api/me/leave', { type: val(f, 'type'), start_date: val(f, 'start_date'), end_date: val(f, 'end_date'), reason: val(f, 'reason') });
+      close(); toast('Leave application sent to your manager'); await done();
+    },
+  });
+}
+
+/* ---------- documents: shared by the employee's page and the manager's staff page ---------- */
+const docPill = (st) => ({ pending: pill('on_break', 'Waiting for check'), approved: pill('on_duty', 'Approved'), rejected: pill('late', 'Upload again') }[st] || '');
+const docType = (key) => S.meta.documentTypes.find((t) => t.key === key) || { key, label: key };
+const docExpiry = (doc) => {
+  if (!doc.expires_on) return ''; const today = ymdIn(new Date(), homeTz()); const text = fYmd(doc.expires_on, { month: 'short', day: 'numeric', year: 'numeric' });
+  return doc.expires_on < today ? ` · <span class="warn-text">expired ${esc(text)}</span>` : doc.expires_on <= addDays(today, 30) ? ` · <span class="warn-text">expires ${esc(text)}</span>` : ` · expires ${esc(text)}`;
+};
+const docOpenBtn = (doc) => (doc.mime === 'application/pdf'
+  ? `<a class="btn btn-sm" href="/api/documents/${doc.id}/file" download="${esc(doc.file_name)}">${icon('download')}Download</a>`
+  : `<button class="btn btn-sm" type="button" data-doc-view="${doc.id}" data-name="${esc(doc.file_name)}">${icon('eye')}View</button>`);
+function bindDocView(root) {
+  $$('[data-doc-view]', root).forEach((b) => b.addEventListener('click', () => openModal({
+    title: b.dataset.name, wide: true, submit: '', cancel: 'Close',
+    body: `<img class="doc-preview" src="/api/documents/${b.dataset.docView}/file" alt="${esc(b.dataset.name)}"><p><a class="btn btn-sm" href="/api/documents/${b.dataset.docView}/file" download="${esc(b.dataset.name)}">${icon('download')}Download</a></p>`,
+  })));
+}
+async function viewMyDocuments(el) {
+  const draw = async () => {
+    const { documents } = await api('GET', '/api/me/documents');
+    const required = S.meta.documentTypes.filter((t) => t.required);
+    const have = required.filter((t) => documents.some((x) => x.type === t.key && x.status !== 'rejected')).length;
+    const item = (t, doc) => `<li class="doc-item"><span class="dl-ic">${icon(doc ? 'note' : 'plus')}</span>
+      <div class="grow"><b>${esc(t.label)}</b>${doc ? `<div class="s">${esc(doc.file_name)} · ${esc(fBytes(doc.size))} · uploaded ${esc(fDate(doc.created_at, homeTz()))}${docExpiry(doc)}</div>${doc.review_note ? `<div class="s ${doc.status === 'rejected' ? 'warn-text' : ''}">Manager: “${esc(doc.review_note)}”</div>` : ''}` : `<div class="s">${esc(t.hint)}</div>`}</div>
+      ${doc ? docPill(doc.status) : t.required ? pill('late', 'Missing') : ''}
+      <div class="row wrap doc-actions">${doc ? docOpenBtn(doc) : ''}${!doc || !t.multiple ? `<button class="btn btn-sm ${doc && doc.status !== 'rejected' ? '' : 'btn-primary'}" data-upload="${t.key}">${doc ? 'Replace' : 'Upload'}</button>` : ''}
+        ${doc && doc.status !== 'approved' ? `<button class="btn btn-sm btn-ghost btn-icon" data-del="${doc.id}" aria-label="Delete ${esc(doc.file_name)}">${icon('trash')}</button>` : ''}</div></li>`;
+    const extra = S.meta.documentTypes.filter((t) => !t.required);
+    const extraItems = extra.flatMap((t) => documents.filter((x) => x.type === t.key).map((x) => item(t, x)));
+    el.innerHTML = `
+      ${pageHead({ title: 'My documents', sub: 'PDF, JPEG or PNG, up to 3 MB each. Only you and your hotel manager can open them.', actions: `<button class="btn btn-primary" id="md-new">${icon('plus')}<span>Upload document</span></button>` })}
+      <div class="card"><div class="card-head"><div class="grow"><h3>Required documents</h3><div class="sub">${have} of ${required.length} handed in</div></div><span class="meter doc-meter"><span class="meter-fill" data-w="${Math.round((have / required.length) * 100)}"></span></span></div>
+        <ul class="doc-list">${required.map((t) => item(t, documents.find((x) => x.type === t.key))).join('')}</ul></div>
+      <div class="card card-gap"><div class="card-head"><div class="grow"><h3>Certificates and other documents</h3><div class="sub">Add as many as you need</div></div></div>
+        ${extraItems.length ? `<ul class="doc-list">${extraItems.join('')}</ul>` : emptyState('None added', 'note', 'For example a food handler card or a first aid certificate.')}</div>`;
+    setMeters(el); bindDocView(el);
+    $('#md-new').onclick = () => uploadDocumentModal(null, documents, draw);
+    $$('[data-upload]', el).forEach((b) => b.addEventListener('click', () => uploadDocumentModal(b.dataset.upload, documents, draw)));
+    $$('[data-del]', el).forEach((b) => b.addEventListener('click', () => confirmModal('Delete this document?', 'The file is removed for you and your manager.', 'Delete', async () => { await api('DELETE', `/api/me/documents/${b.dataset.del}`); toast('Document deleted'); await draw(); pollNotifications(); })));
+  };
+  await draw();
+}
+/** Reads a chosen file as a data: URL. Large photos (phone cameras) are made smaller so they fit the limit. */
+function readDocumentFile(file) {
+  const read = () => new Promise((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(r.result); r.onerror = () => reject(new Error('That file could not be read')); r.readAsDataURL(file); });
+  const isImage = /^image\/(jpeg|png|webp)$/.test(file.type);
+  if (!isImage && file.type !== 'application/pdf') return Promise.reject(new Error('Choose a PDF, JPEG or PNG file'));
+  if (!isImage || (file.size <= 1_500_000 && file.type !== 'image/webp')) {
+    return file.size > S.meta.maxDocumentBytes ? Promise.reject(new Error('This file is too large. The limit is 3 MB.')) : read();
+  }
+  if (file.size > 25 * 1024 * 1024) return Promise.reject(new Error('That picture is too large (max 25 MB)'));
+  return read().then((url) => new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onerror = () => reject(new Error('That picture could not be read'));
+    img.onload = () => {
+      const k = Math.min(1, 2200 / Math.max(img.width, img.height)); const c = document.createElement('canvas');
+      c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+      const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
+      resolve(c.toDataURL('image/jpeg', 0.85));
+    };
+    img.src = url;
+  }));
+}
+function uploadDocumentModal(type, documents, done) {
+  const types = S.meta.documentTypes;
+  const first = type || (types.find((t) => t.required && !documents.some((x) => x.type === t.key)) || types.find((t) => t.multiple)).key;
+  openModal({
+    title: type ? `Upload: ${docType(type).label}` : 'Upload a document', sub: 'Your manager checks it and you get a notification.',
+    body: `<div class="field ${type ? 'hidden' : ''}"><label for="du-type">Kind of document</label><select class="select" id="du-type" name="type">${types.map((t) => `<option value="${t.key}" ${t.key === first ? 'selected' : ''}>${esc(t.label)}</option>`).join('')}</select></div>
+      <div class="field"><label for="du-file">File</label><input class="input file-input" type="file" id="du-file" name="file" accept="application/pdf,image/jpeg,image/png,image/webp" required><span class="hint" id="du-hint"></span></div>
+      <div class="field" id="du-exp-wrap"><label for="du-exp">Expiry date (if it has one)</label><input class="input" type="date" id="du-exp" name="expires_on" min="${ymdIn(new Date(), homeTz())}"></div>
+      <p class="hint hidden" id="du-replace">${icon('refresh')} This replaces the one you uploaded before, and your manager checks the new one.</p>`,
+    submit: 'Upload',
+    onOpen: (f) => {
+      const sync = () => { const t = docType(f.elements.type.value); $('#du-hint', f).textContent = `${t.hint}. A clear photo is fine.`; $('#du-exp-wrap', f).classList.toggle('hidden', !t.expires);
+        $('#du-replace', f).classList.toggle('hidden', t.multiple || !documents.some((x) => x.type === t.key)); };
+      f.elements.type.addEventListener('change', sync); sync();
+    },
+    onSubmit: async (f, close) => {
+      const file = f.elements.file.files[0]; if (!file) throw new Error('Choose a file first');
+      const t = docType(f.elements.type.value);
+      await api('POST', '/api/me/documents', { type: t.key, data: await readDocumentFile(file), file_name: file.name, expires_on: t.expires ? val(f, 'expires_on') : '' });
+      close(); toast('Document uploaded'); await done(); pollNotifications();
+    },
+  });
+}
+
+async function viewMyNotifications(el) {
+  const draw = async () => {
+    const { alerts, messages } = await api('GET', '/api/me/notifications');
+    const unread = messages.filter((m) => !m.read);
+    const row = (n) => `<li class="note-item ${n.severity} ${n.read ? 'is-read' : ''}"><span class="note-ic">${icon(NOTE_ICON[n.type] || 'bell')}</span>
+      <a class="note-body" href="${esc(n.link || '#/notifications')}" ${n.id.startsWith('n:') ? `data-open-note="${esc(n.id)}"` : ''}><span class="note-title">${esc(n.title)}</span>${n.message ? `<span class="note-msg">${esc(n.message)}</span>` : ''}<span class="note-meta">${esc(timeAgo(n.at))}</span></a>
+      ${n.read === false ? `<button class="btn btn-ghost btn-sm" data-read="${esc(n.id)}">Mark as read</button>` : ''}</li>`;
+    el.innerHTML = `
+      ${pageHead({ title: 'Notifications', sub: 'What needs your attention, and messages about your leave, documents, shifts and attendance.', actions: unread.length ? `<button class="btn" id="mn-all">${icon('check')}<span>Mark all as read</span></button>` : '' })}
+      ${alerts.length ? `<div class="card"><div class="card-head"><div class="grow"><h3>Needs attention</h3><div class="sub">These disappear by themselves once done</div></div></div><ul class="note-list">${alerts.map(row).join('')}</ul></div>` : ''}
+      <div class="card ${alerts.length ? 'card-gap' : ''}"><div class="card-head"><div class="grow"><h3>Messages</h3><div class="sub">${unread.length ? `${unread.length} unread` : 'All read'}</div></div></div>
+        ${messages.length ? `<ul class="note-list">${messages.map(row).join('')}</ul>` : emptyState('No messages yet', 'bell', 'You hear here when your manager decides on leave, checks a document or changes your shift.')}</div>`;
+    const read = async (ids) => { try { await markRead(ids); await draw(); } catch (e) { toast(e.message, 'error'); } };
+    $('#mn-all')?.addEventListener('click', () => read(unread.map((m) => m.id)));
+    $$('[data-read]', el).forEach((b) => b.addEventListener('click', () => read([b.dataset.read])));
+    $$('[data-open-note]', el).forEach((a) => a.addEventListener('click', () => { markRead([a.dataset.openNote]).catch(() => {}); }));
+  };
+  await draw();
+}
+
+/* ---------- employee profile: photo, contact details and emergency contact (part of My Profile) ---------- */
+function employeeProfileCards(d) {
+  const me = S.me; const none = '<span class="faint">Not provided</span>';
+  const row = (ic, k, v) => `<div class="dl-row"><span class="dl-ic">${icon(ic)}</span><div><dt>${k}</dt><dd>${v}</dd></div></div>`;
+  const mgr = S.props[0]?.managers; const desk = S.props[0]?.phone;
+  return `<div class="card profile-card"><div class="pc-head">${meAvatar('xl')}<div class="grow"><h3>${esc(me.name)}</h3><span class="role-chip employee">${esc(d.position || 'Employee')}</span>
+        <div class="row wrap photo-btns"><label class="btn btn-sm" for="ep-photo">${icon('user')}${me.has_photo ? 'Change photo' : 'Add photo'}</label><input class="sr-only" type="file" id="ep-photo" accept="image/jpeg,image/png,image/webp">
+          ${me.has_photo ? `<button class="btn btn-sm btn-ghost" id="ep-photo-rm">${icon('trash')}Remove</button>` : ''}</div></div></div>
+      <dl class="dl">
+        ${row('key', 'Username (for signing in)', `<code class="mono-sm">${esc(me.username)}</code> <button class="btn btn-sm btn-ghost" data-copy="${esc(me.username)}">${icon('copy')}Copy</button>`)}
+        ${row('id', 'Employee ID', esc(empId(d.id)))}
+        ${row('building', 'Hotel', `${d.workplaces.map((w) => esc(w.name)).join('<br>')}${d.department ? `<br><span class="faint">${esc(d.department)} department</span>` : ''}`)}
+        ${row('clock', 'Schedule', `${esc(fSchedule(d, false))}<br><span class="faint">${esc(daysLabel(d.work_days))}</span>`)}
+        ${row('calendar', 'Employment', `${empStatusPill(d.employment_status)}${d.hire_date ? ` <span class="faint">since ${esc(fYmd(d.hire_date, { month: 'long', day: 'numeric', year: 'numeric' }))}</span>` : ''}`)}
+        ${row('user', 'Your manager', `${esc(mgr || '-')}${desk ? `<br><a href="tel:${esc(desk.replace(/[^\d+]/g, ''))}">${esc(desk)}</a> <span class="faint">(front desk)</span>` : ''}`)}
+      </dl><div class="card-pad row wrap"><button class="btn" id="mp-pw">${icon('key')}Change password</button><a class="btn" href="#/documents">${icon('note')}My documents</a></div></div>
+    <div class="card"><div class="card-head"><div class="grow"><h3>${icon('phone', 'h-ic')}Contact details</h3><div class="sub">Your manager uses these to reach you</div></div><button class="btn btn-sm" id="ep-edit">${icon('edit')}Edit</button></div>
+      <dl class="dl">${row('phone', 'Phone', d.phone ? esc(d.phone) : none)}${row('mail', 'Email', d.email ? esc(d.email) : none)}${row('pin', 'Home address', d.address ? esc(d.address) : none)}
+        ${row('heart', 'Emergency contact', d.emergency_name || d.emergency_phone ? `${esc(d.emergency_name)}${d.emergency_phone ? `<br>${esc(d.emergency_phone)}` : ''}` : none)}</dl></div>`;
+}
+function bindEmployeeProfile(el, d) {
+  const savePhoto = async (data) => { try { S.me = (await api('PUT', '/api/me/photo', { data })).user; toast(data ? 'Photo saved' : 'Photo removed'); router(); } catch (e) { toast(e.message, 'error'); } };
+  $('#ep-photo', el).addEventListener('change', async (e) => { const file = e.target.files[0]; if (!file) return; try { await savePhoto(await resizePhoto(file)); } catch (err) { toast(err.message, 'error'); } });
+  $('#ep-photo-rm', el)?.addEventListener('click', () => confirmModal('Remove your photo?', 'Your initials are shown instead.', 'Remove', () => savePhoto(null)));
+  $('#ep-edit', el).onclick = () => openModal({
+    title: 'Edit contact details', sub: 'Name, job title and schedule are kept by your manager.',
+    body: `<div class="form-grid"><div class="field"><label for="ec-phone">Phone *</label><input class="input" id="ec-phone" name="phone" type="tel" maxlength="25" autocomplete="tel" required value="${esc(d.phone)}" placeholder="(305) 555-0123"></div>
+      <div class="field"><label for="ec-email">Email</label><input class="input" id="ec-email" name="email" type="email" maxlength="120" autocomplete="email" value="${esc(d.email)}"></div>
+      <div class="field full"><label for="ec-addr">Home address</label><input class="input" id="ec-addr" name="address" maxlength="160" autocomplete="street-address" value="${esc(d.address)}"></div></div>
+      <div class="form-section">Emergency contact</div>
+      <div class="form-grid"><div class="field"><label for="ec-en">Name and relation</label><input class="input" id="ec-en" name="emergency_name" maxlength="100" value="${esc(d.emergency_name)}" placeholder="Maria Lopez (Mother)"></div>
+      <div class="field"><label for="ec-ep">Phone</label><input class="input" id="ec-ep" name="emergency_phone" type="tel" maxlength="25" value="${esc(d.emergency_phone)}"></div></div>`,
+    onSubmit: async (f, close) => {
+      const r = await api('PUT', '/api/me/details', Object.fromEntries(['phone', 'email', 'address', 'emergency_name', 'emergency_phone'].map((k) => [k, val(f, k)])));
+      S.me = r.user; close(); toast('Contact details saved'); router();
+    },
+  });
+}
+
+/* ---------- manager: an employee's sign-in and documents, on their staff page ---------- */
+function accountCard(s) {
+  const has = s.account_role === 'employee';
+  return `<div class="card"><div class="card-head"><div class="grow"><h3>${icon('key', 'h-ic')}Employee sign-in</h3><div class="sub">${has ? 'For their own attendance, leave and documents' : 'No sign-in yet'}</div></div>${has ? (s.account_active ? pill('on_duty', 'On') : '<span class="pill inactive">Off</span>') : ''}</div>
+    <div class="card-pad sec-stack">${has ? `<div><code class="mono-sm">${esc(s.username)}</code><p class="hint">Last signed in: ${esc(timeAgo(s.account_last_login).toLowerCase())} · 2-step verification ${s.account_2fa ? 'on' : 'off'}</p></div>
+      <div class="row wrap"><button class="btn btn-sm" data-acc="reset">${icon('key')}Reset password</button>${s.account_2fa ? `<button class="btn btn-sm" data-acc="2fa">${icon('phone')}Reset 2-step</button>` : ''}
+        <button class="btn btn-sm ${s.account_active ? 'btn-ghost' : ''}" data-acc="toggle">${s.account_active ? 'Turn access off' : 'Turn access on'}</button></div>`
+    : s.active ? `<p class="hint">With a sign-in, ${esc(firstName(s.name))} can check in and out, see their hours, apply for leave and hand in documents.</p><div><button class="btn btn-primary btn-sm" data-acc="create">${icon('plus')}Create sign-in</button></div>` : '<p class="hint">Make this person active first.</p>'}</div></div>`;
+}
+function bindAccountCard(root, s, done) {
+  const url = `/api/staff/${s.id}/account`;
+  const password = (title, sub, submit, send) => openModal({
+    title, sub, submit,
+    body: `<div class="field"><label for="ac-pw">Temporary password</label><div class="input-group"><input class="input num" id="ac-pw" name="password" value="${esc(genPassword())}" required><button type="button" class="btn" id="ac-gen">${icon('refresh')}New</button></div>
+      <span class="hint">They choose their own password when they first sign in.</span></div>`,
+    onOpen: (f) => { $('#ac-gen', f).onclick = () => { f.elements.password.value = genPassword(); }; },
+    onSubmit: async (f, close) => { const pw = f.elements.password.value; const username = await send(pw); close(); await done(); credentialsModal(s.name, username, pw); },
+  });
+  $$('[data-acc]', root).forEach((b) => b.addEventListener('click', () => {
+    const name = firstName(s.name);
+    if (b.dataset.acc === 'create') password(`Sign-in for ${s.name}`, `Username: <code>${esc(usernamePreview(s.name, 'employee', s.property_name))}</code> (a number is added if it is taken)`, 'Create sign-in', async (pw) => (await api('POST', url, { password: pw })).username);
+    if (b.dataset.acc === 'reset') password(`Reset password - ${s.name}`, 'They are signed out everywhere.', 'Reset password', async (pw) => { await api('PUT', url, { password: pw }); return s.username; });
+    if (b.dataset.acc === '2fa') confirmModal('Reset 2-step verification?', `Only do this if ${name} lost or changed their phone and you are sure it is them. They can then sign in with just their password and set it up again.`, 'Reset 2-step', async () => { await api('PUT', url, { reset_2fa: true }); toast('2-step verification reset'); await done(); });
+    if (b.dataset.acc === 'toggle') {
+      if (!s.account_active) api('PUT', url, { active: true }).then(() => { toast(`${name} can sign in again`); return done(); }).catch((e) => toast(e.message, 'error'));
+      else confirmModal('Turn access off?', `${name} is signed out now and cannot sign in. Their staff record and history stay.`, 'Turn access off', async () => { await api('PUT', url, { active: false }); toast('Access turned off'); await done(); });
+    }
+  }));
+}
+async function staffDocuments(box, s) {
+  const draw = async () => {
+    const { documents, missing } = await api('GET', `/api/staff/${s.id}/documents`);
+    box.innerHTML = `<div class="card-head"><div class="grow"><h3>${icon('note', 'h-ic')}Documents</h3><div class="sub">${missing.length ? `Missing: ${esc(missing.map((k) => docType(k).label).join(', '))}` : 'All required documents handed in'}</div></div></div>
+      ${documents.length ? `<ul class="doc-list compact">${documents.map((x) => `<li class="doc-item"><div class="grow"><b>${esc(docType(x.type).label)}</b><div class="s">${esc(fDate(x.created_at, s.timezone))}${docExpiry(x)}</div>${x.review_note ? `<div class="s">“${esc(x.review_note)}”</div>` : ''}</div>${docPill(x.status)}
+        <div class="row wrap doc-actions">${docOpenBtn(x)}${x.status !== 'approved' ? `<button class="btn btn-sm btn-in" data-doc-ok="${x.id}">${icon('check')}Approve</button>` : ''}${x.status !== 'rejected' ? `<button class="btn btn-sm btn-ghost" data-doc-no="${x.id}">Reject</button>` : ''}</div></li>`).join('')}</ul>`
+    : emptyState('Nothing handed in yet', 'note', s.account_role === 'employee' ? 'They upload documents under My documents.' : 'Create a sign-in so they can upload documents.')}`;
+    bindDocView(box);
+    const review = async (id, body) => { await api('POST', `/api/documents/${id}/review`, body); toast(body.decision === 'approved' ? 'Document approved' : 'Document rejected'); await draw(); pollNotifications(); };
+    $$('[data-doc-ok]', box).forEach((b) => b.addEventListener('click', () => review(b.dataset.docOk, { decision: 'approved' }).catch((e) => toast(e.message, 'error'))));
+    $$('[data-doc-no]', box).forEach((b) => b.addEventListener('click', () => openModal({
+      title: 'Reject document', submit: 'Reject', submitClass: 'btn-danger',
+      body: `<div class="field"><label for="dr-note">What is wrong with it? ${esc(firstName(s.name))} sees this.</label><textarea class="textarea" id="dr-note" name="note" maxlength="300" required placeholder="e.g. The photo is blurred, please take a new one"></textarea></div>`,
+      onSubmit: async (f, close) => { await review(b.dataset.docNo, { decision: 'rejected', note: val(f, 'note') }); close(); },
+    })));
+  };
+  try { await draw(); } catch (e) { box.innerHTML = emptyState(e.message, 'alert'); }
 }
 
 /* ============================================================ responsive tables */

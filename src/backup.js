@@ -8,7 +8,7 @@ import { db, tx, DATA_DIR, IS_SERVERLESS } from './db.js';
 
 /** Every table, parents before children. login_attempts, pending_2fa and error_log are short-lived and not backed up. */
 export const TABLES = ['settings', 'plans', 'properties', 'users', 'departments', 'designations', 'staff', 'staff_assignments', 'events',
-  'break_reviews', 'correction_requests', 'leave_requests', 'break_requests', 'sessions', 'recovery_codes', 'audit', 'announcements',
+  'break_reviews', 'correction_requests', 'leave_requests', 'break_requests', 'staff_documents', 'staff_notifications', 'sessions', 'recovery_codes', 'audit', 'announcements',
   'subscriptions', 'invoices', 'owner_settings', 'owner_subscriptions', 'owner_invoices'];
 export const FORMAT = 'shiftdesk-backup';
 
@@ -111,7 +111,8 @@ export const useSupabase = () => !!(SUPA_URL() && SUPA_KEY());
 export const storageLabel = () => (useSupabase() ? `Supabase Storage, bucket "${BUCKET()}"` : `Local folder ${LOCAL_DIR}`);
 const kindOf = (name) => (name.includes('-auto-') ? 'Automatic' : name.includes('-before-') ? 'Before restore' : 'Manual');
 
-async function supa(method, p, body, headers = {}) {
+export const storageBucket = () => BUCKET();
+export async function supa(method, p, body, headers = {}) {
   const res = await fetch(`${SUPA_URL()}/storage/v1/${p}`, {
     method, body,
     headers: { apikey: SUPA_KEY(), Authorization: `Bearer ${SUPA_KEY()}`, ...headers },

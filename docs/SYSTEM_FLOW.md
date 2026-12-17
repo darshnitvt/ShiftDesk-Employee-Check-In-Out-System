@@ -1,7 +1,7 @@
 # ShiftDesk: how the system works
 
-ShiftDesk records staff attendance for hotels and motels. Three kinds of people sign in, each with their own panel.
-Employees don't sign in: their hotel manager records their attendance for them.
+ShiftDesk records staff attendance for hotels and motels. Four kinds of people sign in, each with their own panel.
+Employees check themselves in and out; a manager can also do it for them, for example for people without a sign-in.
 
 This document shows the system as simple flowcharts: who uses it, what each module does, and how the main tasks
 flow from start to finish. The diagrams display on GitHub. To see them locally, open
@@ -16,7 +16,7 @@ flow from start to finish. The diagrams display on GitHub. To see them locally, 
 | **Super Admin** | Yes | Runs the ShiftDesk platform: creates owners, bills them, keeps the system healthy. Never sees hotel staff or attendance. |
 | **Owner** | Yes | Owns one or more hotels: follows their managers, sets the attendance rules, approves corrections to a manager's own times. |
 | **Hotel Manager** | Yes | Runs one hotel day to day: checks staff in and out, breaks, shifts, leave, departments, staff records. |
-| **Employee** | No | Works the shifts. Their manager records everything for them. |
+| **Employee** | Yes, once their manager creates a sign-in | Works the shifts: checks in and out, takes breaks, follows their hours, applies for leave, uploads documents. |
 
 Each level only sees the level directly below it:
 
@@ -24,7 +24,7 @@ Each level only sees the level directly below it:
 flowchart TD
     SA["Super Admin<br/>runs the platform"] -->|creates and bills| OW["Owner<br/>owns hotels"]
     OW -->|creates and follows| MG["Hotel Manager<br/>runs one hotel"]
-    MG -->|records attendance for| EM["Employee<br/>does not sign in"]
+    MG -->|creates the sign-in, approves leave,<br/>checks documents| EM["Employee<br/>sees only their own record"]
 ```
 
 ---
@@ -37,10 +37,12 @@ flowchart LR
         SA[Super Admin]
         OW[Owner]
         MG[Hotel Manager]
+        EM[Employee]
     end
     People -->|web browser| UI["ShiftDesk web app<br/>screens for each role"]
     UI -->|secure API calls| SV["ShiftDesk server<br/>checks role and hotel on every request"]
     SV --> DB[("Database<br/>hotels, people, attendance,<br/>leave, billing, audit log")]
+    SV --> DOC[("Employee documents<br/>encrypted, private storage")]
     SV --> BK[("Daily backups<br/>newest 14 kept")]
     SV --> AL["Live alerts<br/>breaks, no-shows,<br/>missed check-outs, overtime"]
     AL --> UI
@@ -118,17 +120,27 @@ flowchart TB
         MG10[My attendance and my audit log]
         MG11[Announcements and hotel settings, read-only]
     end
+    subgraph EMP["Employee panel"]
+        direction TB
+        EM1[Dashboard: check in, breaks, check out]
+        EM2[My attendance]
+        EM3[My shifts]
+        EM4[My leave: apply and follow]
+        EM5[My documents]
+        EM6[Notifications]
+    end
     ALL["Every role: My Profile, password,<br/>2-step verification, signed-in devices,<br/>notification bell, light and dark theme"]
     SAP --- ALL
     OWP --- ALL
     MGP --- ALL
+    EMP --- ALL
 ```
 
 ---
 
 ## 5. A working day: attendance
 
-The manager records every action on the time clock. The server's clock is used for every entry, so times can't be
+The employee records each action on their own dashboard, or the manager does it on the time clock. The server's clock is used for every entry, so times can't be
 typed in by hand.
 
 ```mermaid
@@ -137,19 +149,19 @@ flowchart TD
     B -->|Yes| B1[No check-in expected,<br/>no absence alert]
     B -->|No| C{Already checked in and out<br/>for this shift?}
     C -->|Yes| C1[Refused: shift completed,<br/>next check-in at the next shift]
-    C -->|No| D[Manager taps Check in]
+    C -->|No| D[Employee or manager taps Check in]
     D --> E{Later than the grace period?}
     E -->|Yes| E1[Marked late, by how many minutes]
     E -->|No| F[On duty]
     E1 --> F
     F --> G{Break?}
-    G -->|Yes| H[Manager records the break and its reason:<br/>Lunch, Tea/Coffee, Emergency, Medical, Personal, Other]
+    G -->|Yes| H[The break is recorded with its reason:<br/>Lunch, Tea/Coffee, Emergency, Medical, Personal, Other]
     H --> I{Break longer than allowed?}
     I -->|Yes| I1[Alert: break overdue]
-    I -->|No| J[Manager taps End break]
+    I -->|No| J[Employee or manager taps End break]
     I1 --> J
     J --> F
-    G -->|No| K[Manager taps Check out]
+    G -->|No| K[Employee or manager taps Check out]
     K --> L[Hours worked = time on duty minus unpaid breaks]
     L --> M([Shift complete])
     F -.->|still checked in long after the shift ends| N[Alert: missed check-out]
@@ -180,16 +192,32 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A([Employee asks for time off]) --> B[Manager records the leave:<br/>Annual, Sick, Casual, Emergency, Unpaid or Other]
+    A([Employee wants time off]) --> B[Annual, Sick, Casual, Emergency, Unpaid or Other]
     B --> C{Overlaps leave already<br/>approved or waiting?}
     C -->|Yes| C1[Refused]
-    C -->|No| D{Approve now?}
+    C -->|No| S{Who enters it?}
+    S -->|Employee applies| F
+    S -->|Manager records it| D{Approve now?}
     D -->|Yes| E[Approved]
     D -->|Later| F[Waiting for a decision] --> G{Manager decides}
     G -->|Approve| E
     G -->|Reject, with a reason| H[Rejected]
     E --> I[Shows on the weekly roster,<br/>no absence alerts on those days]
     E --> J[Can still be cancelled by the manager]
+    E --> K[Employee gets a notification]
+    H --> K
+```
+
+### Employee documents
+
+```mermaid
+flowchart TD
+    A([Employee uploads a document]) --> B{PDF, JPEG or PNG,<br/>up to 3 MB?}
+    B -->|No| B1[Refused]
+    B -->|Yes| C[Encrypted and stored,<br/>manager gets an alert]
+    C --> D{Manager checks it}
+    D -->|Approve| E[Approved]
+    D -->|Reject, with a reason| F[Employee is asked to upload it again] --> A
 ```
 
 ---
@@ -254,14 +282,20 @@ ShiftDesk keeps the billing records; it does not charge cards.
 | Correct a staff member's entry with a reason | Attendance logs |
 | Ask the owner to correct their own entry | My attendance |
 | Run and export reports: CSV, Excel, PDF | Reports |
+| Create an employee's sign-in, reset their password or 2-step, turn access off | Staff → the person |
+| Check an employee's documents | Staff → the person |
 | Keep their contact number up to date | My Profile |
 
 ### Employee
-| Use case | How |
+| Use case | Where |
 |---|---|
-| Start and end a shift | The manager checks them in and out |
-| Take a break | The manager records it |
-| Take leave | The manager records it |
+| Check in and out, start and end a break | Dashboard |
+| Follow their hours, lateness and past shifts, and export them | My attendance |
+| See their schedule | My shifts |
+| Apply for leave, see the decision, cancel an application | My leave |
+| Upload required documents | My documents |
+| Read decisions and reminders | Notifications, bell |
+| Photo, contact details, emergency contact, password, 2-step | My Profile |
 
 ---
 
@@ -273,7 +307,9 @@ ShiftDesk keeps the billing records; it does not charge cards.
 | Server clock only | Check-in and check-out times come from the server, never from a typed time. |
 | Corrections keep a trail | Every changed time keeps the original and needs a reason. |
 | Managers can't correct their own times | They send a request; the owner decides. |
-| Each role sees only its own level | Super Admin: owners. Owner: their own hotels and managers. Manager: their own hotel. |
+| Each role sees only its own level | Super Admin: owners. Owner: their own hotels and managers. Manager: their own hotel. Employee: their own record. |
+| Employees can't change times | Only a manager can correct an entry, with a reason. The employee is told. |
+| The owner decides what employees may do | Self check-in, leave applications and attendance history can each be switched off under Settings. |
 | No pay or payroll | Pay rates are switched off for every role. Saved rates stay in the database, unseen. |
 | Sign-in lock | 5 wrong passwords or codes lock that sign-in for 15 minutes. Wrong current passwords when changing a password are limited the same way. |
 | Temporary passwords | Must be changed before anything else works. |

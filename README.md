@@ -1,6 +1,6 @@
 # ShiftDesk — Workforce Control for Hotels & Motels
 
-ShiftDesk tracks attendance across hotels and motels. It has three roles. Each role has its own panel, and each level
+ShiftDesk tracks attendance across hotels and motels. It has four roles. Each role has its own panel, and each level
 only sees the level directly below it:
 
 | Role | Scope |
@@ -9,8 +9,10 @@ only sees the level directly below it:
 | **Owner** | Owns one or more hotels. Sees each hotel and who manages it, follows each manager's hours and attendance, approves corrections to a manager's own times, sees a simple list of employees (names and roles only) and can share an employee with another of their hotels, sets the rules and permissions for their hotels and sends announcements to their managers. No billing and no pay or payroll features. |
 | **Hotel Manager** | Runs daily operations at their own hotel: attendance, shifts, breaks, leave, departments and staff. Reads the owner's announcements and hotel rules, and has their own attendance and audit log. |
 
-**Employees do not sign in.** Their manager records everything for them: check-in and check-out, breaks, shifts and
-leave. (The employee portal was removed on purpose and may come back later; the database still allows the role.)
+| **Employee** | Sees and records only their own work: checks in and out, takes breaks, follows their hours and shifts, applies for leave, and keeps their contact details, photo and documents up to date. |
+
+An employee needs a sign-in, which their manager creates on the staff page. Managers can still record everything for
+people without one.
 
 ## Getting started
 
@@ -24,6 +26,7 @@ npm start                   # http://localhost:3000
 npm run db:backup           # save a backup (Supabase Storage, or data/backups/ locally)
 npm run db:restore -- <file or backup name> [--replace]   # put a backup back (--replace saves the current data first)
 npm run db:import-sqlite    # one-off: copy the old data/shiftdesk.db into PostgreSQL
+npm run demo:employees      # add sample employee data: sign-ins, attendance, leave, documents (backs up first, only adds)
 ```
 
 **Going live on Vercel:** follow [docs/DEPLOY_VERCEL.md](docs/DEPLOY_VERCEL.md) step by step.
@@ -33,13 +36,14 @@ Use a different port with `PORT=4000 npm start` (PowerShell: `$env:PORT=4000; np
 ### Usernames
 
 Everyone signs in with a **username**, not an email address. ShiftDesk builds it from the person's first name and,
-for managers, their property:
+for managers and employees, their property:
 
 | Role | Username format | Example |
 |---|---|---|
 | Super Admin | `firstname_admin@shiftdesk` | `alex_admin@shiftdesk` |
 | Owner | `firstname_owner@shiftdesk` | `richard_owner@shiftdesk` |
 | Hotel Manager | `firstname_manager_hotelname@shiftdesk` | `olivia_manager_seasidegrandhotel@shiftdesk` |
+| Employee | `firstname_employee_hotelname@shiftdesk` | `ethan_employee_seasidegrandhotel@shiftdesk` |
 
 - If two people at the same property share a first name, the second one gets a number: `olivia2_manager_…`.
 - Usernames update automatically when a person's name or their property's name changes; the new username is shown
@@ -60,6 +64,10 @@ and 30 days of attendance history, so every screen has data from the first sign-
 | Super Admin | `alex_admin@shiftdesk` | `Admin@123` |
 | Owners | `richard_owner@shiftdesk`, `priya_owner@shiftdesk`, `michael_owner@shiftdesk` | `Owner@123` |
 | Hotel Managers | e.g. `olivia_manager_seasidegrandhotel@shiftdesk` | `Manager@123` |
+
+Employees have no shared password. A manager creates each sign-in (**Staff → the person → Employee sign-in**), or
+`npm run demo:employees` creates one for everyone and writes the usernames and random temporary passwords to
+`data/employee-logins.csv`. Keep that file private and delete it when you are done. Everyone chooses their own password at first sign-in.
 
 > **Change these passwords straight away.** Until you do, ShiftDesk shows a warning banner, and the owner's
 > dashboard lists every account that still uses its initial password.
@@ -91,7 +99,7 @@ create owners under **Owners** and tick their hotels, or run `npm run db:migrate
 | **Notifications & Announcements** | Send announcements to all owners or chosen owners, and see live platform alerts. |
 | **Audit Logs** | What owners did: sign-ins, hotel changes, announcements and account changes. |
 | **Roles & Permissions** | Read-only: what each role does, and the default permissions a new owner starts with. Each owner changes them for their own hotels. |
-| **Platform Settings** | Branding, the platform time zone and security policies (require 2-step for owners, managers or super admins; session length). |
+| **Platform Settings** | Branding, the platform time zone and security policies (require 2-step for owners, managers, employees or super admins; session length). |
 | **Subscriptions & Billing** | One subscription per owner, priced **per hotel per month** (3 active hotels on the $99 plan = $297). Plans, owner subscriptions, monthly invoices and payments. ShiftDesk keeps the records; it does not charge cards. |
 | **System Health & Backups** | Application status, database health and size, recent errors, and backups (automatic copies from the scheduled job: all from the last 2 days, then one a day for 30 days; plus manual backup and download). |
 | **My Profile** | Profile details, password, 2-step verification and recent sign-in activity. |
@@ -110,7 +118,7 @@ shifts, breaks, leave, departments, reports).
 - **Reports & Analytics**: hotel comparison, hours, punctuality, workforce by department and role, and usage.
 - **Notifications & Announcements**: an inbox of messages from the platform, and announcements sent to the managers of all or chosen hotels.
 - **Audit Logs**: what the managers at their hotels did, with the hotel for each entry.
-- **Settings**: attendance rules (late grace, overtime, alerts), break allowances, which breaks count as work time, and what managers may do (including whether they may edit the hotel's phone and address), for all of the owner's hotels.
+- **Settings**: attendance rules (late grace, overtime, alerts), break allowances, which breaks count as work time, what managers may do (including whether they may edit the hotel's phone and address) and what employees may do (check themselves in, apply for leave, see their history), for all of the owner's hotels.
 - Owners don't run daily operations (they can't check people in or approve leave) and have no billing. An owner can never see another owner's hotels, managers or employees; the server checks this on every request.
 
 ### Hotel Manager
@@ -128,11 +136,23 @@ shifts, breaks, leave, departments, reports).
   Seasonal, Suspended, Inactive), shift and contact details, with CSV, Excel and PDF export.
 - **Staff profiles**: photo, role and department, employment status, contact details, schedule, leave, hours,
   on-time rate, chart and full attendance history.
+- **Employee sign-in** (on the staff page): create it, reset the password or 2-step verification, or turn access off.
+- **Documents** (on the staff page): open what the employee uploaded, then approve it or reject it with a reason.
 - **Attendance logs** with corrections that need a reason (the original time is kept). A manager can't correct their own entries: they **ask the owner**, who approves or rejects.
 - **Reports**: today, this week, this month or the last 30 days, by employee (hours worked, counted hours, overtime, breaks, late and early, absences, leave), by department, by day, breaks and leave. Every report exports to CSV, Excel or PDF.
 - **My attendance**: the manager's own check-ins, check-outs, hours and history.
 - **My audit log**: everything the manager did.
 - **Announcements** (read-only) from the owner, and **Hotel settings**: the hotel's details and the rules the owner set (read-only).
+
+### Employee
+- **Dashboard**: check in, take a break, end it and check out, with today's shift, the next shift, hours this week and the latest notifications. The same rules apply as on the manager's time clock: server time only, one check-in per shift.
+- **My attendance**: hours, on-time rate, absences, a chart and every shift over 7 to 90 days, with CSV, Excel and PDF export. Only a manager can correct a time.
+- **My shifts**: the weekly schedule.
+- **My leave**: apply, follow the decision, or cancel an application.
+- **My documents**: required documents (photo ID, Form I-9, Form W-4, signed employment agreement) plus certificates and others. PDF, JPEG or PNG, up to 3 MB each.
+  Only the employee and their own manager can open them. The list is `DOCUMENT_TYPES` in `src/documents.js`.
+- **Notifications**: leave decisions, document checks, shift changes, corrected times and missing documents.
+- **My Profile**: photo, contact details, emergency contact, password and 2-step verification.
 
 **Everyone:** light and dark themes, a notification bell, US time zones (each property shows its own local time),
 keyboard accessible and fully responsive from 320px phones to wide desktops.
@@ -143,18 +163,18 @@ With 2-step verification on, signing in needs the password **and** a 6-digit cod
 person's phone. Someone who learns another person's password still cannot sign in as them.
 It works with Google Authenticator, Microsoft Authenticator, Authy, 1Password and any other app that supports TOTP codes.
 
-**To turn it on (My Profile → 2-step verification)**, for Super Admins, owners and managers:
+**To turn it on (My Profile → 2-step verification)**, for every role:
 1. Install Google Authenticator from Google Play or the App Store.
 2. Switch on **2-step verification for my account**.
 3. In the app tap **+** → **Scan a QR code** and scan the code ShiftDesk shows. If scanning isn't possible, use **Enter a setup key** with the key shown instead.
 4. Type the 6-digit code from the app and select **Turn on**.
 
 **Policies (Platform Settings → Security policies):**
-- **Require 2-step verification for owners** and **for managers**: any owner or manager who hasn't set it up is taken through setup at their
+- **Require 2-step verification for owners**, **for managers** and **for employees** (off at first): anyone in that role who hasn't set it up is taken through setup at their
   next sign-in and can't use ShiftDesk until it's done.
 - **Require 2-step verification for admins**: the same for Super Admin accounts. You must have it on for your own
   account before you can require it.
-- **Reset 2-step** (an owner's page for the Super Admin, or Managers for an owner) helps someone who lost or replaced their phone. Confirm you're
+- **Reset 2-step** (an owner's page for the Super Admin, Managers for an owner, or the staff page for a manager) helps someone who lost or replaced their phone. Confirm you're
   really talking to that person first.
 
 How it's protected:
@@ -182,8 +202,9 @@ the API runs as one function (`api/index.js`), sessions, sign-in locks and 2-ste
 - **Back up regularly**:
   - **System Health & Backups** makes and downloads copies on demand; `npm run db:backup` does the same from the command line.
   - `npm run db:restore -- <file> --replace` saves the current data first, then puts the backup in place.
-  - **Keep the secret key safe** (`SHIFTDESK_SECRET_KEY_HEX`, or `data/secret.key` in development). It decrypts the 2-step secrets;
-    without it, everyone with 2-step on needs a reset. It is not inside the backups.
+  - **Keep the secret key safe** (`SHIFTDESK_SECRET_KEY_HEX`, or `data/secret.key` in development). It decrypts the 2-step secrets and the employee documents;
+    without it, everyone with 2-step on needs a reset and the documents can't be opened. It is not inside the backups.
+  - Backups hold the list of employee documents, not the files. The files are in the private storage bucket (`documents/`), or `data/documents` locally.
 - Run it under a process manager, such as systemd, pm2 or a Windows service, so it restarts automatically.
 
 ## Security
@@ -194,7 +215,7 @@ the API runs as one function (`api/index.js`), sessions, sign-in locks and 2-ste
 - **Sessions:** random tokens, stored hashed, in **HttpOnly, SameSite=Strict** cookies that expire after 8 hours (adjustable in Platform Settings).
   **My Profile → Where you're signed in** lists each device and can sign out one or all others. HSTS is sent when served over HTTPS.
 - **Access control:**
-  - Every API route checks the user's role, permissions and property: managers can't reach another property, and owners can't reach another owner's hotels.
+  - Every API route checks the user's role, permissions and property: managers can't reach another property, and owners can't reach another owner's hotels. Employees reach only their own record.
   - Pay features are switched off: hourly rates are never sent to anyone (saved rates stay in the database).
 - **2-step verification:** optional, or required by the owner for every manager, using an authenticator app (see above).
 - **Sign-in lockout:** 5 failed attempts within 15 minutes (wrong passwords or wrong codes) lock sign-in for that username from that address for 15 minutes.
@@ -211,6 +232,7 @@ the API runs as one function (`api/index.js`), sessions, sign-in locks and 2-ste
   - Only files inside `public/` are served.
   - All output is HTML-escaped.
   - CSV exports guard against formula injection.
+- **Employee documents:** checked by their content (not the file name), encrypted (AES-256-GCM) before they are stored, and opened only through the server by the employee or their manager.
 - **Audit trail:** every change is recorded.
 
 ## Project layout
@@ -218,9 +240,10 @@ the API runs as one function (`api/index.js`), sessions, sign-in locks and 2-ste
 server.js          HTTP server, router, auth, API endpoints, notification engine
 src/db.js          PostgreSQL connection, transactions, settings, password hashing, initial data
 src/schema.sql     the database tables (applied by npm run db:migrate; safe to run again)
+src/documents.js   employee documents: types, checks, encryption and storage
 src/backup.js      backups: export / import, Supabase Storage or a local folder
 api/index.js       Vercel entry point (the whole API is one function)
-scripts/           db:migrate, db:import-sqlite, db:backup, db:restore, and the Vercel build check
+scripts/           db:migrate, db:import-sqlite, db:backup, db:restore, demo:employees, and the Vercel build check
 src/time.js        time-zone maths, schedules, late detection, shift/hours calculation
 src/totp.js        authenticator-app codes for 2-step verification (RFC 6238)
 public/index.html  app shell
@@ -237,7 +260,7 @@ docs/              system flow and documentation, VERCEL_MIGRATION_PLAN.md, DEPL
 The tests use Node's built-in test runner and an embedded PostgreSQL (PGlite), so no database server or Supabase account is needed.
 
 ```bash
-npm test            # everything (about 40 seconds)
+npm test            # everything (about 2 minutes)
 npm run test:unit   # time-zone, shift and 2-step code maths only
 npm run test:smoke  # end-to-end: starts a private server with a fresh demo database
 ```
@@ -245,7 +268,7 @@ npm run test:smoke  # end-to-end: starts a private server with a fresh demo data
 The smoke test signs in as every role and goes through every module over the API: sign-in and lockout, role separation,
 owners and billing, backups, managers, staff, departments, shifts, the time clock, breaks, leave, corrections, shared
 employees, reports, the audit log and 2-step verification. `tests/serverless.test.js` checks the serverless behaviour: two server instances sharing one database (sessions, lockout, 2-step
-tickets), the scheduled job, backup and restore, and importing an old SQLite file. Tests never touch your own database. Run `npm test`
+tickets), the scheduled job, backup and restore, and importing an old SQLite file. `tests/employee.test.js` covers the employee panel and the sample-data script. Tests never touch your own database. Run `npm test`
 before every commit.
 
 ## Typography: Manrope

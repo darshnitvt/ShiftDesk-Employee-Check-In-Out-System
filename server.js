@@ -9,6 +9,7 @@ import { db, IS_PRODUCTION, IS_SERVERLESS, schemaReady, hashPassword, verifyPass
   syncUsername, createDefaultDepartments, getRules, saveRules, createOwnerSubscription, encryptSecret, decryptSecret,
   REVIEW_BREAKS, EMPLOYMENT_STATUSES, WORKING_STATUSES } from './src/db.js';
 import { makeBackup, listBackups, readBackup, deleteBackups, backupsToPrune, storageLabel, NAME_RE as BACKUP_NAME } from './src/backup.js';
+import { DOCUMENT_TYPES, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, sniffType, saveDocument, readDocument, deleteDocument } from './src/documents.js';
 import { generateSecret, verifyTotp as verifyTotpPlain, otpauthUri } from './src/totp.js';
 import { localParts, zonedToUtc, addDays, toMin, isValidTz, todayIn, lateMinutes, buildShifts, worksOn, shiftInstance, weekdayOf,
   shiftInstances, lateForShift, scheduledMinutes, segmentsOf } from './src/time.js';
@@ -86,6 +87,10 @@ const needPerm = async (u, perm, what) => { if (!await can(u, perm)) fail(403, `
 const round1 = (n) => Math.round(n * 10) / 10;
 const money = (n) => Math.round(n * 100) / 100;
 const fmtMin = (m) => { m = Math.max(0, Math.round(m)); return m < 60 ? `${m} min` : `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`; };
+/** "Mon, Dec 28" style text for a stored YYYY-MM-DD, and "9:00 AM" for a stored HH:MM. */
+const dayText = (ymd) => new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric' }).format(new Date(`${ymd}T12:00:00Z`));
+const rangeText = (a, b) => (a === b ? dayText(a) : `${dayText(a)} to ${dayText(b)}`);
+const timeText = (hm) => clockIn(Date.parse(`2000-01-01T${hm}:00Z`), 'UTC');
 const clockIn = (ms, tz) => new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', minute: '2-digit' }).format(new Date(ms));
 
 function statusOf(lastType) {
@@ -117,11 +122,12 @@ const shiftDone = (s, lastInAt, status, tz) => status === 'off' && !!lastInAt &&
 
 async function publicUser(u) {
   const p = u.property_id ? await db.prepare('SELECT name, timezone, city, type FROM properties WHERE id=?').get(u.property_id) : null;
-  const s = await db.prepare('SELECT s.id, s.position, s.phone, d.name AS department FROM staff s LEFT JOIN departments d ON d.id=s.department_id WHERE s.user_id=?').get(u.id);
+  const s = await db.prepare('SELECT s.id, s.position, s.phone, (s.photo IS NOT NULL) AS has_photo, s.photo_at, d.name AS department FROM staff s LEFT JOIN departments d ON d.id=s.department_id WHERE s.user_id=?').get(u.id);
   const fresh = await db.prepare('SELECT username FROM users WHERE id=?').get(u.id);
   return { id: u.id, name: u.name, username: fresh?.username ?? u.username, email: u.email, role: u.role, property_id: u.property_id,
     property_name: p?.name ?? null, property_city: p?.city ?? null, property_type: p?.type ?? null, timezone: p?.timezone ?? (await getSettings()).timezone,
     staff_id: s?.id ?? null, position: s?.position ?? null, department: s?.department ?? null, phone: s ? s.phone : (u.phone || ''),
+    has_photo: !!s?.has_photo, photo_at: s?.photo_at ?? null,
     company: u.company || '', address: u.address || '',
     permissions: multiProp(u) ? null : (await rulesForUser(u)).permissions?.[u.role] ?? {},
     owner_name: u.property_id ? (await db.prepare('SELECT o.name, o.company FROM properties p JOIN users o ON o.id=p.owner_id WHERE p.id=?').get(u.property_id))?.name ?? null : null,
@@ -129,11 +135,11 @@ async function publicUser(u) {
     two_factor: !!u.totp_enabled, two_factor_since: u.totp_enabled ? u.totp_enabled_at : null, must_setup_2fa: await mustSetup2fa(u),
     recovery_codes_left: u.totp_enabled ? (await db.prepare('SELECT COUNT(*) AS c FROM recovery_codes WHERE user_id=? AND used_at IS NULL').get(u.id)).c : 0 };
 }
-/** The owner can require 2-step verification for every manager, and for every super admin. */
+/** The super admin can require 2-step verification for each kind of account. */
 async function mustSetup2fa(u) {
   if (u.totp_enabled) return false;
   const st = await getSettings();
-  return (u.role === 'manager' && st.require_2fa_managers) || (u.role === 'owner' && st.require_2fa_owners) || (u.role === 'superadmin' && st.require_2fa_admins);
+  return (u.role === 'manager' && st.require_2fa_managers) || (u.role === 'employee' && st.require_2fa_employees) || (u.role === 'owner' && st.require_2fa_owners) || (u.role === 'superadmin' && st.require_2fa_admins);
 }
 
 /** The properties a person can see: all (super admin), the ones they own (owner), or their own (manager, employee). */
@@ -149,10 +155,10 @@ async function assertProperty(user, pid) {
   if (isOwnerUser(user) ? p.owner_id !== user.id : user.property_id !== pid) fail(403, 'You do not have access to this property');
 }
 /** SQL (and its arguments) that limits audit entries to the level below a user:
- *  super admin -> what owners did; owner -> what the managers and employees at their hotels did; manager -> their own actions. */
+ *  super admin -> what owners did; owner -> what the managers at their hotels did; manager -> their own actions. */
 function auditScope(user, col = 'a.user_id') {
   if (isAdminUser(user)) return { sql: `${col} IN (SELECT id FROM users WHERE role='owner')`, args: [] };
-  if (isOwnerUser(user)) return { sql: `${col} IN (SELECT id FROM users WHERE property_id IN (SELECT id FROM properties WHERE owner_id=?))`, args: [user.id] };
+  if (isOwnerUser(user)) return { sql: `${col} IN (SELECT id FROM users WHERE role<>'employee' AND property_id IN (SELECT id FROM properties WHERE owner_id=?))`, args: [user.id] };
   return { sql: `${col}=?`, args: [user.id] };
 }
 async function propsFromQuery(user, q) {
@@ -218,10 +224,10 @@ async function readSession(req) {
   const m = /(?:^|;\s*)sid=([A-Za-z0-9_-]{20,})/.exec(req.headers.cookie || '');
   if (!m) return null;
   // accounts at a deactivated property, or at a property whose owner is disabled, are signed out as well.
-  // Employees no longer sign in.
+  // An employee can only use the app while their staff record is active.
   const u = await db.prepare(`SELECT u.*, s.token_hash, s.last_seen AS session_seen FROM sessions s JOIN users u ON u.id=s.user_id LEFT JOIN properties p ON p.id=u.property_id
     LEFT JOIN users o ON o.id=p.owner_id
-    WHERE s.token_hash=? AND s.expires_at > ? AND u.active=1 AND u.role<>'employee' AND (u.property_id IS NULL OR (p.active=1 AND (p.owner_id IS NULL OR o.active=1)))`).get(sha256(m[1]), Date.now()) || null;
+    WHERE s.token_hash=? AND s.expires_at > ? AND u.active=1 AND (u.role<>'employee' OR EXISTS (SELECT 1 FROM staff st WHERE st.user_id=u.id AND st.active=1)) AND (u.property_id IS NULL OR (p.active=1 AND (p.owner_id IS NULL OR o.active=1)))`).get(sha256(m[1]), Date.now()) || null;
   // "last active" for the session list, written at most once a minute
   if (u && (!u.session_seen || Date.now() - Date.parse(u.session_seen) > 60000)) await db.prepare('UPDATE sessions SET last_seen=? WHERE token_hash=?').run(new Date().toISOString(), u.token_hash);
   return u;
@@ -229,10 +235,10 @@ async function readSession(req) {
 
 // ------------------------------------------------------------------ router
 const routes = [];
-function route(method, pattern, roles, handler) {
+function route(method, pattern, roles, handler, { bodyLimit } = {}) {
   const keys = [];
   const re = new RegExp('^' + pattern.replace(/:(\w+)/g, (_, k) => { keys.push(k); return '(\\d+)'; }) + '$');
-  routes.push({ method, re, keys, roles, handler });
+  routes.push({ method, re, keys, roles, handler, bodyLimit });
 }
 const ANY = 'any';
 // The super admin runs the platform and its owners. Everything inside a hotel (managers, employees, attendance,
@@ -242,7 +248,8 @@ const OWNER = ['owner'];
 const MULTI = ['superadmin', 'owner'];            // properties, accounts, announcements, audit, analytics
 const MGMT = ['owner', 'manager'];                // read access inside hotels: owners (their hotels) and managers (their hotel)
 const MANAGER = ['manager'];                      // day-to-day hotel operations are run by the hotel's manager
-// Employees do not sign in (removed 2026-12-10): the manager records everything for them.
+const EMPLOYEE = ['employee'];                    // only ever their own record
+const NOT_EMPLOYEE = ['superadmin', 'owner', 'manager'];
 
 // ================================================================== AUTH
 route('POST', '/api/auth/login', null, async ({ body, ip, res, req }) => {
@@ -253,7 +260,7 @@ route('POST', '/api/auth/login', null, async ({ body, ip, res, req }) => {
   await checkLock(key);
   const user = await db.prepare('SELECT * FROM users WHERE username=?').get(username);
   const ok = verifyPassword(password, user?.password_hash ?? DUMMY_HASH);
-  if (!user || !ok || !user.active || user.role === 'employee') {
+  if (!user || !ok || !user.active) {
     await registerFail(key);
     await audit(user?.id, 'auth.login_failed', username, ip);
     fail(401, 'Invalid username or password');
@@ -265,6 +272,10 @@ route('POST', '/api/auth/login', null, async ({ body, ip, res, req }) => {
   if (user.property_id && await db.prepare('SELECT 1 FROM properties p JOIN users o ON o.id=p.owner_id WHERE p.id=? AND o.active=0').get(user.property_id)) {
     await audit(user.id, 'auth.login_blocked', 'owner account disabled', ip);
     fail(403, "This property's owner account is disabled. Contact ShiftDesk support.");
+  }
+  if (user.role === 'employee' && !await db.prepare('SELECT 1 FROM staff WHERE user_id=? AND active=1').get(user.id)) {
+    await audit(user.id, 'auth.login_blocked', 'staff record not active', ip);
+    fail(403, 'Your staff record is not active. Ask your manager.');
   }
   if (user.totp_enabled) {
     // Password is right; a session is only created once the authenticator code checks out.
@@ -416,7 +427,8 @@ route('POST', '/api/auth/logout', ANY, async ({ user, res, ip }) => {
 
 route('GET', '/api/me', ANY, async ({ user }) => ({ user: await publicUser(user), settings: await rulesForUser(user) }));
 
-route('PUT', '/api/me', ANY, async ({ user, body, ip }) => {
+// an employee's name is kept by their manager; their contact details are saved with PUT /api/me/details
+route('PUT', '/api/me', NOT_EMPLOYEE, async ({ user, body, ip }) => {
   const name = need(str(body.name, 80), 'Name');
   const email = str(body.email, 120).toLowerCase();
   if (email && !EMAIL.test(email)) fail(400, 'Enter a valid email address');
@@ -464,6 +476,7 @@ route('PUT', '/api/settings', ADMIN, async ({ user, body, ip }) => {
     timezone: isValidTz(str(body.timezone, 60)) ? str(body.timezone, 60) : fail(400, 'Invalid time zone'),
     require_2fa_owners: body.require_2fa_owners === true,
     require_2fa_managers: body.require_2fa_managers === true,
+    require_2fa_employees: body.require_2fa_employees === true,
     require_2fa_admins: body.require_2fa_admins === true,
     session_hours: int(body.session_hours, 'Session length', 1, 24),
   };
@@ -507,6 +520,8 @@ route('GET', '/api/properties', ANY, async ({ user }) => {
     WHERE p.id IN ${inList(ids)} ORDER BY p.name`).all(...ids);
   // the super admin sees the hotel itself, not the people who work there
   if (isAdminUser(user)) for (const r of rows) { delete r.managers; delete r.staff_count; }
+  // an employee sees their hotel's name, address, front desk number and manager
+  if (user.role === 'employee') return rows.map(({ id, name, type, address, city, phone, timezone, active, managers }) => ({ id, name, type, address, city, phone, timezone, active, managers }));
   return rows;
 });
 /** A manager whose owner allows it (property_edit) keeps the hotel's front-desk phone and address up to date. */
@@ -907,8 +922,9 @@ route('GET', '/api/staff/:id', MGMT, async ({ user, params, query }) => {
 });
 
 /** Staff photo (SRS 3.1), small JPEG or PNG kept in the database. */
-route('GET', '/api/staff/:id/photo', MGMT, async ({ user, params, res }) => {
-  const s = await staffInScope(user, params.id, { read: true });
+route('GET', '/api/staff/:id/photo', [...MGMT, 'employee'], async ({ user, params, res }) => {
+  const s = user.role === 'employee' ? await ownStaff(user) : await staffInScope(user, params.id, { read: true });
+  if (s.id !== params.id) fail(403, 'You can only see your own photo');
   const row = await db.prepare('SELECT photo FROM staff WHERE id=?').get(s.id);
   if (!row?.photo) fail(404, 'No photo');
   const buf = Buffer.from(row.photo);
@@ -917,7 +933,9 @@ route('GET', '/api/staff/:id/photo', MGMT, async ({ user, params, res }) => {
 });
 route('PUT', '/api/staff/:id/photo', MANAGER, async ({ user, body, params, ip }) => {
   await needPerm(user, 'staff_manage', 'editing staff');
-  const s = await staffInScope(user, params.id);
+  return await savePhoto(user, await staffInScope(user, params.id), body, ip);
+});
+async function savePhoto(user, s, body, ip) {
   if (body.data === null) {
     await db.prepare('UPDATE staff SET photo=NULL, photo_at=NULL WHERE id=?').run(s.id);
     await audit(user.id, 'staff.photo_removed', `#${s.id} ${s.name}`, ip);
@@ -933,7 +951,7 @@ route('PUT', '/api/staff/:id/photo', MANAGER, async ({ user, body, params, ip })
   await db.prepare('UPDATE staff SET photo=?, photo_at=? WHERE id=?').run(buf, at, s.id);
   await audit(user.id, 'staff.photo_updated', `#${s.id} ${s.name}`, ip);
   return { ok: true, photo_at: at };
-});
+}
 
 /** Main shift times plus the optional second part of a split shift. */
 function shiftTimes(body) {
@@ -991,7 +1009,7 @@ route('PUT', '/api/staff/:id', MANAGER, async ({ user, body, params, ip }) => {
   const s = await staffInScope(user, params.id);
   const pid = s.property_id;
   const v = await staffInput(body, seesPay(user), pid);
-  const account = s.user_id ? await db.prepare('SELECT id, role FROM users WHERE id=?').get(s.user_id) : null;
+  const account = s.user_id ? await db.prepare('SELECT id, role, username FROM users WHERE id=?').get(s.user_id) : null;
   // employment status decides whether the person can be checked in (older clients may still send "active")
   let status = v.employment_status ?? (body.active === undefined ? s.employment_status : asBool(body.active) ? (WORKING_STATUSES.includes(s.employment_status) ? s.employment_status : 'Active') : 'Inactive');
   if (account?.role === 'manager') { status = s.employment_status; v.name = s.name; v.email = s.email; }
@@ -1003,8 +1021,17 @@ route('PUT', '/api/staff/:id', MANAGER, async ({ user, body, params, ip }) => {
     emergency_name=?,emergency_phone=?,address=?,notes=?,hourly_rate=?,department_id=?,employment_status=?,active=? WHERE id=?`)
     .run(v.name, v.position, v.phone, v.email, v.shift_start, v.shift_end, v.split_start, v.split_end, v.work_days, v.hire_date, v.emergency_name, v.emergency_phone,
       v.address, v.notes, v.hourly_rate ?? s.hourly_rate, v.department_id, status, active, s.id);
+  let username = null;
+  if (account?.role === 'employee') {
+    // the sign-in follows the staff record; someone who is suspended or has left is signed out
+    await db.prepare('UPDATE users SET name=?, email=? WHERE id=?').run(v.name, v.email, account.id);
+    const current = await syncUsername(account.id);
+    if (current !== account.username) username = current;
+    if (!active) await db.prepare('DELETE FROM sessions WHERE user_id=?').run(account.id);
+    if (shiftText(v) !== shiftText(s)) await notifyStaff(s.id, { type: 'shift_changed', title: 'Your shift changed', message: shiftText(v), link: '#/shifts' });
+  }
   await audit(user.id, 'staff.updated', `#${s.id} ${v.name} ${status}`, ip);
-  return { ok: true };
+  return { ok: true, username };
 });
 /** Shift times and working days only - used from the weekly roster. */
 route('PUT', '/api/staff/:id/schedule', MANAGER, async ({ user, body, params, ip }) => {
@@ -1014,12 +1041,62 @@ route('PUT', '/api/staff/:id/schedule', MANAGER, async ({ user, body, params, ip
   if (!WORK_DAYS.test(String(body.work_days || ''))) fail(400, 'Choose at least one working day');
   await db.prepare('UPDATE staff SET shift_start=?, shift_end=?, split_start=?, split_end=?, work_days=? WHERE id=?').run(t.shift_start, t.shift_end, t.split_start, t.split_end, String(body.work_days), s.id);
   await audit(user.id, 'shift.updated', `${s.name}: ${t.shift_start}-${t.shift_end}${t.split_start ? ` + ${t.split_start}-${t.split_end}` : ''} days ${body.work_days}`, ip);
+  const after = { ...t, work_days: String(body.work_days) };
+  if (shiftText(after) !== shiftText(s)) await notifyStaff(s.id, { type: 'shift_changed', title: 'Your shift changed', message: shiftText(after), link: '#/shifts' });
+  return { ok: true };
+});
+
+// ------------------------------------------------- employee sign-ins (managed by the hotel's manager)
+route('POST', '/api/staff/:id/account', MANAGER, async ({ user, body, params, ip }) => {
+  await needPerm(user, 'employee_accounts', 'creating employee sign-ins');
+  const s = await staffInScope(user, params.id);
+  if (s.user_id) fail(400, 'This person already has a sign-in');
+  if (!s.active) fail(400, 'Make this person active before giving them a sign-in');
+  if (!passwordOk(body.password)) fail(400, PASSWORD_RULE);
+  const { id, username } = await tx(async () => {
+    const uid = Number((await db.prepare("INSERT INTO users (name,email,password_hash,role,property_id,must_change_password,created_at) VALUES (?,?,?,'employee',?,1,?)")
+      .run(s.name, s.email || '', hashPassword(body.password), s.property_id, new Date().toISOString())).lastInsertRowid);
+    // pressed twice at the same moment: only one account is linked, the other is undone
+    if (!(await db.prepare('UPDATE staff SET user_id=? WHERE id=? AND user_id IS NULL').run(uid, s.id)).changes) fail(409, 'This person already has a sign-in');
+    return { id: uid, username: await syncUsername(uid) };
+  });
+  await audit(user.id, 'user.created', `#${id} ${username} (employee)`, ip);
+  return { id, username };
+});
+/** Any of: a new temporary password, access on/off, and turning 2-step verification off for someone who lost their phone. */
+route('PUT', '/api/staff/:id/account', MANAGER, async ({ user, body, params, ip }) => {
+  await needPerm(user, 'employee_accounts', 'managing employee sign-ins');
+  const s = await staffInScope(user, params.id);
+  const acc = s.user_id ? await db.prepare('SELECT * FROM users WHERE id=?').get(s.user_id) : null;
+  if (acc?.role !== 'employee') fail(400, 'This person has no employee sign-in');
+  if (body.password !== undefined && !passwordOk(body.password)) fail(400, PASSWORD_RULE);
+  if (body.reset_2fa && !acc.totp_enabled) fail(400, '2-step verification is not on for this account');
+  const log = (action) => audit(user.id, action, `#${acc.id} ${acc.username}`, ip);
+  if (body.password !== undefined) {
+    await db.prepare('UPDATE users SET password_hash=?, must_change_password=1, default_password=0 WHERE id=?').run(hashPassword(body.password), acc.id);
+    await log('user.password_reset');
+  }
+  if (body.active !== undefined) {
+    await db.prepare('UPDATE users SET active=? WHERE id=?').run(asBool(body.active), acc.id);
+    await log(asBool(body.active) ? 'user.access_on' : 'user.access_off');
+  }
+  if (body.reset_2fa) { await clearTwoFactor(acc.id); await log('user.2fa_reset'); }
+  // whatever changed, the next request needs a new sign-in
+  await db.prepare('DELETE FROM sessions WHERE user_id=?').run(acc.id);
+  await db.prepare('DELETE FROM pending_2fa WHERE user_id=?').run(acc.id);
   return { ok: true };
 });
 
 // ------------------------------------------------------------- punching
 /** Records one attendance action for a person, using the server clock. s.property_id is the hotel where they are working. */
-async function recordPunch(s, type, { reason = null, note = '', by, ip, label = 'punch' }) {
+async function recordPunch(s, type, opts) {
+  return await tx(async () => {
+    // one at a time per person: after a double tap, or when the manager and the employee press at the same moment, only one is recorded
+    await db.prepare('SELECT id FROM staff WHERE id=? FOR UPDATE').get(s.id);
+    return await recordPunchLocked(s, type, opts);
+  });
+}
+async function recordPunchLocked(s, type, { reason = null, note = '', by, ip, label = 'punch' }) {
   const last = await db.prepare('SELECT type, at FROM events WHERE staff_id=? ORDER BY at DESC, id DESC LIMIT 1').get(s.id);
   const status = statusOf(last?.type);
   const lastIn = await db.prepare("SELECT at, property_id FROM events WHERE staff_id=? AND type='in' ORDER BY at DESC, id DESC LIMIT 1").get(s.id);
@@ -1031,7 +1108,8 @@ async function recordPunch(s, type, { reason = null, note = '', by, ip, label = 
   if (!ALLOWED[status].includes(type)) fail(409, 'That action is not available right now - the board may be out of date. Refresh and try again.');
   // One check-in per shift: once someone has checked in and out, they wait for their next shift (or the next part of a split shift).
   if (type === 'in' && shiftDone(s, lastIn?.at, status, s.timezone)) {
-    fail(409, `${s.name} has already checked in and out for this shift. They can check in again at their next shift${s.split_start ? ' or the second part of their split shift' : ''}.`);
+    fail(409, label === 'self' ? `You have already checked in and out for this shift. You can check in again at your next shift${s.split_start ? ' or the second part of your split shift' : ''}.`
+      : `${s.name} has already checked in and out for this shift. They can check in again at their next shift${s.split_start ? ' or the second part of their split shift' : ''}.`);
   }
   const now = new Date();
   const at = new Date(Math.max(now.getTime(), last ? Date.parse(last.at) + 1000 : 0)); // server clock only
@@ -1039,25 +1117,24 @@ async function recordPunch(s, type, { reason = null, note = '', by, ip, label = 
   const local = localParts(at, s.timezone).date;
   const late = type === 'in' ? lateForShift(at, s, s.timezone, grace_minutes) : 0;
   const ins = db.prepare('INSERT INTO events (staff_id,property_id,type,reason_type,note,at,local_date,late_minutes,recorded_by) VALUES (?,?,?,?,?,?,?,?,?)');
-  await tx(async () => {
-    if (type === 'out' && status === 'on_break') await ins.run(s.id, s.property_id, 'break_end', null, 'Auto-ended at check-out', at.toISOString(), local, 0, by);
-    await ins.run(s.id, s.property_id, type, reason, note, at.toISOString(), local, late, by);
-  });
+  if (type === 'out' && status === 'on_break') await ins.run(s.id, s.property_id, 'break_end', null, 'Auto-ended at check-out', at.toISOString(), local, 0, by);
+  await ins.run(s.id, s.property_id, type, reason, note, at.toISOString(), local, late, by);
   await audit(by, `${label}.${type}`, `${s.name}${reason ? ` (${reason})` : ''}${note ? `: ${note}` : ''}`, ip, s.property_id);
   return { ok: true, at: at.toISOString(), late_minutes: late };
 }
 
+/** The note and, for a break, its reason. */
+function punchInput(body) {
+  const note = str(body.note, 300);
+  if (body.type !== 'break_start') return { reason: null, note };
+  const reason = BREAK_REASONS.includes(body.reason_type) ? body.reason_type : fail(400, 'Choose a reason for the break');
+  if (NOTE_REQUIRED.includes(reason) && !note) fail(400, `Please describe the ${reason.toLowerCase()} reason`);
+  return { reason, note };
+}
 route('POST', '/api/staff/:id/punch', MANAGER, async ({ user, body, params, ip }) => {
   const s = await staffInScope(user, params.id, { work: true });
   if (!s.active) fail(400, `${s.name} is marked ${String(s.employment_status || 'inactive').toLowerCase()} and cannot be checked in`);
-  const type = body.type;
-  let reason = null;
-  const note = str(body.note, 300);
-  if (type === 'break_start') {
-    reason = BREAK_REASONS.includes(body.reason_type) ? body.reason_type : fail(400, 'Choose a reason for the break');
-    if (NOTE_REQUIRED.includes(reason) && !note) fail(400, `Please describe the ${reason.toLowerCase()} reason`);
-  }
-  return await recordPunch(s, type, { reason, note, by: user.id, ip });
+  return await recordPunch(s, body.type, { ...punchInput(body), by: user.id, ip });
 });
 
 // ================================================================== BREAKS
@@ -1121,21 +1198,30 @@ route('POST', '/api/leave', MANAGER, async ({ user, body, ip }) => {
   await needPerm(user, 'leave_approve', 'recording leave');
   const s = await staffInScope(user, Number(body.staff_id));
   const status = body.status === 'pending' ? 'pending' : 'approved';
+  const { id, type, start, end } = await addLeave(s, body, status, user);
+  await notifyStaff(s.id, { type: 'leave_request', title: status === 'approved' ? `${type} leave recorded for you` : `${type} leave entered for you, waiting for a decision`, message: rangeText(start, end), link: '#/leave' });
+  await audit(user.id, status === 'approved' ? 'leave.recorded' : 'leave.applied', `${s.name}: ${type} ${start} to ${end}`, ip);
+  return { id, status };
+});
+/** Checks and stores leave for one person: recorded by the manager, or applied for by the employee. */
+async function addLeave(s, body, status, user) {
   const type = LEAVE_TYPES.includes(body.type) ? body.type : fail(400, 'Choose a type of leave');
   const start = isDate(body.start_date || '') ? body.start_date : fail(400, 'Choose the first day of leave');
   const end = isDate(body.end_date || '') ? body.end_date : fail(400, 'Choose the last day of leave');
   if (end < start) fail(400, 'The last day must be on or after the first day');
   if ((Date.parse(end) - Date.parse(start)) / 864e5 > 60) fail(400, 'Leave can be at most 60 days at a time');
   const reason = str(body.reason, 500);
-  if (await db.prepare(`SELECT 1 FROM leave_requests WHERE staff_id=? AND status IN ('pending','approved') AND start_date<=? AND end_date>=?`).get(s.id, end, start)) {
-    fail(409, 'These dates overlap leave that is already approved or waiting');
-  }
   const now = new Date().toISOString();
-  const id = Number((await db.prepare(`INSERT INTO leave_requests (staff_id, property_id, type, start_date, end_date, reason, status, decided_by, decided_at, created_by, created_at)
+  const id = await tx(async () => {
+    await db.prepare('SELECT id FROM staff WHERE id=? FOR UPDATE').get(s.id); // so two overlapping requests cannot both be stored
+    if (await db.prepare(`SELECT 1 FROM leave_requests WHERE staff_id=? AND status IN ('pending','approved') AND start_date<=? AND end_date>=?`).get(s.id, end, start)) {
+      fail(409, 'These dates overlap leave that is already approved or waiting');
+    }
+    return Number((await db.prepare(`INSERT INTO leave_requests (staff_id, property_id, type, start_date, end_date, reason, status, decided_by, decided_at, created_by, created_at)
     VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(s.id, s.property_id, type, start, end, reason, status, status === 'approved' ? user.id : null, status === 'approved' ? now : null, user.id, now)).lastInsertRowid);
-  await audit(user.id, status === 'approved' ? 'leave.recorded' : 'leave.applied', `${s.name}: ${type} ${start} to ${end}`, ip);
-  return { id, status };
-});
+  });
+  return { id, type, start, end };
+}
 route('POST', '/api/leave/:id/decide', MANAGER, async ({ user, params, body, ip }) => {
   await needPerm(user, 'leave_approve', 'approving leave');
   const l = await db.prepare('SELECT l.*, s.name FROM leave_requests l JOIN staff s ON s.id=l.staff_id WHERE l.id=?').get(params.id) || fail(404, 'Leave request not found');
@@ -1145,6 +1231,8 @@ route('POST', '/api/leave/:id/decide', MANAGER, async ({ user, params, body, ip 
   const note = str(body.note, 300);
   if (decision === 'rejected' && !note) fail(400, 'Give a short reason for the record');
   await db.prepare('UPDATE leave_requests SET status=?, decided_by=?, decided_at=?, decision_note=? WHERE id=?').run(decision, user.id, new Date().toISOString(), note, l.id);
+  await notifyStaff(l.staff_id, { type: 'leave_request', severity: decision === 'rejected' ? 'warning' : 'info', title: `Your ${l.type.toLowerCase()} leave was ${decision}`,
+    message: `${rangeText(l.start_date, l.end_date)}${note ? ` - "${note}"` : ''}`, link: '#/leave' });
   await audit(user.id, `leave.${decision}`, `${l.name}: ${l.type} ${l.start_date} to ${l.end_date}${note ? ` (${note})` : ''}`, ip);
   return { ok: true };
 });
@@ -1153,7 +1241,277 @@ route('POST', '/api/leave/:id/cancel', MANAGER, async ({ user, params, ip }) => 
   await assertProperty(user, l.property_id); await needPerm(user, 'leave_approve', 'changing leave');
   if (!['pending', 'approved'].includes(l.status)) fail(409, `This request is already ${l.status}`);
   await db.prepare("UPDATE leave_requests SET status='cancelled', decided_by=?, decided_at=? WHERE id=?").run(user.id, new Date().toISOString(), l.id);
+  await notifyStaff(l.staff_id, { type: 'leave_request', severity: 'warning', title: `Your manager cancelled your ${l.type.toLowerCase()} leave`, message: rangeText(l.start_date, l.end_date), link: '#/leave' });
   await audit(user.id, 'leave.cancelled', `${l.name}: ${l.type} ${l.start_date} to ${l.end_date}`, ip);
+  return { ok: true };
+});
+
+// ============================================================ EMPLOYEE PORTAL
+// Everything here works on the signed-in employee's own staff record; no /api/me route takes somebody else's id.
+const EVENT_TEXT = { in: 'check-in', out: 'check-out', break_start: 'break start', break_end: 'break end' };
+const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const shiftText = (s) => `${timeText(s.shift_start)} to ${timeText(s.shift_end)}${s.split_start ? ` and ${timeText(s.split_start)} to ${timeText(s.split_end)}` : ''}, ${String(s.work_days).split(',').length === 7 ? 'every day' : String(s.work_days).split(',').map((d) => DAY_NAMES[d]).join(', ')}`;
+/** Leaves a message for an employee. People without an employee sign-in have nowhere to read it, so nothing is stored for them. */
+async function notifyStaff(staffId, { type, title, message = '', link = '', severity = 'info' }) {
+  if (!await db.prepare("SELECT 1 FROM staff s JOIN users u ON u.id=s.user_id WHERE s.id=? AND u.role='employee'").get(staffId)) return;
+  await db.prepare('INSERT INTO staff_notifications (staff_id, type, severity, title, message, link, created_at) VALUES (?,?,?,?,?,?,?)')
+    .run(staffId, type, severity, title.slice(0, 160), message.slice(0, 400), link, new Date().toISOString());
+}
+/** The signed-in employee's own staff record. */
+async function ownStaff(user) {
+  const s = await db.prepare(`SELECT s.*, p.timezone, p.name AS property_name, d.name AS department FROM staff s JOIN properties p ON p.id=s.property_id
+    LEFT JOIN departments d ON d.id=s.department_id WHERE s.user_id=?`).get(user.id);
+  return s?.active ? s : fail(403, 'Your staff record is not active. Ask your manager.');
+}
+/** Hotels this person can check in at: their own, and any they are shared with. */
+const workplaces = async (s) => [{ id: s.property_id, name: s.property_name, timezone: s.timezone }, ...await db.prepare(`SELECT p.id, p.name, p.timezone FROM staff_assignments a
+  JOIN properties p ON p.id=a.property_id WHERE a.staff_id=? AND a.active=1 AND p.active=1 ORDER BY p.name`).all(s.id)];
+const approvedLeaveOn = async (staffId, date) => { const l = (await leaveMap([staffId], date, date)).get(`${staffId}|${date}`); return l?.status === 'approved' ? l : null; };
+
+/** Everything the employee's home screen shows. */
+route('GET', '/api/me/today', EMPLOYEE, async ({ user }) => {
+  const s = await ownStaff(user);
+  const tz = s.timezone; const today = todayIn(tz); const now = Date.now();
+  const live = (await staffBoard([s.property_id], true)).find((r) => r.id === s.id);
+  const monday = addDays(today, -((weekdayOf(today) + 6) % 7));
+  const evs = await db.prepare('SELECT id, staff_id, property_id, type, reason_type, note, at, local_date, late_minutes FROM events WHERE staff_id=? AND local_date>=? ORDER BY at, id').all(s.id, addDays(monday, -1));
+  const week = buildShifts(evs).filter((x) => x.date >= monday && x.date <= today);
+  // an overnight shift that began yesterday is still "today" while it is open
+  const since = live.status !== 'off' && live.in_at ? live.in_at : null;
+  const leaveDays = await leaveMap([s.id], today, addDays(today, 14));
+  const worked = live.in_at ? shiftDateOf(s, Date.parse(live.in_at), tz) : null; // the shift they last checked in for
+  let nextShift = null;
+  for (let i = 0; i <= 14 && !nextShift; i++) {
+    const d = addDays(today, i);
+    if (!worksOn(s, d) || leaveDays.get(`${s.id}|${d}`)?.status === 'approved') continue;
+    const inst = shiftInstances(s, d, tz).find((x) => x.end > now && `${d}#${x.part}` !== worked);
+    if (inst) nextShift = { date: d, start: inst.part ? s.split_start : s.shift_start, end: inst.part ? s.split_end : s.shift_end };
+  }
+  const docs = await documentsOf(s.id);
+  const docCount = (st) => docs.documents.filter((d) => d.status === st).length;
+  return {
+    staff: stripPay(user, live), today, nextShift,
+    events: evs.filter((e) => e.local_date === today || (since && e.at >= since)).map(({ id, type, reason_type, note, at, late_minutes }) => ({ id, type, reason_type, note, at, late_minutes })),
+    weekHours: round1(week.reduce((a, x) => a + x.workedMs, 0) / 3600000), weekShifts: week.length,
+    worksToday: worksOn(s, today), onLeaveToday: await approvedLeaveOn(s.id, today),
+    leave: await db.prepare("SELECT id, type, start_date, end_date, status FROM leave_requests WHERE staff_id=? AND end_date>=? AND status IN ('approved','pending') ORDER BY start_date LIMIT 4").all(s.id, today),
+    workplaces: await workplaces(s),
+    documents: { missing: docs.missing.length, rejected: docCount('rejected'), pending: docCount('pending') },
+  };
+});
+
+/** Own check-in, break and check-out. The same rules as when the manager records it: server clock, one check-in per shift. */
+route('POST', '/api/me/punch', EMPLOYEE, async ({ user, body, ip }) => {
+  await needPerm(user, 'self_clock', 'checking in by yourself');
+  const s = await ownStaff(user);
+  if (!Object.hasOwn(EVENT_TEXT, String(body.type))) fail(400, 'Choose check in, break or check out');
+  const places = await workplaces(s);
+  let at = places[0];
+  if (body.type === 'in') {
+    if (await approvedLeaveOn(s.id, todayIn(s.timezone))) fail(400, 'You are on approved leave today. Ask your manager if you need to work.');
+    if (body.property_id) at = places.find((p) => p.id === Number(body.property_id)) || fail(403, 'You do not work at that hotel');
+  } else {
+    // breaks and check-out belong to the hotel where they checked in
+    const last = await db.prepare("SELECT property_id FROM events WHERE staff_id=? AND type='in' ORDER BY at DESC, id DESC LIMIT 1").get(s.id);
+    if (last && last.property_id !== s.property_id) at = await db.prepare('SELECT id, name, timezone FROM properties WHERE id=?').get(last.property_id);
+  }
+  return await recordPunch({ ...s, property_id: at.id, property_name: at.name, timezone: at.timezone }, body.type, { ...punchInput(body), by: user.id, ip, label: 'self' });
+});
+
+route('GET', '/api/me/history', EMPLOYEE, async ({ user, query }) => {
+  await needPerm(user, 'history_view', 'attendance history');
+  const d = await staffProfile(user, await ownStaff(user), query.get('days'));
+  delete d.staff.notes; // the manager's own notes about this person
+  return d;
+});
+route('GET', '/api/me/schedule', EMPLOYEE, async ({ user, query }) => {
+  const s = await ownStaff(user);
+  return await rosterFor([s.property_id], query.get('week'), s.id);
+});
+
+// ---------- own details, contact details and photo
+const myDetails = (s) => ({ id: s.id, name: s.name, position: s.position, department: s.department, employment_status: s.employment_status, hire_date: s.hire_date,
+  shift_start: s.shift_start, shift_end: s.shift_end, split_start: s.split_start, split_end: s.split_end, work_days: s.work_days,
+  phone: s.phone, email: s.email, address: s.address, emergency_name: s.emergency_name, emergency_phone: s.emergency_phone });
+route('GET', '/api/me/details', EMPLOYEE, async ({ user }) => {
+  const s = await ownStaff(user);
+  return { ...myDetails(s), workplaces: await workplaces(s) };
+});
+route('PUT', '/api/me/details', EMPLOYEE, async ({ user, body, ip }) => {
+  const s = await ownStaff(user);
+  const v = { phone: str(body.phone, 40), email: str(body.email, 120).toLowerCase(), address: str(body.address, 160),
+    emergency_name: str(body.emergency_name, 100), emergency_phone: str(body.emergency_phone, 40) };
+  if (!v.phone) fail(400, 'Enter your contact number');
+  if (!phoneOk(v.phone)) fail(400, 'Enter a valid contact number, e.g. (305) 555-0123');
+  if (v.email && !EMAIL.test(v.email)) fail(400, 'Enter a valid email address');
+  if (v.emergency_phone && !phoneOk(v.emergency_phone)) fail(400, 'Enter a valid emergency contact number');
+  if (v.emergency_phone && !v.emergency_name) fail(400, 'Enter the name of your emergency contact');
+  await tx(async () => {
+    await db.prepare('UPDATE staff SET phone=?, email=?, address=?, emergency_name=?, emergency_phone=? WHERE id=?').run(v.phone, v.email, v.address, v.emergency_name, v.emergency_phone, s.id);
+    await db.prepare('UPDATE users SET phone=?, email=? WHERE id=?').run(v.phone, v.email, user.id);
+  });
+  await audit(user.id, 'user.profile_updated', `${s.name}: contact details`, ip);
+  return { user: await publicUser({ ...user, email: v.email }), details: myDetails({ ...s, ...v }) };
+});
+route('PUT', '/api/me/photo', EMPLOYEE, async ({ user, body, ip }) => {
+  await savePhoto(user, await ownStaff(user), body, ip);
+  return { user: await publicUser(user) };
+});
+
+// ---------- own leave
+route('GET', '/api/me/leave', EMPLOYEE, async ({ user }) => await leaveRows('l.staff_id=?', [(await ownStaff(user)).id]));
+route('POST', '/api/me/leave', EMPLOYEE, async ({ user, body, ip }) => {
+  await needPerm(user, 'leave_apply', 'leave applications');
+  const s = await ownStaff(user);
+  if (isDate(body.start_date || '') && body.start_date < addDays(todayIn(s.timezone), -7)) fail(400, 'You can apply for leave from up to 7 days ago. Ask your manager to record anything older.');
+  if (!str(body.reason, 500)) fail(400, 'Tell your manager the reason for your leave');
+  const { id, type, start, end } = await addLeave(s, body, 'pending', user);
+  await audit(user.id, 'leave.applied', `${s.name}: ${type} ${start} to ${end}`, ip);
+  return { id, status: 'pending' };
+});
+route('POST', '/api/me/leave/:id/cancel', EMPLOYEE, async ({ user, params, ip }) => {
+  const s = await ownStaff(user);
+  const l = await db.prepare('SELECT * FROM leave_requests WHERE id=? AND staff_id=?').get(params.id, s.id) || fail(404, 'Leave request not found');
+  // only while it is still waiting, checked again in the same statement
+  const r = await db.prepare("UPDATE leave_requests SET status='cancelled', decided_at=? WHERE id=? AND status='pending'").run(new Date().toISOString(), l.id);
+  if (!r.changes) fail(409, l.status === 'approved' ? 'This leave is already approved. Ask your manager to cancel it.' : `This request is already ${l.status}`);
+  await audit(user.id, 'leave.cancelled', `${s.name}: ${l.type} ${l.start_date} to ${l.end_date}`, ip);
+  return { ok: true };
+});
+
+// ---------- documents
+const documentLabel = (type) => DOCUMENT_TYPES.find((t) => t.key === type)?.label ?? type;
+async function documentsOf(staffId) {
+  const documents = await db.prepare(`SELECT d.id, d.type, d.file_name, d.mime, d.size, d.expires_on, d.status, d.review_note, d.reviewed_at, d.created_at, u.name AS reviewed_by_name
+    FROM staff_documents d LEFT JOIN users u ON u.id=d.reviewed_by WHERE d.staff_id=? ORDER BY d.id DESC`).all(staffId);
+  return { documents, missing: DOCUMENT_TYPES.filter((t) => t.required && !documents.some((d) => d.type === t.key)).map((t) => t.key) };
+}
+/** Removes a stored file. A file that cannot be removed is only logged: its entry is already gone for everyone. */
+const dropFile = async (p) => { try { await deleteDocument(p); } catch (e) { console.error('Document file not removed:', e.message); recordError('document storage', e); } };
+route('GET', '/api/me/documents', EMPLOYEE, async ({ user }) => await documentsOf((await ownStaff(user)).id));
+route('POST', '/api/me/documents', EMPLOYEE, async ({ user, body, ip }) => {
+  const s = await ownStaff(user);
+  const t = DOCUMENT_TYPES.find((x) => x.key === body.type) || fail(400, 'Choose the kind of document');
+  const m = /^data:[\w.+/-]*;base64,([A-Za-z0-9+/]+=*)$/.exec(typeof body.data === 'string' ? body.data : '');
+  if (!m) fail(400, 'Choose a PDF, JPEG or PNG file');
+  const buf = Buffer.from(m[1], 'base64');
+  if (buf.length > MAX_DOCUMENT_BYTES) fail(400, 'The file is too large (max 3 MB)');
+  const mime = sniffType(buf) || fail(400, 'That file is not a PDF, JPEG or PNG');
+  const expires = t.expires && body.expires_on ? (isDate(body.expires_on) ? body.expires_on : fail(400, 'Enter a valid expiry date')) : null;
+  if (expires && expires < todayIn(s.timezone)) fail(400, 'This document has already expired. Upload a current one.');
+  const name = str(body.file_name, 120).replace(/[\u0000-\u001f\\/:*?"<>|]+/g, '_') || `${t.key}.${mime.split('/')[1]}`;
+  const file = await saveDocument(s.id, buf);
+  let old = []; let id;
+  try {
+    await tx(async () => {
+      await db.prepare('SELECT id FROM staff WHERE id=? FOR UPDATE').get(s.id);
+      if (!t.multiple) old = await db.prepare('SELECT id, file_path FROM staff_documents WHERE staff_id=? AND type=?').all(s.id, t.key);
+      for (const o of old) await db.prepare('DELETE FROM staff_documents WHERE id=?').run(o.id);
+      if ((await db.prepare('SELECT COUNT(*) AS c FROM staff_documents WHERE staff_id=?').get(s.id)).c >= MAX_DOCUMENTS) fail(400, `You can keep up to ${MAX_DOCUMENTS} documents. Remove one you no longer need.`);
+      id = Number((await db.prepare('INSERT INTO staff_documents (staff_id, type, file_name, file_path, mime, size, expires_on, created_at) VALUES (?,?,?,?,?,?,?,?)')
+        .run(s.id, t.key, name, file, mime, buf.length, expires, new Date().toISOString())).lastInsertRowid);
+    });
+  } catch (e) { await dropFile(file); throw e; }
+  for (const o of old) await dropFile(o.file_path);
+  await audit(user.id, 'document.uploaded', `${s.name}: ${t.label}`, ip);
+  return { id, status: 'pending' };
+}, { bodyLimit: Math.ceil(MAX_DOCUMENT_BYTES * 4 / 3) + 10_000 });
+route('DELETE', '/api/me/documents/:id', EMPLOYEE, async ({ user, params, ip }) => {
+  const s = await ownStaff(user);
+  const d = await db.prepare('SELECT * FROM staff_documents WHERE id=? AND staff_id=?').get(params.id, s.id) || fail(404, 'Document not found');
+  if (!(await db.prepare("DELETE FROM staff_documents WHERE id=? AND status<>'approved'").run(d.id)).changes) {
+    fail(409, 'Your manager has approved this document, so it stays on file. Upload a new one to replace it, or ask your manager.');
+  }
+  await dropFile(d.file_path);
+  await audit(user.id, 'document.deleted', `${s.name}: ${documentLabel(d.type)}`, ip);
+  return { ok: true };
+});
+/** The file itself: for the employee it belongs to, and the manager of their own hotel. */
+route('GET', '/api/documents/:id/file', [...MANAGER, 'employee'], async ({ user, params, res, ip }) => {
+  const d = await db.prepare('SELECT * FROM staff_documents WHERE id=?').get(params.id) || fail(404, 'Document not found');
+  if (user.role === 'employee') { if (d.staff_id !== (await ownStaff(user)).id) fail(404, 'Document not found'); }
+  else {
+    await needPerm(user, 'staff_manage', 'staff documents');
+    const s = await staffInScope(user, d.staff_id);
+    await audit(user.id, 'document.opened', `${s.name}: ${documentLabel(d.type)}`, ip);
+  }
+  let buf;
+  try { buf = await readDocument(d.file_path); } catch (e) { recordError('document storage', e); fail(404, 'This file could not be read from storage. It may need to be uploaded again.'); }
+  res.writeHead(200, { 'Content-Type': d.mime, 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(d.file_name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16)}`)}`,
+    'Cache-Control': 'private, no-store', 'Content-Length': buf.length });
+  res.end(buf);
+});
+route('GET', '/api/staff/:id/documents', MANAGER, async ({ user, params }) => {
+  await needPerm(user, 'staff_manage', 'staff documents');
+  return await documentsOf((await staffInScope(user, params.id)).id);
+});
+route('POST', '/api/documents/:id/review', MANAGER, async ({ user, body, params, ip }) => {
+  await needPerm(user, 'staff_manage', 'staff documents');
+  const d = await db.prepare('SELECT * FROM staff_documents WHERE id=?').get(params.id) || fail(404, 'Document not found');
+  const s = await staffInScope(user, d.staff_id);
+  const decision = ['approved', 'rejected'].includes(body.decision) ? body.decision : fail(400, 'Approve or reject');
+  const note = str(body.note, 300);
+  if (decision === 'rejected' && !note) fail(400, 'Tell the employee what is wrong with the document');
+  await db.prepare('UPDATE staff_documents SET status=?, review_note=?, reviewed_by=?, reviewed_at=? WHERE id=?').run(decision, note, user.id, new Date().toISOString(), d.id);
+  await notifyStaff(s.id, { type: 'document', severity: decision === 'rejected' ? 'warning' : 'info', message: note ? `"${note}"` : '', link: '#/documents',
+    title: `${documentLabel(d.type)}: ${decision === 'approved' ? 'approved' : 'please upload it again'}` });
+  await audit(user.id, `document.${decision}`, `${s.name}: ${documentLabel(d.type)}${note ? ` (${note})` : ''}`, ip);
+  return { ok: true };
+});
+
+// ---------- notifications
+/** Alerts about right now (break running over, shift not checked in, missing documents). They go away by themselves. */
+async function employeeAlerts(user, s) {
+  const st = await rulesForUser(user); const now = Date.now(); const out = []; const tz = s.timezone; const today = todayIn(tz);
+  const add = (id, severity, type, at, title, message, link = '#/dashboard') => out.push({ id, severity, type, at, title, message, link });
+  const last = await db.prepare('SELECT type, at, reason_type FROM events WHERE staff_id=? ORDER BY at DESC, id DESC LIMIT 1').get(s.id);
+  const lastIn = await db.prepare("SELECT at FROM events WHERE staff_id=? AND type='in' ORDER BY at DESC, id DESC LIMIT 1").get(s.id);
+  const status = statusOf(last?.type); const nowIso = new Date(now).toISOString();
+  if (status === 'on_break') {
+    const limit = st.break_limits[last.reason_type] ?? 15; const left = limit - (now - Date.parse(last.at)) / 60000;
+    if (left <= 0) add(`my_break_over:${last.at}`, 'critical', 'break_overdue', last.at, 'Your break is over', `${last.reason_type || 'Break'} should have ended ${fmtMin(-left)} ago - please end your break`);
+    else if (left <= 5) add(`my_break_end:${last.at}`, 'warning', 'break_ending', last.at, 'Your break ends soon', `${fmtMin(Math.ceil(left))} left of ${limit} min`);
+  }
+  if (status !== 'off' && lastIn) {
+    const over = (now - nearestInstance(s, Date.parse(lastIn.at), tz).end) / 60000;
+    if (over > st.missing_checkout_minutes) add(`my_no_out:${lastIn.at}`, 'critical', 'missing_checkout', lastIn.at, "You haven't checked out", `Your shift ended ${fmtMin(over)} ago and you are still marked as working`);
+  }
+  if (status === 'off' && worksOn(s, today) && !await approvedLeaveOn(s.id, today)) {
+    const worked = lastIn ? shiftDateOf(s, Date.parse(lastIn.at), tz) : null;
+    for (const inst of shiftInstances(s, today, tz)) {
+      if (`${today}#${inst.part}` === worked || now > inst.end) continue;
+      const mins = (inst.start - now) / 60000;
+      if (mins > 0 && mins <= 60) add(`my_shift:${today}:${inst.part}`, 'info', 'shift_soon', nowIso, 'Your shift starts soon', `${clockIn(inst.start, tz)}, in ${fmtMin(Math.ceil(mins))}`);
+      else if (mins <= -st.grace_minutes) add(`my_no_in:${today}:${inst.part}`, 'warning', 'not_checked_in', new Date(inst.start).toISOString(), "You haven't checked in", `Your shift started at ${clockIn(inst.start, tz)}`);
+    }
+  }
+  const { documents, missing } = await documentsOf(s.id);
+  if (missing.length) add(`my_docs:${missing.join(',')}`, 'warning', 'document', nowIso, `${missing.length} required document${missing.length > 1 ? 's' : ''} missing`, missing.map(documentLabel).join(', '), '#/documents');
+  for (const d of documents.filter((x) => x.expires_on && x.expires_on <= addDays(today, 30))) {
+    const gone = d.expires_on < today;
+    add(`my_doc_exp:${d.id}:${gone}`, 'warning', 'document', nowIso, `${documentLabel(d.type)} ${gone ? 'has expired' : 'expires soon'}`, `${gone ? 'Expired' : 'Expires'} on ${d.expires_on}. Upload the new one.`, '#/documents');
+  }
+  if (!user.totp_enabled) add('my_2fa', 'info', 'security', nowIso, 'Turn on 2-step verification', 'It protects your account even if someone learns your password', '#/profile');
+  return out;
+}
+const noteRow = (n) => ({ id: `n:${n.id}`, severity: n.severity, type: n.type, at: n.created_at, title: n.title, message: n.message, link: n.link, read: !!n.read_at });
+/** For the bell: alerts about now, and messages not read yet. */
+async function employeeNotifications(user) {
+  const s = await ownStaff(user);
+  const unread = await db.prepare('SELECT * FROM staff_notifications WHERE staff_id=? AND read_at IS NULL ORDER BY id DESC LIMIT 50').all(s.id);
+  return [...await employeeAlerts(user, s), ...unread.map(noteRow)].sort((a, b) => SEVERITY[a.severity] - SEVERITY[b.severity] || String(b.at).localeCompare(String(a.at)));
+}
+/** For the Notifications page: the same alerts, and every message of the last months, read or not. */
+route('GET', '/api/me/notifications', EMPLOYEE, async ({ user }) => {
+  const s = await ownStaff(user);
+  return { alerts: await employeeAlerts(user, s), messages: (await db.prepare('SELECT * FROM staff_notifications WHERE staff_id=? ORDER BY created_at DESC, id DESC LIMIT 100').all(s.id)).map(noteRow) };
+});
+/** Marks chosen messages (ids) as read, or all of them. */
+route('POST', '/api/me/notifications/read', EMPLOYEE, async ({ user, body }) => {
+  const s = await ownStaff(user);
+  const ids = Array.isArray(body.ids) ? body.ids.slice(0, 100).map(Number).filter((n) => Number.isInteger(n) && n > 0 && n <= 2147483647) : null;
+  if (ids && !ids.length) return { ok: true };
+  await db.prepare(`UPDATE staff_notifications SET read_at=? WHERE staff_id=? AND read_at IS NULL${ids ? ` AND id IN ${inList(ids)}` : ''}`).run(new Date().toISOString(), s.id, ...(ids || []));
   return { ok: true };
 });
 
@@ -1301,6 +1659,9 @@ async function applyCorrection(e, at, { by, reason, note }) {
   const late = e.type === 'in' ? lateForShift(at, person, e.timezone, (await rulesForProperty(e.property_id)).grace_minutes) : 0;
   await db.prepare(`UPDATE events SET at=?, local_date=?, late_minutes=?, note=?, edited_by=?, edited_at=?, edit_reason=?, original_at=COALESCE(original_at, at) WHERE id=?`)
     .run(at.toISOString(), localParts(at, e.timezone).date, late, note ?? e.note, by, new Date().toISOString(), reason, e.id);
+  const before = Date.parse(e.at);
+  if (before !== at.getTime()) await notifyStaff(e.staff_id, { type: 'correction_request', title: `Your ${EVENT_TEXT[e.type]} time was corrected`, link: '#/attendance',
+    message: `${dayText(localParts(new Date(before), e.timezone).date)}: ${clockIn(before, e.timezone)} is now ${clockIn(at.getTime(), e.timezone)} - "${reason}"` });
 }
 const eventById = async (id) => await db.prepare('SELECT e.*, s.name AS staff_name, s.user_id AS staff_user_id, p.timezone FROM events e JOIN staff s ON s.id=e.staff_id JOIN properties p ON p.id=e.property_id WHERE e.id=?')
   .get(id) || fail(404, 'Entry not found');
@@ -1558,6 +1919,11 @@ async function computeNotifications(user, pids) {
     out.push({ id: `corr_done:${c.id}`, severity: c.status === 'rejected' ? 'warning' : 'info', type: 'correction_request', at: c.decided_at, link: '#/mytime',
       title: `Your owner ${c.status} your correction request`, message: c.decision_note ? `"${c.decision_note}"` : (c.status === 'approved' ? 'Your attendance entry was updated' : '') });
   }
+  for (const r of await db.prepare(`SELECT s.id, s.name, p.id AS pid, p.name AS pname, COUNT(*) AS c, MAX(d.created_at) AS at FROM staff_documents d JOIN staff s ON s.id=d.staff_id
+      JOIN properties p ON p.id=s.property_id WHERE d.status='pending' AND s.active=1 AND s.property_id IN ${inList(pids)} GROUP BY s.id, s.name, p.id, p.name`).all(...pids)) {
+    out.push({ id: `docs:${r.id}:${r.at}`, severity: 'info', type: 'document', at: r.at, staff_id: r.id, staff_name: r.name, property_id: r.pid, property_name: r.pname,
+      title: `${r.c} document${r.c > 1 ? 's' : ''} from ${r.name} to check`, message: 'Approve or reject them on their staff page' });
+  }
   const pendingLeave = await db.prepare(`SELECT l.property_id, p.name, COUNT(*) AS c, MAX(l.created_at) AS at FROM leave_requests l JOIN properties p ON p.id=l.property_id
     WHERE l.status='pending' AND l.property_id IN ${inList(pids)} GROUP BY l.property_id, p.name`).all(...pids);
   for (const l of pendingLeave) out.push({ id: `leave_req:${l.property_id}:${l.c}:${l.at}`, severity: 'info', type: 'leave_request', at: l.at, property_id: l.property_id, property_name: l.name,
@@ -1587,7 +1953,7 @@ async function platformNotifications(user) {
     title: 'Your super admin account has no 2-step verification', message: 'Turn on MFA in My Profile so a stolen password alone cannot open the whole platform' });
   return out.sort((a, b) => SEVERITY[a.severity] - SEVERITY[b.severity]);
 }
-route('GET', '/api/notifications', ANY, async ({ user, query }) => (isAdminUser(user) ? await platformNotifications(user) : await computeNotifications(user, await propsFromQuery(user, query))));
+route('GET', '/api/notifications', ANY, async ({ user, query }) => (isAdminUser(user) ? await platformNotifications(user) : user.role === 'employee' ? await employeeNotifications(user) : await computeNotifications(user, await propsFromQuery(user, query))));
 
 // ----------------------------------------------- property dashboard (manager view)
 route('GET', '/api/dashboard', MANAGER, async ({ user, query }) => {
@@ -1940,7 +2306,7 @@ const AUDIT_CATEGORIES = {
   security: ["a.action LIKE 'auth.%'", "a.action LIKE 'user.2fa%'", "a.action IN ('user.password_changed','user.password_reset','roles.updated')"],
   accounts: ["a.action LIKE 'user.%'", "a.action LIKE 'owner.%'"],
   properties: ["a.action LIKE 'property.%'", "a.action LIKE 'department.%'", "a.action LIKE 'designation.%'"],
-  attendance: ["a.action LIKE 'punch.%'", "a.action LIKE 'self.%'", "a.action LIKE 'event.%'", "a.action LIKE 'break.%'", "a.action LIKE 'leave.%'", "a.action LIKE 'shift.%'", "a.action LIKE 'staff.%'", "a.action LIKE 'correction.%'"],
+  attendance: ["a.action LIKE 'punch.%'", "a.action LIKE 'self.%'", "a.action LIKE 'event.%'", "a.action LIKE 'break.%'", "a.action LIKE 'leave.%'", "a.action LIKE 'shift.%'", "a.action LIKE 'staff.%'", "a.action LIKE 'document.%'", "a.action LIKE 'correction.%'"],
   billing: ["a.action LIKE 'billing.%'"],
   system: ["a.action LIKE 'system.%'", "a.action LIKE 'settings.%'", "a.action LIKE 'announcement.%'", "a.action LIKE 'roles.%'"],
   hotels: ["a.action LIKE 'property.%'", "a.action LIKE 'announcement.%'", "a.action LIKE 'settings.%'"],
@@ -2044,12 +2410,14 @@ const ROLE_INFO = [
   { key: 'owner', name: 'Owner', scope: 'Owns one or more hotels and the managers who run them',
     does: ['Sees each of their hotels and who manages it', "Creates manager accounts and follows each manager's hours", 'Sets the attendance rules and permissions for their hotels', 'Sends announcements to their managers; reads announcements from the platform'] },
   { key: 'manager', name: 'Hotel Manager', scope: 'Runs the daily work of one hotel',
-    does: ['Check-ins, breaks and check-outs for the staff', 'Shifts, roster, break reviews and leave', 'Departments, job titles and staff records', "Reads the owner's announcements and the hotel rules"] },
+    does: ['Check-ins, breaks and check-outs for the staff', 'Shifts, roster, break reviews and leave', 'Departments, job titles and staff records', "Reads the owner's announcements and the hotel rules", 'Gives employees their sign-in and checks their documents'] },
+  { key: 'employee', name: 'Employee', scope: 'Sees and records only their own work',
+    does: ['Checks in and out and takes breaks, once per shift', 'Follows their own hours, shifts and attendance history', 'Applies for leave and is told the decision', 'Keeps their contact details, photo and documents up to date'] },
 ];
 /** Read-only for the super admin: what each role does, how many accounts there are, and the default permissions new owners start with. */
 route('GET', '/api/roles', ADMIN, async () => {
   const st = await getSettings();
-  const counts = Object.fromEntries((await db.prepare("SELECT role, COUNT(*) AS c FROM users WHERE active=1 AND role<>'employee' GROUP BY role").all()).map((r) => [r.role, r.c]));
+  const counts = Object.fromEntries((await db.prepare("SELECT role, COUNT(*) AS c FROM users WHERE active=1 GROUP BY role").all()).map((r) => [r.role, r.c]));
   return {
     roles: ROLE_INFO.map((r) => ({ ...r, accounts: counts[r.key] || 0 })),
     permissions: Object.fromEntries(Object.entries(PERMISSIONS).map(([role, list]) => [role, list.map(([key, label, description]) => ({ key, label, description, on: !!st.permissions[role][key] }))])),
@@ -2145,7 +2513,7 @@ route('GET', '/api/admin/health', ADMIN, async () => {
   const tables = await Promise.all(['properties', 'users', 'announcements', 'owner_subscriptions', 'owner_invoices', 'audit', 'sessions', 'recovery_codes']
     .map(async (t) => ({ name: t, rows: (await db.prepare(`SELECT COUNT(*) AS c FROM ${t}${t === 'users' ? " WHERE role<>'employee'" : ''}`).get()).c })));
   let hotelRows = 0;
-  for (const t of ['staff', 'departments', 'designations', 'events', 'leave_requests', 'break_reviews', 'correction_requests', 'staff_assignments']) hotelRows += (await db.prepare(`SELECT COUNT(*) AS c FROM ${t}`).get()).c;
+  for (const t of ['staff', 'departments', 'designations', 'events', 'leave_requests', 'break_reviews', 'correction_requests', 'staff_assignments', 'staff_documents', 'staff_notifications']) hotelRows += (await db.prepare(`SELECT COUNT(*) AS c FROM ${t}`).get()).c;
   tables.push({ name: 'hotel data (owners)', rows: hotelRows });
   const mem = process.memoryUsage();
   let backups = []; let backupError = null;
@@ -2204,6 +2572,7 @@ async function runMaintenance() {
   await db.prepare('DELETE FROM pending_2fa WHERE expires_at < ?').run(now);
   await pruneAttempts(now);
   await db.prepare('DELETE FROM error_log WHERE id NOT IN (SELECT id FROM error_log ORDER BY id DESC LIMIT 200)').run();
+  await db.prepare('DELETE FROM staff_notifications WHERE created_at < ?').run(new Date(now - 180 * 864e5).toISOString());
   const list = await listBackups();
   const last = list.find((b) => b.kind === 'Automatic');
   if (!last || now - Date.parse(last.created_at) > 50 * 60000) {
@@ -2226,7 +2595,8 @@ route('GET', '/api/cron/maintenance', null, async ({ req }) => {
 });
 
 route('GET', '/api/meta', ANY, () => ({ propertyTypes: PROPERTY_TYPES, breakReasons: BREAK_REASONS, noteRequired: NOTE_REQUIRED, leaveTypes: LEAVE_TYPES, permissions: PERMISSIONS,
-  reviewBreaks: REVIEW_BREAKS, employmentStatuses: EMPLOYMENT_STATUSES, workingStatuses: WORKING_STATUSES }));
+  reviewBreaks: REVIEW_BREAKS, employmentStatuses: EMPLOYMENT_STATUSES, workingStatuses: WORKING_STATUSES,
+  documentTypes: DOCUMENT_TYPES, maxDocumentBytes: MAX_DOCUMENT_BYTES }));
 
 // ================================================================ SERVER
 const SECURITY_HEADERS = {
@@ -2247,7 +2617,7 @@ function send(res, status, obj) {
   res.end(JSON.stringify(obj));
 }
 
-function readBody(req) {
+function readBody(req, limit = 400_000) {
   // On Vercel the platform may already have read and parsed the body (Node.js helpers)
   if (IS_SERVERLESS && req.body !== undefined) {
     const b = req.body;
@@ -2259,7 +2629,7 @@ function readBody(req) {
   }
   return new Promise((resolve, reject) => {
     let size = 0; const chunks = [];
-    req.on('data', (c) => { size += c.length; if (size > 400_000) { reject(new HttpError(413, 'Request too large')); req.destroy(); } else chunks.push(c); });
+    req.on('data', (c) => { size += c.length; if (size > limit) { reject(new HttpError(413, 'Request too large')); req.destroy(); } else chunks.push(c); });
     req.on('end', () => {
       if (!chunks.length) return resolve({});
       try { const v = JSON.parse(Buffer.concat(chunks).toString('utf8')); resolve(v && typeof v === 'object' ? v : {}); }
@@ -2307,7 +2677,7 @@ async function handleApi(req, res, url) {
     if (user && await mustSetup2fa(user) && !SETUP_2FA_ALLOWED.has(`${req.method} ${url.pathname}`)) fail(403, 'Set up 2-step verification to continue');
     // a password set by someone else must be replaced before anything else works (checked here, not just in the browser)
     if (user && user.must_change_password && !PASSWORD_CHANGE_ALLOWED.has(`${req.method} ${url.pathname}`)) fail(403, 'Choose your own password to continue');
-    const body = req.method === 'GET' ? {} : await readBody(req);
+    const body = req.method === 'GET' ? {} : await readBody(req, r.bodyLimit);
     const result = await r.handler({ req, res, url, query: url.searchParams, params, body, user, ip });
     if (!res.headersSent) send(res, 200, result);
   } catch (err) {

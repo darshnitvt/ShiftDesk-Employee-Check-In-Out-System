@@ -8,7 +8,7 @@ your local `.env` file (which git ignores) and in Vercel's Environment Variables
 - **Vercel** serves the web page (`public/`) and runs the API as one function (`api/index.js`).
 - **Supabase PostgreSQL** holds all the data, including sessions, sign-in locks and 2-step sign-in tickets, so every
   Vercel instance sees the same state.
-- **Supabase Storage** (a private bucket) holds the backups.
+- **Supabase Storage** (a private bucket) holds the backups and the employees' documents, which are encrypted before they are stored.
 - **The scheduled job** `/api/cron/maintenance` cleans up expired data and makes the automatic backups. Vercel calls it once a day.
   An optional GitHub Action can call it every hour.
 
@@ -87,7 +87,7 @@ Open http://localhost:3000. Sign in with your usual accounts, then check:
 
 Then stop the server with **Ctrl+C**.
 
-Also run `npm test`. It uses its own embedded database, not Supabase, and should report **79 pass**.
+Also run `npm test`. It uses its own embedded database, not Supabase, and should report **95 pass**.
 
 ## 5. Push the code and create the Vercel project
 
@@ -163,12 +163,16 @@ should use Pro.
 
 - **Deploying a change:** push to GitHub and Vercel deploys it automatically. If the change adds tables or columns, run
   `npm run db:migrate` locally first. It only adds what is missing and never deletes data.
+- **Sample employee data (optional):** `npm run demo:employees` makes a backup, then adds a sign-in for every employee, plus sample attendance, leave,
+  documents and notifications. It only adds, but it writes to the database in your `.env`, and there is no undo command other than restoring that
+  backup. Don't run it once real attendance is being recorded. The temporary passwords go to `data\employee-logins.csv`: keep it private.
 - **Restoring a backup:** in Supabase, go to **Storage > backups**, then run
   `npm run db:restore -- <backup name> --replace` on your computer. It saves a copy of the current data first.
 - **Supabase's own backups:** paid Supabase plans also keep daily database backups (see **Database > Backups**).
   ShiftDesk's backups are in addition to those.
 - **Changing the database password:** update `DATABASE_URL` in Vercel and in `.env`, then redeploy.
-- **Never change `SHIFTDESK_SECRET_KEY_HEX`.** If you do, everyone who uses 2-step verification needs a reset.
+- **Never change `SHIFTDESK_SECRET_KEY_HEX`.** If you do, everyone who uses 2-step verification needs a reset and the
+  employees' documents can no longer be opened.
 
 ## If something goes wrong
 
