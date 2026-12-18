@@ -489,6 +489,8 @@ const ROUTES = {
     render: (el) => (isAdmin() ? viewSettings(el) : isOwner() ? viewOwnerSettings(el) : viewHotelSettings(el)) },
   billing: { title: 'Subscriptions & Billing', icon: 'card', roles: ['superadmin'], render: viewBilling },
   system: { title: 'System Health & Backups', icon: 'activity', roles: ['superadmin'], render: viewSystem },
+  payroll: { title: 'Payroll', icon: 'dollar', roles: ['superadmin', 'owner', 'manager'], render: (el) => (isAdmin() ? viewPayrollOverview(el) : viewPayroll(el)), detail: viewPayrollRun },
+  pay: { title: () => (isManager() ? 'My pay' : 'My salary & payslips'), icon: 'card', roles: ['employee', 'manager'], render: viewMyPay },
   profile: { title: 'My Profile', icon: 'user', roles: ALL, render: viewMyProfile },
 };
 const routeTitle = (k) => (typeof ROUTES[k].title === 'function' ? ROUTES[k].title() : ROUTES[k].title);
@@ -565,12 +567,12 @@ window.addEventListener('hashchange', router);
 
 /* ============================================================ shell */
 function navGroups() {
-  const groups = isAdmin() ? [['Overview', ['dashboard', 'owners']], ['Analytics & Control', ['reports', 'announcements', 'audit', 'roles']],
+  const groups = isAdmin() ? [['Overview', ['dashboard', 'owners']], ['Analytics & Control', ['reports', 'payroll', 'announcements', 'audit', 'roles']],
     ['Platform Management', ['settings', 'billing', 'system', 'profile']]]
-    : isOwner() ? [['Overview', ['dashboard', 'properties', 'managers', 'staff']], ['Insights', ['logs', 'reports', 'announcements', 'audit']], ['Account', ['settings', 'profile']]]
-    : isManager() ? [['Daily operations', ['dashboard', 'clock', 'shifts', 'tasks', 'leave', 'breaks', 'logs']], ['Team', ['staff', 'departments']], ['Insights', ['reports', 'audit']],
-      ['From the owner', ['announcements', 'settings']], ['Account', ['mytime', 'profile']]]
-    : [['My work', ['dashboard', 'tasks', 'attendance', 'shifts', 'leave']], ['My record', ['documents', 'notifications', 'profile']]];
+    : isOwner() ? [['Overview', ['dashboard', 'properties', 'managers', 'staff']], ['Pay', ['payroll']], ['Insights', ['logs', 'reports', 'announcements', 'audit']], ['Account', ['settings', 'profile']]]
+    : isManager() ? [['Daily operations', ['dashboard', 'clock', 'shifts', 'tasks', 'leave', 'breaks', 'logs']], ['Team', ['staff', 'departments', 'payroll']], ['Insights', ['reports', 'audit']],
+      ['From the owner', ['announcements', 'settings']], ['Account', ['mytime', 'pay', 'profile']]]
+    : [['My work', ['dashboard', 'tasks', 'attendance', 'shifts', 'leave']], ['My record', ['pay', 'documents', 'notifications', 'profile']]];
   return groups.map(([l, keys]) => [l, keys.filter(routeAllowed)]).filter(([, keys]) => keys.length);
 }
 function setCrumbs(list) { S.crumbs = list; renderCrumbs(); }
@@ -3769,3 +3771,510 @@ new MutationObserver(() => { labelTables(); setMeters(); }).observe(document.get
 
 /* ============================================================ boot */
 router();
+
+/* ============================================================ payroll */
+// Manager: their employees' pay. Owner: their managers' pay, and everything at their hotels. Super admin: view only.
+// Employee and manager: "My pay" (rates, this month so far, statements to confirm or dispute, salary slips, bank account).
+const money = (n) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(n || 0);
+const hrsOf = (min) => `${(Math.round(((min || 0) / 60) * 100) / 100).toLocaleString('en-US')} h`;
+// Pay periods: 2026-11 (a month), 2026-11-H1 / -H2 (1st-15th, 16th-end), 2026-11-01w (a week), 2026-11-01b (two weeks).
+const MONTHS_LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const MONTHS_SHORT = MONTHS_LONG.map((m) => m.slice(0, 3));
+function periodRange(p) {
+  const s = String(p || ''); const dim = (y, m) => new Date(Date.UTC(y, m, 0)).getUTCDate(); const two = (n) => String(n).padStart(2, '0');
+  let m = /^(\d{4})-(\d{2})$/.exec(s);
+  if (m) return { monthly: true, first: `${s}-01`, last: `${s}-${two(dim(+m[1], +m[2]))}` };
+  m = /^((\d{4})-(\d{2}))-H([12])$/.exec(s);
+  if (m) return { first: `${m[1]}-${m[4] === '1' ? '01' : '16'}`, last: `${m[1]}-${m[4] === '1' ? '15' : two(dim(+m[2], +m[3]))}` };
+  m = /^(\d{4}-\d{2}-\d{2})([wb])$/.exec(s);
+  if (m) { const d = new Date(`${m[1]}T12:00:00Z`); d.setUTCDate(d.getUTCDate() + (m[2] === 'w' ? 6 : 13)); return { first: m[1], last: d.toISOString().slice(0, 10) }; }
+  return null;
+}
+/** A month or pay period in words: "November 2026", "Nov 1 – 15, 2026", "Oct 26 – Nov 8, 2026". */
+function monthText(p) {
+  const r = periodRange(p);
+  if (!r) return String(p || '');
+  const [y1, m1, d1] = r.first.split('-').map(Number); const [y2, m2, d2] = r.last.split('-').map(Number);
+  if (r.monthly) return `${MONTHS_LONG[m1 - 1]} ${y1}`;
+  if (y1 !== y2) return `${MONTHS_SHORT[m1 - 1]} ${d1}, ${y1} – ${MONTHS_SHORT[m2 - 1]} ${d2}, ${y2}`;
+  if (m1 !== m2) return `${MONTHS_SHORT[m1 - 1]} ${d1} – ${MONTHS_SHORT[m2 - 1]} ${d2}, ${y1}`;
+  return `${MONTHS_SHORT[m1 - 1]} ${d1} – ${d2}, ${y1}`;
+}
+const monthOf = (d = new Date()) => ymdIn(d, homeTz()).slice(0, 7);
+const prevMonth = (p) => { const [y, m] = p.split('-').map(Number); return m === 1 ? `${y - 1}-12` : `${y}-${String(m - 1).padStart(2, '0')}`; };
+const GROUP_LABEL = { employee: 'Employees', manager: 'Managers' };
+const RUN_PILL = { draft: () => pill('', 'Draft'), review: () => pill('on_break', 'With staff for review'), approved: () => pill('on_duty', 'Approved') };
+const runPill = (r) => (r.status === 'approved' && r.paid_at ? pill('on_duty', 'Paid') : RUN_PILL[r.status]?.() ?? '');
+const PAYOUT_PILL = { awaiting_authorization: ['on_break', 'Waiting for authorization'], processing: ['on_break', 'On its way'], processed: ['on_duty', 'Paid'],
+  failed: ['late', 'Failed'], reversed: ['late', 'Returned by bank'], cancelled: ['inactive', 'Cancelled'] };
+const payoutPill = (st) => (st ? pill(...(PAYOUT_PILL[st] || ['', st])) : '<span class="faint">-</span>');
+const SLIP_PILL = { draft: ['', 'Draft'], pending: ['on_break', 'Waiting for answer'], confirmed: ['on_duty', 'Confirmed'], disputed: ['late', 'Disputed'] };
+const slipPill = (st) => pill(...(SLIP_PILL[st] || ['', st]));
+const ACCOUNT_PILL = { verified: ['on_duty', 'Ready'], verifying: ['on_break', 'Being checked'], unverified: ['on_break', 'Not finished'], failed: ['late', 'Failed check'] };
+const accountPill = (a) => (a ? pill(...(ACCOUNT_PILL[a.status || a] || ['', a.status || a])) : pill('late', 'No account'));
+const ITEM_KINDS = { earning: [['allowance', 'Allowance'], ['bonus', 'Bonus'], ['incentive', 'Incentive'], ['other_earning', 'Other earning']],
+  deduction: [['advance', 'Advance repayment'], ['tax', 'Tax withholding'], ['benefit', 'Benefit (e.g. insurance)'], ['other_deduction', 'Other deduction']] };
+const peopleText = (n) => (n === 1 ? '1 person' : `${n} people`);
+const DAYS_LONG = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const RUN_STATUS_TEXT = { draft: 'draft', review: 'with staff', approved: 'approved' };
+/** A state's pay frequency rule, as a warning box. */
+const scheduleWarning = (x, what = '') => (x ? `<div class="note-box">${icon('alert')}<div><b>${esc(x.state_name || x.state)} asks for ${esc(x.required_text.toLowerCase())} pay${what ? ` for ${what}` : ''}</b>
+  <div class="hint">${esc(x.note || '')} Source: ${esc(x.source || 'US Department of Labor')}. Check current state law.</div></div></div>` : '');
+/** Links to the files attached to a dispute. */
+const fileLinks = (files) => (files?.length ? `<div class="file-links">${files.map((f) => `<a href="/api/payroll/dispute-files/${f.id}" title="Download ${esc(f.name)}">${icon('note')}<span>${esc(f.name)}</span></a>`).join('')}</div>` : '');
+/** Reads a chosen file as a data: URL (PDF, JPEG or PNG up to the document limit). */
+function readUploadFile(file) {
+  if (!file) return Promise.resolve(null);
+  if (!['application/pdf', 'image/jpeg', 'image/png'].includes(file.type)) return Promise.reject(new Error('Choose a PDF, JPEG or PNG file'));
+  if (file.size > S.meta.maxDocumentBytes) return Promise.reject(new Error('This file is too large. The limit is 3 MB.'));
+  return new Promise((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve({ name: file.name, data: r.result }); r.onerror = () => reject(new Error('That file could not be read')); r.readAsDataURL(file); });
+}
+
+/** Asks for the password (and the 2-step code, when it is on) before money moves or pay details change. */
+function passwordModal({ title, sub, submit, danger = false, extra = '', onSubmit }) {
+  openModal({ title, sub, submit, submitClass: danger ? 'btn-danger' : 'btn-primary',
+    body: `${extra}<div class="form-grid"><div class="field full"><label for="pw-pass">Your password *</label><input class="input" type="password" id="pw-pass" name="password" autocomplete="current-password" required></div>
+      ${S.me.two_factor ? '<div class="field full"><label for="pw-code">Code from your authenticator app *</label><input class="input" id="pw-code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></div>' : ''}</div>`,
+    onSubmit: async (f, close) => {
+      const body = { password: f.elements.password.value, code: val(f, 'code') };
+      if (!body.password) throw new Error('Enter your password');
+      await onSubmit(body, f); close();
+    } });
+}
+const testModeNote = (cfg) => (cfg ? `<div class="note-box">${icon('alert')}<div><b>Test mode: ${esc(cfg.label)}</b><div class="hint">${cfg.ready ? 'No real money moves.' : esc(cfg.problem)}${cfg.provider === 'demo' ? ' Demo bank accounts: ending 9999 fails the bank check, 0000 makes a payment fail, 1111 makes it bounce back.' : ''}</div></div></div>` : '');
+
+// ---------------------------------------------------------------- the payroll page (owner and manager)
+async function viewPayroll(el) {
+  const params = new URLSearchParams(location.hash.split('?')[1] || '');
+  let tab = params.get('tab') || sessionStorage.getItem('sd-pay-tab') || 'runs';
+  let pid = isOwner() ? Number(S.prop || S.props[0]?.id) : S.me.property_id;
+  if (isOwner() && !S.props.some((p) => p.id === pid)) pid = S.props[0]?.id;
+  const tabs = [['runs', 'Pay runs'], ['people', 'People & rates'], ['payments', 'Payments'], ['rules', 'Pay rules']];
+  const draw = async () => {
+    el.innerHTML = `${pageHead({ title: 'Payroll', sub: isOwner() ? "Your managers' pay, and everything about pay at your hotels. All amounts in US dollars." : "Your employees' pay: rates, payroll for each pay period, payments and pay rules. All amounts in US dollars.",
+      actions: isOwner() && S.props.length > 1 ? `<select class="select" id="pr-prop" aria-label="Hotel">${propertyOptions(pid, { all: false })}</select>` : '' })}
+      <div class="toolbar"><div class="seg" role="tablist" aria-label="Payroll">${tabs.map(([k, l]) => `<button class="seg-btn" role="tab" data-tab="${k}" aria-pressed="${k === tab}">${l}</button>`).join('')}</div></div>
+      <div id="pr-body">${skeleton()}</div>`;
+    $('#pr-prop')?.addEventListener('change', (e) => { pid = Number(e.target.value); S.prop = String(pid); localStorage.setItem('sd-prop', S.prop); draw(); });
+    $$('[data-tab]', el).forEach((b) => b.addEventListener('click', () => { tab = b.dataset.tab; sessionStorage.setItem('sd-pay-tab', tab); clearTimers(false); draw(); }));
+    const body = $('#pr-body', el);
+    try {
+      if (tab === 'runs') await payrollRunsTab(body, pid);
+      else if (tab === 'people') await payrollPeopleTab(body, pid);
+      else if (tab === 'payments') await payrollPaymentsTab(body, pid);
+      else await payrollRulesTab(body, pid);
+    } catch (e) { body.innerHTML = `<div class="card">${emptyState(e.message, 'alert')}</div>`; }
+  };
+  await draw();
+}
+
+async function payrollRunsTab(box, pid) {
+  const groups = isOwner() ? ['manager', 'employee'] : ['employee'];
+  const pick = {}; // the pay period chosen for each group
+  const draw = async () => {
+    const [all, ...lists] = await Promise.all([api('GET', `/api/payroll/runs${qs({ property_id: pid })}`), ...groups.map((g) => api('GET', `/api/payroll/periods${qs({ property_id: pid, grp: g })}`))]);
+    const card = (g, i) => {
+      const P = lists[i]; const sc = P.schedule;
+      if (!P.periods.some((x) => x.period === pick[g])) pick[g] = (P.periods.find((x) => x.ended) || P.periods[0])?.period;
+      const sel = P.periods.find((x) => x.period === pick[g]);
+      const r = all.find((x) => x.grp === g && x.period === pick[g]);
+      const mine = g === 'manager' || !isOwner();
+      return `<div class="card pay-run-card"><div class="card-head"><div class="grow"><h3>${GROUP_LABEL[g]}</h3><div class="sub">Paid ${esc(sc.frequency_text.toLowerCase())} · ${mine ? 'you run this payroll' : 'run by the hotel manager; you can also run it'}</div></div>${r ? runPill(r) : pill('', 'Not started')}</div>
+        ${scheduleWarning(sc.problem)}
+        <div class="field"><label class="label" for="pr-per-${g}">Pay period</label><select class="select" id="pr-per-${g}" data-period="${g}">${P.periods.map((x) => `<option value="${esc(x.period)}" ${x.period === pick[g] ? 'selected' : ''}>${esc(x.label)}${x.ended ? '' : ' (in progress)'}${x.run_status ? ` · ${RUN_STATUS_TEXT[x.run_status]}` : ''}</option>`).join('')}</select></div>
+        ${r ? `<div class="kv-grid"><div><span>People</span><b>${r.people}</b></div><div><span>Gross</span><b>${money(r.gross)}</b></div><div><span>Net</span><b>${money(r.net)}</b></div>
+          <div><span>Confirmed</span><b>${r.confirmed} of ${r.people}</b></div>${r.open_disputes ? `<div><span>Open disputes</span><b class="text-bad">${r.open_disputes}</b></div>` : ''}
+          ${r.warnings ? `<div><span>Warnings</span><b class="text-warn">${r.warnings}</b></div>` : ''}${r.payout_date ? `<div><span>Pay day</span><b>${esc(fYmd(r.payout_date))}</b></div>` : ''}
+          ${r.status === 'approved' ? `<div><span>Paid</span><b>${r.paid} of ${r.people}</b></div>` : ''}</div>
+          <div class="row row-end"><a class="btn btn-primary" href="#/payroll/${r.id}">Open</a></div>`
+        : sel ? `<p class="muted">Nothing calculated for ${esc(sel.label)} yet.${sel.ended ? '' : ' The period is still running: you can calculate it to see the pay so far.'}</p>
+          <div class="row row-end"><button class="btn btn-primary" data-calc="${g}">${icon('refresh')}<span>Calculate</span></button></div>` : ''}</div>`;
+    };
+    box.innerHTML = `<p class="hint">Each pay period: ShiftDesk calculates it from attendance when the period ends (or choose Calculate), you send it to the staff to check, then approve it. Pay goes out on the pay day.</p>
+      <div class="grid-2 even">${groups.map(card).join('')}</div>
+      <div class="card card-gap"><div class="card-head"><div class="grow"><h3>Payroll history</h3><div class="sub">Every pay period calculated at ${esc(propById(pid)?.name || 'this hotel')}</div></div></div>
+        <div class="table-wrap">${all.length ? `<table class="table"><thead><tr><th>Pay period</th><th>Group</th><th>Status</th><th class="right">People</th><th class="right">Net</th><th>Pay day</th><th></th></tr></thead><tbody>
+        ${all.map((r) => `<tr><td><b>${esc(r.period_label || monthText(r.period))}</b></td><td>${GROUP_LABEL[r.grp]}</td><td>${runPill(r)}${r.open_disputes ? ` ${pill('late', `${r.open_disputes} disputed`)}` : ''}</td><td class="right">${r.people}</td>
+          <td class="right">${money(r.net)}</td><td>${r.payout_date ? esc(fYmd(r.payout_date)) : '<span class="faint">-</span>'}</td><td class="right"><a class="btn btn-sm" href="#/payroll/${r.id}">Open</a></td></tr>`).join('')}</tbody></table>`
+        : emptyState('No payroll yet', 'dollar', 'Choose a pay period above and calculate it.')}</div></div>`;
+    $$('[data-period]', box).forEach((s) => s.addEventListener('change', () => { pick[s.dataset.period] = s.value; draw(); }));
+    $$('[data-calc]', box).forEach((b) => b.addEventListener('click', async () => {
+      b.disabled = true;
+      try { const r = await api('POST', '/api/payroll/runs', { property_id: pid, period: pick[b.dataset.calc], grp: b.dataset.calc }); toast('Payroll calculated'); location.hash = `#/payroll/${r.id}`; }
+      catch (e) { toast(e.message, 'error'); b.disabled = false; }
+    }));
+  };
+  await draw();
+}
+
+/** One pay period's payroll: steps, people, disputes and actions. */
+async function viewPayrollRun(el, id) {
+  const draw = async () => {
+    const r = await api('GET', `/api/payroll/runs/${id}`);
+    setCrumbs(isAdmin() ? [['Payroll', '#/payroll'], [`${r.property_name} · ${monthText(r.period)}`]] : [[isMulti() ? '' : S.me.property_name], ['Payroll', '#/payroll'], [`${GROUP_LABEL[r.grp]} · ${monthText(r.period)}`]]);
+    const act = r.can_act; const open = r.disputes.filter((d) => d.status === 'open');
+    const step = r.status === 'draft' ? 1 : r.status === 'review' ? 2 : r.paid_at ? 5 : 4;
+    const steps = ['Calculated', 'Checked by staff', 'Approved', 'Paid'].map((t, i) => `<li class="${step > i + 1 ? 'done' : step === i + 1 ? 'now' : ''}"><span>${i + 1}</span>${t}</li>`).join('');
+    const blockers = r.status !== 'review' ? [] : [!r.month_ended && `${monthText(r.period)} has not ended yet`, open.length && `${plural(open.length, 'open dispute')} to answer`].filter(Boolean);
+    const unpaid = r.slips.filter((s) => s.net > 0 && s.payout_status !== 'processed');
+    const actions = !act ? '' : r.status === 'draft' ? `<button class="btn" id="run-calc">${icon('refresh')}<span>Recalculate</span></button><button class="btn btn-primary" id="run-publish">${icon('mail')}<span>Send to staff for review</span></button>`
+      : r.status === 'review' ? `<button class="btn" id="run-calc">${icon('refresh')}<span>Recalculate</span></button><button class="btn btn-primary" id="run-approve" ${blockers.length ? 'disabled' : ''}>${icon('lock')}<span>Approve payroll</span></button>`
+      : unpaid.length ? `<button class="btn btn-primary" id="run-pay">${icon('card')}<span>Pay now</span></button>` : '';
+    el.innerHTML = `<a class="back-row" href="#/payroll">${icon('back')}Payroll</a>${pageHead({ eyebrow: r.property_name, title: `${GROUP_LABEL[r.grp]} payroll · ${monthText(r.period)}`,
+      sub: `Version ${r.version}${r.calculated_at ? ` · calculated ${esc(timeAgo(r.calculated_at))}` : ''}${r.approved_at ? ` · approved by ${esc(r.approved_by)} ${esc(timeAgo(r.approved_at))}` : ` · pay day ${esc(fYmd(r.pay_date))}`}`, actions })}
+      <ol class="pay-steps">${steps}</ol>
+      ${r.schedule_problem ? scheduleWarning(r.schedule_problem, GROUP_LABEL[r.grp].toLowerCase()) : ''}
+      ${blockers.length ? `<div class="note-box">${icon('alert')}<div><b>Not ready to approve</b><div class="hint">${blockers.map(esc).join(' · ')}</div></div></div>` : ''}
+      ${r.status === 'approved' ? `<div class="note-box ok">${icon('check')}<div><b>${r.paid_at ? `Paid ${esc(timeAgo(r.paid_at))}` : `Pay day: ${esc(fYmd(r.payout_date, { weekday: 'long', month: 'long', day: 'numeric' }))}`}</b><div class="hint">${r.paid_at ? 'Everyone with net pay has been paid.' : `Payments go out automatically on the pay day${act ? ', or choose "Pay now"' : ''}. People without a checked bank account are paid once they add one.`} This payroll is locked.</div></div></div>` : ''}
+      <div class="tiles">${tile('People', r.people, `${r.confirmed} confirmed`, null, 'users')}${tile('Gross pay', money(r.gross), 'Before deductions', null, 'dollar')}
+        ${tile('Net pay', money(r.net), r.status === 'approved' ? `${r.paid} paid${r.paying ? `, ${r.paying} on the way` : ''}` : 'To be paid', null, 'card')}
+        ${tile('Warnings', r.warnings, r.warnings ? 'Check attendance before approving' : 'Attendance looks complete', r.warnings ? 'warning' : null, r.warnings ? null : 'check')}</div>
+      ${r.disputes.length ? `<div class="card card-gap"><div class="card-head"><div class="grow"><h3>Disputes</h3><div class="sub">${open.length ? `${plural(open.length, 'dispute')} waiting for your answer. Fix the pay (rates, items or attendance), recalculate, then answer.` : 'All answered'}</div></div></div>
+        <ul class="list">${r.disputes.map((d) => `<li class="list-item"><div class="grow"><b>${esc(d.name)}</b> <span class="faint">version ${d.version} · ${esc(timeAgo(d.created_at))}</span><div>“${esc(d.message)}”</div>${fileLinks(d.files)}
+          ${d.status !== 'open' ? `<div class="hint">${d.status === 'resolved' ? 'Fixed' : 'Not changed'} by ${esc(d.answered_by)}: “${esc(d.answer)}”</div>` : ''}</div>
+          ${d.status === 'open' ? (act ? `<button class="btn btn-sm btn-primary" data-answer="${d.id}">Answer</button>` : pill('late', 'Open')) : pill(d.status === 'resolved' ? 'on_duty' : '', d.status === 'resolved' ? 'Fixed' : 'Not changed')}</li>`).join('')}</ul></div>` : ''}
+      <div class="card card-gap"><div class="card-head"><div class="grow"><h3>Pay statements</h3><div class="sub">Hours from attendance, at each person's rates. Select a name for the full breakdown.</div></div>${exportButtons('run-exp')}</div>
+        <div class="table-wrap">${r.slips.length ? `<table class="table"><thead><tr><th>Person</th><th class="right">Regular</th><th class="right">Overtime</th><th class="right">Gross</th><th class="right">Deductions</th><th class="right">Net</th><th>Staff answer</th><th>Payment</th><th></th></tr></thead><tbody>
+        ${r.slips.map((s) => `<tr><td><button class="link-btn" data-slip="${s.id}"><b>${esc(s.name)}</b></button><div class="hint">${esc(s.position || '')}${s.rate ? ` · ${money(s.rate.hourly_cents / 100)}/h` : ' · no rate'}</div>
+            ${s.warnings.length ? `<div class="hint text-warn">${icon('alert', 'pill-ic')} ${plural(s.warnings.length, 'warning')}</div>` : ''}</td>
+          <td class="right">${hrsOf(s.totals.regular_minutes)}</td><td class="right">${hrsOf(s.totals.overtime_minutes)}</td><td class="right">${money(s.gross)}</td><td class="right">${money(s.deductions)}</td><td class="right"><b>${money(s.net)}</b></td>
+          <td>${slipPill(s.status)}</td><td>${s.payout_status ? payoutPill(s.payout_status) : r.status === 'approved' && s.net > 0 ? (s.account_status === 'verified' ? pill('on_break', 'Waiting for pay day') : accountPill(s.account_status)) : '<span class="faint">-</span>'}
+            ${s.payout_failure && ['failed', 'reversed'].includes(s.payout_status) ? `<div class="hint text-bad">${esc(s.payout_failure)}</div>` : ''}</td>
+          <td class="right"><a class="btn btn-sm btn-ghost btn-icon" href="/api/payslips/${s.id}/pdf" aria-label="Salary slip PDF for ${esc(s.name)}" title="Salary slip (PDF)">${icon('download')}</a></td></tr>`).join('')}</tbody></table>`
+        : emptyState('Nobody to pay in this pay period', 'users', 'People appear here once they have an hourly rate and worked hours, leave or pay items in the period.')}</div></div>`;
+    bindExport('run-exp', () => ({ name: `payroll-${r.property_name}-${r.grp}-${r.period}`, title: `${GROUP_LABEL[r.grp]} payroll ${monthText(r.period)}`, sub: r.property_name,
+      headers: ['Person', 'Position', 'Regular hours', 'Overtime hours', 'Gross', 'Deductions', 'Net', 'Answer', 'Payment'],
+      rows: r.slips.map((s) => [s.name, s.position || '', (s.totals.regular_minutes / 60).toFixed(2), (s.totals.overtime_minutes / 60).toFixed(2), s.gross.toFixed(2), s.deductions.toFixed(2), s.net.toFixed(2), SLIP_PILL[s.status]?.[1] || s.status, PAYOUT_PILL[s.payout_status]?.[1] || '']) }));
+    $$('[data-slip]', el).forEach((b) => b.addEventListener('click', () => slipModal(Number(b.dataset.slip))));
+    $$('[data-answer]', el).forEach((b) => b.addEventListener('click', () => disputeAnswerModal(r.disputes.find((d) => d.id === Number(b.dataset.answer)), draw)));
+    $('#run-calc')?.addEventListener('click', async (e) => { e.currentTarget.disabled = true; try { await api('POST', `/api/payroll/runs/${id}/calculate`); toast(r.status === 'review' ? 'Recalculated: a new version was sent to the staff' : 'Recalculated'); } catch (err) { toast(err.message, 'error'); } await draw(); });
+    $('#run-publish')?.addEventListener('click', () => confirmModal('Send the statements to the staff?', `Each person (${r.people}) is asked to check their ${monthText(r.period)} hours and pay and to confirm it or raise a dispute. You can still recalculate afterwards.`, 'Send for review',
+      async () => { await api('POST', `/api/payroll/runs/${id}/publish`); toast('Sent to the staff for review'); await draw(); }, false));
+    $('#run-approve')?.addEventListener('click', () => passwordModal({ title: `Approve ${monthText(r.period)} payroll`, submit: 'Approve payroll',
+      sub: `${peopleText(r.people)} · ${money(r.net)} net in total. After approval it cannot be changed, and payments go out on the pay day.`,
+      extra: r.people - r.confirmed ? `<div class="note-box">${icon('alert')}<div><b>${r.people - r.confirmed} of ${r.people} have not confirmed yet</b><div class="hint">You can still approve.</div></div></div>` : '',
+      onSubmit: async (body) => { await api('POST', `/api/payroll/runs/${id}/approve`, body); toast('Payroll approved'); await draw(); } }));
+    $('#run-pay')?.addEventListener('click', () => passwordModal({ title: 'Pay now', submit: `Pay ${money(unpaid.reduce((a, s) => a + s.net, 0))}`,
+      sub: `Sends the net pay to ${peopleText(unpaid.length)} not paid yet, instead of waiting for the pay day. People without a checked bank account are skipped.`,
+      onSubmit: async (body) => { const x = await api('POST', `/api/payroll/runs/${id}/pay`, body); toast(`${x.result.sent} payment${x.result.sent === 1 ? '' : 's'} sent${x.result.skipped.length ? `, ${x.result.skipped.length} skipped: ${x.result.skipped.map((s) => `${s.name} (${s.reason})`).join(', ')}` : ''}`, x.result.skipped.length ? 'error' : 'ok'); await draw(); } }));
+    if (r.paying) refreshPayouts(draw);
+  };
+  await draw();
+}
+/** While payments are on their way, asks the provider every few seconds and redraws when something changed. */
+function refreshPayouts(draw) {
+  clearTimers(false);
+  every(5000, async () => { if (document.hidden || $('.modal-backdrop')) return; try { const x = await api('POST', '/api/payouts/refresh'); if (x.changed) { clearTimers(false); await draw(); } } catch { /* try again */ } });
+}
+function disputeAnswerModal(d, done) {
+  openModal({ title: `Answer ${d.name}`, sub: `“${esc(d.message)}”`, submit: 'Send answer',
+    body: `${d.files?.length ? `<div><span class="label">Files from ${esc(firstName(d.name))}</span>${fileLinks(d.files)}</div>` : ''}<div class="form-grid"><div class="field full"><span class="label">Outcome *</span><div class="row wrap"><label class="check"><input type="radio" name="status" value="resolved" checked> Fixed (I recalculated the pay)</label>
+      <label class="check"><input type="radio" name="status" value="rejected"> Not changed</label></div></div>
+      <div class="field full"><label for="da-answer">Answer *</label><textarea class="textarea" id="da-answer" name="answer" maxlength="1000" required placeholder="What you checked or changed"></textarea></div></div>`,
+    onSubmit: async (f, close) => { await api('POST', `/api/payroll/disputes/${d.id}/answer`, { status: f.elements.status.value, answer: val(f, 'answer') }); close(); toast('Answer sent'); await done(); } });
+}
+/** The full breakdown of one statement, for the payer and for the person paid. */
+async function slipModal(id, { onAnswer } = {}) {
+  const s = await api('GET', `/api/payslips/${id}`);
+  const d = s.data; const t = d.totals; const tz = s.hotel.timezone;
+  const line = (label, amount, sub = '') => `<li><span class="grow">${esc(label)}${sub ? `<span class="hint"> ${esc(sub)}</span>` : ''}</span><b>${money(amount / 100)}</b></li>`;
+  const body = `<div class="kv-grid"><div><span>Regular rate</span><b>${d.rate ? `${money(d.rate.hourly_cents / 100)}/h` : '-'}</b></div><div><span>Overtime rate</span><b>${d.rate ? `${money(d.rate.overtime_cents / 100)}/h` : '-'}</b></div>
+      <div><span>Regular hours</span><b>${hrsOf(t.regular_minutes)}</b></div><div><span>Overtime hours</span><b>${hrsOf(t.overtime_minutes)}</b></div><div><span>Days worked</span><b>${t.days_worked}</b></div>
+      <div><span>Breaks</span><b>${t.breaks}</b><span class="hint">${hrsOf(t.paid_break_minutes)} paid · ${hrsOf(t.unpaid_break_minutes)} unpaid</span></div>
+      <div><span>Leave</span><b>${t.paid_leave_days} paid · ${t.unpaid_leave_days} unpaid</b></div></div>
+    ${d.rate_changes?.length ? `<p class="hint">The rate changed on ${d.rate_changes.map((c) => esc(fYmd(c.effective_from))).join(', ')}: each day is paid at the rate in force that day.</p>` : ''}
+    <div class="grid-2 even slip-cols"><div><h4>Earnings</h4><ul class="money-list">${d.earnings.map((e) => line(e.label, e.amount_cents, e.minutes != null ? hrsOf(e.minutes) : '')).join('')}<li class="total"><span class="grow">Gross</span><b>${money(s.gross)}</b></li></ul></div>
+      <div><h4>Deductions</h4><ul class="money-list">${d.deductions.length ? d.deductions.map((x) => line(x.label, x.amount_cents)).join('') : '<li class="faint">None</li>'}<li class="total"><span class="grow">Total</span><b>${money(s.deductions)}</b></li></ul></div></div>
+    <div class="net-box"><span>Net pay</span><b>${money(s.net)}</b></div>
+    ${d.warnings.length ? `<div class="note-box">${icon('alert')}<div><b>${plural(d.warnings.length, 'warning')}</b><ul class="hint">${d.warnings.map((w) => `<li>${w.date ? `${esc(fYmd(w.date))}: ` : ''}${esc(w.text)}</li>`).join('')}</ul></div></div>` : ''}
+    <details class="day-details"><summary>Day by day (${t.days_worked} days)</summary><div class="table-wrap"><table class="table table-sm"><thead><tr><th>Day</th><th>Shifts</th><th class="right">Unpaid breaks</th><th class="right">Regular</th><th class="right">Overtime</th><th class="right">Pay</th></tr></thead><tbody>
+      ${d.days.map((x) => `<tr><td>${esc(fYmd(x.date))}</td><td>${x.shifts.map((sh) => `${esc(fTime(sh.in, tz))}–${esc(fTime(sh.out, tz))}`).join(', ')}</td><td class="right">${hrsOf(x.breaks.filter((b) => !b.paid).reduce((a, b) => a + b.minutes, 0))}</td>
+        <td class="right">${hrsOf(x.regular_minutes)}</td><td class="right">${hrsOf(x.overtime_minutes)}</td><td class="right">${money((x.regular_pay_cents + x.overtime_pay_cents) / 100)}</td></tr>`).join('') || '<tr><td colspan="6" class="faint">No worked shifts</td></tr>'}
+      ${d.leave.map((l) => `<tr><td>${esc(fYmd(l.date))}</td><td>${esc(l.type)} leave (${l.paid ? 'paid' : 'unpaid'})</td><td></td><td class="right">${hrsOf(l.minutes)}</td><td></td><td class="right">${money(l.pay_cents / 100)}</td></tr>`).join('')}</tbody></table></div></details>
+    ${s.disputes.length ? `<h4>Disputes</h4><ul class="list">${s.disputes.map((x) => `<li class="list-item"><div class="grow">“${esc(x.message)}” <span class="faint">${esc(timeAgo(x.created_at))}</span>${fileLinks(x.files)}
+        ${x.status !== 'open' ? `<div class="hint">${x.status === 'resolved' ? 'Fixed' : 'Not changed'}${x.answered_by ? ` by ${esc(x.answered_by)}` : ''}: “${esc(x.answer)}”</div>` : ''}</div>
+        <div class="row">${x.can_add_file ? `<label class="btn btn-sm">${icon('plus')}<span>Add file</span><input type="file" class="sr-only" accept="application/pdf,image/jpeg,image/png" data-add-file="${x.id}"></label>` : ''}${x.status === 'open' ? pill('late', 'Open') : pill(x.status === 'resolved' ? 'on_duty' : '', x.status === 'resolved' ? 'Fixed' : 'Not changed')}</div></li>`).join('')}</ul>` : ''}
+    ${s.versions.length > 1 ? `<p class="hint">Versions: ${s.versions.map((v) => `${v.current ? '<b>' : ''}v${v.version} ${money(v.net)}${v.current ? '</b>' : ''}`).join(' · ')}</p>` : ''}
+    ${s.can_respond ? `<div class="field full"><label for="sl-msg">Something wrong? Describe it</label><textarea class="textarea" id="sl-msg" name="message" maxlength="1000" placeholder="e.g. I worked on Dec 20 until 6 PM but forgot to check out"></textarea></div>
+      <div class="field full"><label for="sl-file">Attach a file (optional)</label><input class="input" type="file" id="sl-file" name="file" accept="application/pdf,image/jpeg,image/png"><span class="hint">A photo or PDF that shows it, e.g. your schedule or a timesheet. PDF, JPEG or PNG, up to 3 MB. You can add more files later.</span></div>` : ''}`;
+  openModal({ title: `${d.person.name} · ${monthText(s.period)}`, wide: true,
+    sub: `${esc(s.number)} · ${s.run_status === 'approved' ? `approved by ${esc(s.approved_by)}${s.payout ? ` · ${PAYOUT_PILL[s.payout.status]?.[1] || ''}` : ` · pay day ${esc(fYmd(s.payout_date))}`}` : s.run_status === 'review' ? 'waiting for confirmation' : 'draft'} · <a href="/api/payslips/${s.id}/pdf">Download PDF</a>`,
+    body, cancel: 'Close', submit: s.can_respond ? 'Confirm my pay' : '',
+    onOpen: (f, close) => {
+      $$('[data-add-file]', f).forEach((inp) => inp.addEventListener('change', async () => {
+        const err = $('[data-error]', f);
+        try { const file = await readUploadFile(inp.files[0]); if (!file) return; await api('POST', `/api/me/disputes/${inp.dataset.addFile}/files`, { file }); toast('File added'); close(); await slipModal(id, { onAnswer }); }
+        catch (e) { err.textContent = e.message; err.classList.remove('hidden'); inp.value = ''; }
+      }));
+      if (!s.can_respond) return;
+      const dispute = document.createElement('button'); dispute.type = 'button'; dispute.className = 'btn btn-danger'; dispute.textContent = 'Raise a dispute';
+      $('.modal-foot', f).prepend(dispute);
+      dispute.addEventListener('click', async () => {
+        const msg = val(f, 'message'); const err = $('[data-error]', f);
+        if (msg.length < 5) { err.textContent = 'Describe what is wrong in the box above first'; err.classList.remove('hidden'); $('#sl-msg', f).focus(); return; }
+        try {
+          dispute.disabled = true;
+          const file = await readUploadFile(f.elements.file?.files[0]);
+          await api('POST', `/api/me/payslips/${s.id}/dispute`, { message: msg, ...(file ? { file } : {}) }); close(); toast('Dispute sent. You will be told the answer.'); await onAnswer?.();
+        } catch (e) { err.textContent = e.message; err.classList.remove('hidden'); dispute.disabled = false; }
+      });
+    },
+    onSubmit: async (f, close) => { await api('POST', `/api/me/payslips/${s.id}/confirm`); close(); toast('Pay confirmed'); await onAnswer?.(); } });
+}
+
+async function payrollPeopleTab(box, pid) {
+  const draw = async () => {
+    const [people, cfg] = await Promise.all([api('GET', `/api/payroll/payees${qs({ property_id: pid })}`), api('GET', '/api/payroll/config')]);
+    const missing = people.filter((p) => p.active && !p.rate).length;
+    box.innerHTML = `${testModeNote(cfg)}
+      <div class="card"><div class="card-head"><div class="grow"><h3>${isOwner() ? 'Managers and employees' : 'Employees'}</h3><div class="sub">${missing ? `${peopleText(missing)} without an hourly rate: they are not paid until you set one.` : 'Everyone has an hourly rate.'}${isOwner() ? " You set managers' rates; employees' rates are normally set by their manager." : ''}</div></div></div>
+      <div class="table-wrap"><table class="table"><thead><tr><th>Person</th><th class="right">Regular rate</th><th class="right">Overtime rate</th><th>Since</th><th>Bank account</th><th></th></tr></thead><tbody>
+      ${people.map((p) => `<tr class="${p.active ? '' : 'muted'}"><td><b>${esc(p.name)}</b>${p.payee_role === 'manager' ? ` <span class="role-chip manager">Manager</span>` : ''}<div class="hint">${esc(p.position || '')}${p.active ? '' : ' · left'}</div></td>
+        <td class="right">${p.rate ? `<b>${money(p.rate.hourly)}</b>/h` : pill('late', 'Not set')}</td><td class="right">${p.rate ? `${money(p.rate.overtime)}/h` : ''}</td>
+        <td>${p.rate ? esc(fYmd(p.rate.effective_from)) : ''}${p.next_rate ? `<div class="hint">${money(p.next_rate.hourly)}/h from ${esc(fYmd(p.next_rate.effective_from))}</div>` : ''}</td>
+        <td>${accountPill(p.account)}${p.account?.account_last4 ? ` <span class="faint">••${esc(p.account.account_last4)}</span>` : ''}</td>
+        <td class="right"><button class="btn btn-sm" data-person="${p.id}">Manage pay</button></td></tr>`).join('') || `<tr><td colspan="6">${emptyState('Nobody here yet', 'users')}</td></tr>`}</tbody></table></div></div>`;
+    $$('[data-person]', box).forEach((b) => b.addEventListener('click', () => personPayModal(Number(b.dataset.person), cfg, draw)));
+  };
+  await draw();
+}
+/** Rates (with history), allowances and deductions, and the bank account of one person. */
+async function personPayModal(id, cfg, done) {
+  const p = await api('GET', `/api/payroll/people/${id}`);
+  const name = p.person.name;
+  const itemText = (i) => `${i.percent != null ? `${i.percent}% of gross` : money(i.amount)} · ${i.period_from === i.period_to ? esc(monthText(i.period_from)) : `from ${esc(monthText(i.period_from))}${i.period_to ? ` to ${esc(monthText(i.period_to))}` : ''}`}`;
+  const m = openModal({ title: `Pay for ${name}`, sub: `${esc(p.person.position || '')} · ${esc(p.person.property_name)}${p.person.payee_role === 'manager' ? ' · manager (set by the owner)' : ''}`, wide: true, submit: '', cancel: 'Close',
+    body: `<div class="grid-2 even"><div>
+        <h4>Hourly rates</h4>
+        ${p.current ? `<div class="kv-grid"><div><span>Regular</span><b>${money(p.current.hourly)}/h</b></div><div><span>Overtime</span><b>${money(p.current.overtime)}/h</b></div><div><span>Since</span><b>${esc(fYmd(p.current.effective_from))}</b></div></div>` : '<p class="muted">No rate yet: this person is not paid until one is set.</p>'}
+        <div class="form-grid compact" id="pp-rate"><div class="field"><label for="pp-h">Regular ($/h) *</label><input class="input" id="pp-h" name="hourly" type="number" min="0" max="1000" step="0.01" inputmode="decimal" value="${p.current ? p.current.hourly : ''}"></div>
+          <div class="field"><label for="pp-o">Overtime ($/h) *</label><input class="input" id="pp-o" name="overtime" type="number" min="0" max="1000" step="0.01" inputmode="decimal" value="${p.current ? p.current.overtime : ''}"><span class="hint">Usually 1.5 × regular</span></div>
+          <div class="field"><label for="pp-from">Starts on *</label><input class="input" id="pp-from" name="effective_from" type="date" min="${esc(p.open_from || '')}" value="${esc(p.open_from && p.open_from > p.today ? p.open_from : p.today)}">${p.locked_through ? `<span class="hint">Pay up to ${esc(fYmd(p.locked_through.last))} is approved and locked.</span>` : ''}</div>
+          <div class="field"><label for="pp-note">Reason</label><input class="input" id="pp-note" name="note" maxlength="200" placeholder="e.g. Yearly raise"></div>
+          <div class="field full"><button type="button" class="btn btn-primary" id="pp-save-rate">Save rate</button></div></div>
+        ${p.rates.length ? `<h4>Rate history</h4><ul class="list compact">${p.rates.map((r) => `<li class="list-item"><div class="grow"><b>${money(r.hourly)}/h</b> · overtime ${money(r.overtime)}/h <span class="faint">from ${esc(fYmd(r.effective_from))}${r.set_by ? ` · by ${esc(r.set_by)}` : ''}</span>${r.note ? `<div class="hint">${esc(r.note)}</div>` : ''}</div>
+          ${r.effective_from > p.today ? `<button type="button" class="btn btn-sm btn-ghost btn-icon" data-del-rate="${r.id}" aria-label="Cancel this planned rate">${icon('trash')}</button>` : ''}</li>`).join('')}</ul>` : ''}
+      </div><div>
+        <h4>Allowances, bonuses and deductions</h4>
+        ${p.items.length ? `<ul class="list compact">${p.items.map((i) => `<li class="list-item"><div class="grow"><b>${esc(i.label)}</b> ${i.type === 'earning' ? pill('on_duty', 'Earning') : pill('late', 'Deduction')}<div class="hint">${itemText(i)}</div></div>
+          <button type="button" class="btn btn-sm btn-ghost btn-icon" data-del-item="${i.id}" aria-label="Remove ${esc(i.label)}">${icon('trash')}</button></li>`).join('')}</ul>` : '<p class="muted">None.</p>'}
+        <div class="form-grid compact" id="pp-item"><div class="field"><label for="pp-type">Kind *</label><select class="select" id="pp-type" name="kind">${Object.entries(ITEM_KINDS).map(([t, list]) => `<optgroup label="${t === 'earning' ? 'Adds to pay' : 'Takes from pay'}">${list.map(([k, l]) => `<option value="${t}:${k}">${l}</option>`).join('')}</optgroup>`).join('')}</select></div>
+          <div class="field"><label for="pp-label">Name *</label><input class="input" id="pp-label" name="label" maxlength="80" placeholder="e.g. Meal allowance"></div>
+          <div class="field"><label for="pp-amount">Amount ($)</label><input class="input" id="pp-amount" name="amount" type="number" min="0" step="0.01" inputmode="decimal"></div>
+          <div class="field" id="pp-pct-f"><label for="pp-pct">or % of gross</label><input class="input" id="pp-pct" name="percent" type="number" min="0" max="100" step="0.01" inputmode="decimal"></div>
+          <div class="field full"><label for="pp-pf">From pay period *</label><select class="select" id="pp-pf" name="period_from">${p.periods.map((x) => `<option value="${esc(x.period)}" ${x.period === p.current_period ? 'selected' : ''}>${esc(x.label)}</option>`).join('')}</select></div>
+          <div class="field full"><label for="pp-pt">Until</label><select class="select" id="pp-pt" name="period_to"><option value="=">Only that pay period (once)</option><option value="">Every pay period, no end</option>
+            ${p.periods.map((x) => `<option value="${esc(x.period)}">Until ${esc(x.label)}</option>`).join('')}</select><span class="hint">Amounts are per pay period. ${esc(name.split(' ')[0])} is paid ${esc(p.frequency_text.toLowerCase())}.</span></div>
+          <div class="field full"><button type="button" class="btn" id="pp-save-item">${icon('plus')}<span>Add</span></button></div></div>
+        <p class="hint">Tax lines are amounts you set; ShiftDesk does not calculate official taxes.</p>
+        <h4>Bank account</h4><div id="pp-bank"></div>
+      </div></div>`,
+  });
+  const f = m.form; const err = $('[data-error]', f);
+  const show = (e) => { err.textContent = e.message; err.classList.remove('hidden'); };
+  const reopen = async () => { m.close(); await done(); await personPayModal(id, cfg, done); };
+  const kind = () => f.elements.kind.value.split(':');
+  const syncKind = () => { $('#pp-pct-f', f).classList.toggle('hidden', kind()[0] !== 'deduction'); };
+  f.elements.kind.addEventListener('change', syncKind); syncKind();
+  $('#pp-save-rate', f).addEventListener('click', async () => {
+    try { await api('POST', `/api/payroll/people/${id}/rates`, { hourly: f.elements.hourly.value, overtime: f.elements.overtime.value, effective_from: f.elements.effective_from.value, note: val(f, 'note') }); toast(`Rate saved. ${firstName(name)} is told.`); await reopen(); } catch (e) { show(e); }
+  });
+  $('#pp-save-item', f).addEventListener('click', async () => {
+    const [type, category] = kind();
+    try { await api('POST', `/api/payroll/people/${id}/items`, { type, category, label: val(f, 'label'), amount: f.elements.amount.value, percent: type === 'deduction' ? f.elements.percent.value : undefined, period_from: f.elements.period_from.value, period_to: f.elements.period_to.value === '=' ? f.elements.period_from.value : f.elements.period_to.value || null }); toast('Added'); await reopen(); } catch (e) { show(e); }
+  });
+  $$('[data-del-rate]', f).forEach((b) => b.addEventListener('click', async () => { try { await api('DELETE', `/api/payroll/rates/${b.dataset.delRate}`); toast('Planned rate cancelled'); await reopen(); } catch (e) { show(e); } }));
+  $$('[data-del-item]', f).forEach((b) => b.addEventListener('click', async () => { try { await api('DELETE', `/api/payroll/items/${b.dataset.delItem}`); toast('Removed'); await reopen(); } catch (e) { show(e); } }));
+  bankAccountBox($('#pp-bank', f), { account: p.account, cfg, base: `/api/payroll/payees/${id}`, who: firstName(name), onChange: reopen });
+}
+/** The bank account part: status, and the way to add or change it (a form for the demo provider, Stripe's pages for Stripe). */
+function bankAccountBox(box, { account: a, cfg, base, who = null, onChange }) {
+  const self = !who;
+  box.innerHTML = `${a ? `<div class="kv-grid"><div><span>Status</span>${accountPill(a)}</div>${a.account_last4 ? `<div><span>Account</span><b>••${esc(a.account_last4)}</b></div>` : ''}${a.holder_name ? `<div><span>Holder</span><b>${esc(a.holder_name)}</b></div>` : ''}${a.bank_code ? `<div><span>Bank code</span><b>${esc(a.bank_code)}</b></div>` : ''}</div>
+      ${a.status_note ? `<p class="hint">${esc(a.status_note)}</p>` : ''}${a.provider_changed ? '<p class="hint text-warn">Saved with another payment provider: enter it again.</p>' : ''}` : `<p class="muted">${self ? 'No bank account yet. Add one so your pay can be sent.' : `${esc(who)} has no bank account yet.`}</p>`}
+    <div class="row wrap">${cfg.onboarding === 'hosted' ? `<button type="button" class="btn btn-primary" data-bank="connect">${a?.status === 'verified' ? (self ? 'Change bank account on Stripe' : '') : 'Set up with Stripe'}</button>`
+      : `<button type="button" class="btn ${a ? '' : 'btn-primary'}" data-bank="form">${a ? 'Change bank account' : 'Add bank account'}</button>`}
+      ${a && a.status !== 'verified' ? '<button type="button" class="btn" data-bank="verify">Check again</button>' : ''}</div>`;
+  $$('[data-bank="connect"]', box).forEach((b) => { if (!b.textContent) b.remove(); });
+  $('[data-bank="verify"]', box)?.addEventListener('click', async () => { try { const x = await api('POST', `${base}/bank-account/verify`); toast(x.status === 'verified' ? 'The account is ready' : x.status_note || 'Still being checked', x.status === 'failed' ? 'error' : 'ok'); await onChange(); } catch (e) { toast(e.message, 'error'); } });
+  $('[data-bank="connect"]', box)?.addEventListener('click', () => passwordModal({ title: 'Bank account on Stripe', submit: 'Continue to Stripe',
+    sub: `${self ? 'You' : esc(who)} enter${self ? '' : 's'} the bank details on Stripe's secure pages. ShiftDesk never sees the account number.`,
+    onSubmit: async (body) => { const x = await api('POST', `${base}/bank-account/connect`, body); window.open(x.url, '_blank', 'noopener'); toast('Stripe opened in a new tab. Come back here when you are done and select "Check again".'); await onChange(); } }));
+  $('[data-bank="form"]', box)?.addEventListener('click', () => passwordModal({ title: self ? 'Your bank account' : `Bank account for ${who}`, submit: 'Save account',
+    sub: `${self ? 'Your pay' : 'Pay'} goes to this account. Only the last 4 digits are kept in ShiftDesk.${self ? '' : ` ${esc(who)} is told about the change.`}`,
+    extra: `<div class="form-grid"><div class="field full"><label for="ba-holder">Account holder name *</label><input class="input" id="ba-holder" name="holder_name" maxlength="80" autocomplete="off" value="${esc(a?.holder_name || '')}"></div>
+      <div class="field"><label for="ba-code">Routing number *</label><input class="input" id="ba-code" name="bank_code" maxlength="11" inputmode="numeric" autocomplete="off" placeholder="9 digits"></div>
+      <div class="field"><label for="ba-num">Account number *</label><input class="input" id="ba-num" name="account_number" maxlength="35" inputmode="numeric" autocomplete="off"></div></div>`,
+    onSubmit: async (body, f) => {
+      const x = await api('PUT', base.startsWith('/api/me') ? '/api/me/bank-account' : `${base}/bank-account`, { ...body, holder_name: val(f, 'holder_name'), bank_code: val(f, 'bank_code'), account_number: val(f, 'account_number') });
+      toast(x.status === 'verified' ? 'Bank account saved and checked' : x.status === 'failed' ? `Saved, but the bank check failed: ${x.status_note}` : 'Bank account saved', x.status === 'failed' ? 'error' : 'ok'); await onChange();
+    } }));
+}
+
+async function payrollPaymentsTab(box, pid) {
+  const draw = async () => {
+    const d = await api('GET', `/api/payouts${qs({ property_id: pid })}`);
+    const list = d.payouts;
+    box.innerHTML = `${testModeNote(d.config)}
+      <div class="tiles">${tile('Paid', money(d.totals.paid), 'All time', null, 'check')}${tile('On the way', money(d.totals.on_the_way), 'Sent, not arrived yet', null, 'timer')}
+        ${tile('Waiting', money(d.totals.waiting), 'Need authorization', null, 'lock')}${tile('Problems', d.totals.problems, d.totals.problems ? 'Failed or returned' : 'None', d.totals.problems ? 'critical' : null, d.totals.problems ? null : 'check')}</div>
+      <div class="card card-gap"><div class="card-head"><div class="grow"><h3>Payments</h3><div class="sub">Salaries are paid from approved payroll. Use "One-off payment" for an extra payment outside payroll.</div></div>
+        <button class="btn" id="po-new">${icon('plus')}<span>One-off payment</span></button></div>
+      <div class="table-wrap">${list.length ? `<table class="table"><thead><tr><th>Reference</th><th>Person</th><th>For</th><th class="right">Amount</th><th>Status</th><th></th></tr></thead><tbody>
+      ${list.map((p) => `<tr><td><b>${esc(p.reference)}</b><div class="hint">${esc(timeAgo(p.created_at))}</div></td><td>${esc(p.staff_name)}<div class="hint">${p.payee_role === 'manager' ? 'Manager' : esc(p.position || 'Employee')} · ••${esc(p.account_last4)}</div></td>
+        <td>${esc(monthText(p.period))}<div class="hint">${p.purpose === 'salary' ? 'Salary' : 'Extra payment'}${p.note ? ` · ${esc(p.note)}` : ''}</div></td><td class="right"><b>${money(p.amount)}</b></td>
+        <td>${payoutPill(p.status)}${p.utr ? `<div class="hint">Bank ref ${esc(p.utr)}</div>` : ''}${p.failure_reason ? `<div class="hint text-bad">${esc(p.failure_reason)}</div>` : ''}${p.retried_as ? `<div class="hint">Sent again as ${esc(p.retried_as)}</div>` : ''}</td>
+        <td class="right"><div class="row row-end">${p.can_handle && p.status === 'awaiting_authorization' ? `<button class="btn btn-sm btn-primary" data-auth="${p.id}">Authorize</button><button class="btn btn-sm btn-ghost" data-cancel="${p.id}">Cancel</button>` : ''}
+          ${p.can_handle && ['failed', 'reversed'].includes(p.status) && !p.retried_as ? `<button class="btn btn-sm" data-retry="${p.id}">Send again</button>` : ''}
+          <button class="btn btn-sm btn-ghost btn-icon" data-log="${p.id}" aria-label="History of ${esc(p.reference)}">${icon('history')}</button></div></td></tr>`).join('')}</tbody></table>`
+        : emptyState('No payments yet', 'card', 'Approve a month of payroll to pay salaries.')}</div></div>`;
+    const find = (x) => list.find((p) => p.id === Number(x));
+    $('#po-new', box).addEventListener('click', () => oneOffPaymentModal(pid, draw));
+    $$('[data-auth]', box).forEach((b) => b.addEventListener('click', () => { const p = find(b.dataset.auth); passwordModal({ title: `Authorize ${p.reference}`, submit: `Pay ${money(p.amount)}`,
+      sub: `${money(p.amount)} to ${esc(p.staff_name)} (account ••${esc(p.account_last4)}) for ${esc(monthText(p.period))}.`, onSubmit: async (body) => { await api('POST', `/api/payouts/${p.id}/authorize`, body); toast('Payment sent'); await draw(); } }); }));
+    $$('[data-cancel]', box).forEach((b) => b.addEventListener('click', () => confirmModal('Cancel this payment?', 'It has not been sent. Nothing is paid.', 'Cancel payment', async () => { await api('POST', `/api/payouts/${b.dataset.cancel}/cancel`); toast('Cancelled'); await draw(); })));
+    $$('[data-retry]', box).forEach((b) => b.addEventListener('click', async () => { try { await api('POST', `/api/payouts/${b.dataset.retry}/retry`); toast('Prepared again: authorize it to send it'); await draw(); } catch (e) { toast(e.message, 'error'); } }));
+    $$('[data-log]', box).forEach((b) => b.addEventListener('click', () => payoutHistoryModal(Number(b.dataset.log))));
+    if (list.some((p) => p.status === 'processing')) refreshPayouts(draw);
+  };
+  await draw();
+}
+async function payoutHistoryModal(id) {
+  const p = await api('GET', `/api/payouts/${id}`);
+  openModal({ title: `${p.reference} · ${money(p.amount)}`, sub: `${esc(p.staff_name)} · ${esc(monthText(p.period))}`, submit: '', cancel: 'Close',
+    body: `<ul class="list compact">${p.events.map((e) => `<li class="list-item"><div class="grow"><b>${esc(PAYOUT_PILL[e.status]?.[1] || e.status)}</b> <span class="faint">${esc(fDateTime(e.at, homeTz()))}${e.by_name ? ` · ${esc(e.by_name)}` : ` · ${esc(e.source)}`}</span><div class="hint">${esc(e.detail)}</div></div></li>`).join('')}</ul>` });
+}
+async function oneOffPaymentModal(pid, done) {
+  const people = (await api('GET', `/api/payroll/payees${qs({ property_id: pid })}`)).filter((p) => p.account?.status === 'verified');
+  if (!people.length) { toast('Nobody has a checked bank account yet. Add one under People & rates.', 'error'); return; }
+  openModal({ title: 'One-off payment', sub: 'An extra payment outside the monthly payroll. It waits for your authorization before it is sent.', submit: 'Prepare payment',
+    body: `<div class="form-grid"><div class="field full"><label for="oo-who">Person *</label><select class="select" id="oo-who" name="staff_id">${people.map((p) => `<option value="${p.id}">${esc(p.name)} (••${esc(p.account.account_last4)})</option>`).join('')}</select></div>
+      <div class="field"><label for="oo-amt">Amount ($) *</label><input class="input" id="oo-amt" name="amount" type="number" min="1" max="50000" step="0.01" inputmode="decimal" required></div>
+      <div class="field"><label for="oo-m">For month *</label><input class="input" id="oo-m" name="period" type="month" max="${esc(monthOf())}" value="${esc(monthOf())}"></div>
+      <div class="field full"><label for="oo-note">What is it for? *</label><input class="input" id="oo-note" name="note" maxlength="200" required placeholder="e.g. Holiday bonus"></div></div>`,
+    onSubmit: async (f, close) => { await api('POST', '/api/payouts', { staff_id: Number(f.elements.staff_id.value), amount: f.elements.amount.value, period: f.elements.period.value, purpose: 'adjustment', note: val(f, 'note') }); close(); toast('Prepared: select Authorize to send it'); await done(); } });
+}
+
+async function payrollRulesTab(box, pid) {
+  const d = await api('GET', `/api/payroll/settings${qs({ property_id: pid })}`);
+  const r = d.rules;
+  const payday = (name, v, disabled) => `<select class="select" name="${name}" ${disabled ? 'disabled' : ''}>${Array.from({ length: 28 }, (_, i) => `<option value="${i + 1}" ${v === i + 1 ? 'selected' : ''}>${i + 1}${['st', 'nd', 'rd'][((i + 1) % 10) - 1] && ![11, 12, 13].includes(i + 1) ? ['st', 'nd', 'rd'][((i + 1) % 10) - 1] : 'th'} of the next month</option>`).join('')}<option value="0" ${v === 0 ? 'selected' : ''}>Last day of the next month</option></select>`;
+  const stateName = (c) => d.states.find((x) => x.code === c)?.name || c;
+  const lag = (name, v, disabled) => `<select class="select" name="${name}" ${disabled ? 'disabled' : ''}>${Array.from({ length: 20 }, (_, i) => `<option value="${i + 1}" ${v === i + 1 ? 'selected' : ''}>${i + 1} day${i ? 's' : ''} after the period ends</option>`).join('')}</select>`;
+  const freq = (name, v, disabled) => `<select class="select" name="${name}" ${disabled ? 'disabled' : ''}>${d.frequencies.map((x) => `<option value="${x.key}" ${v === x.key ? 'selected' : ''}>${esc(x.label)}</option>`).join('')}</select>`;
+  const group = (g, label, disabled) => { const sc = d.schedule[g]; return `<div class="field"><label>${label} are paid</label>${freq(`${g}_frequency`, r[`${g}_frequency`], disabled)}</div>
+      <div class="field" data-when="${g}:monthly"><label>Pay day</label>${payday(`${g}_payday`, r[`${g}_payday`], disabled)}</div>
+      <div class="field" data-when="${g}:other"><label>Pay day</label>${lag(`${g}_pay_lag_days`, r[`${g}_pay_lag_days`], disabled)}</div>
+      <div class="field full" data-warn="${g}"></div>
+      <p class="hint full">${disabled ? 'Set by the owner. ' : ''}Current pay period: ${esc(sc.current_label)} (paid ${esc(fYmd(sc.current_pay_date))}). Weekends and US bank holidays move the pay day to the working day before.</p>`; };
+  const checks = (name, all, on) => `<div class="pick-list">${all.map((x) => `<label class="check"><input type="checkbox" name="${name}" value="${esc(x)}" ${on.includes(x) ? 'checked' : ''}> ${esc(x)}</label>`).join('')}</div>`;
+  box.innerHTML = `<form class="card" id="rules-form" novalidate><div class="card-head"><div class="grow"><h3>Pay rules for ${esc(propById(pid)?.name || S.me.property_name)}</h3><div class="sub">Used for every calculation from now on. Approved pay periods keep the rules they were calculated with.${d.updated_at ? ` Last changed by ${esc(d.updated_by)} ${esc(timeAgo(d.updated_at))}.` : ''}</div></div></div>
+    <div class="form-grid">
+      <div class="field full"><h4>Pay schedule</h4><p class="hint">How often people must be paid depends on the state: many states require pay at least twice a month, and some weekly. Monthly pay is not allowed for hourly staff in those states.</p></div>
+      <div class="field"><label for="ru-state">State</label><select class="select" id="ru-state" name="state"><option value="">Not set</option>${d.states.map((x) => `<option value="${x.code}" ${r.state === x.code ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
+        <span class="hint">${d.detected_state ? `From the hotel address: ${esc(stateName(d.detected_state))}.` : 'Add the state to the hotel address, or choose it here.'}</span></div>
+      <div class="field" data-when="any:biweekly"><label for="ru-anchor">A two-week period starts on</label><input class="input" type="date" id="ru-anchor" name="biweekly_anchor" value="${esc(r.biweekly_anchor)}"><span class="hint">Any day in the past; moved to the start of its workweek.</span></div>
+      ${group('employee', 'Employees', false)}
+      ${group('manager', 'Managers', !d.can_edit_manager_payday)}
+      <p class="hint full">State rules: ${esc(d.source)}. Paying more often is always allowed. Check current state law, especially for exemptions and state approvals.</p>
+      <div class="field full"><h4>Hours, breaks and leave</h4></div>
+      <div class="field full"><span class="label">Paid break types</span>${checks('paid_breaks', d.break_types, r.paid_breaks)}<span class="hint">Other breaks are taken off the paid hours.</span></div>
+      <div class="field"><label for="ru-short">Breaks up to this many minutes are always paid</label><input class="input" id="ru-short" name="short_break_paid_minutes" type="number" min="0" max="60" value="${r.short_break_paid_minutes}"><span class="hint">US federal rule: rest breaks of 5 to 20 minutes are paid. 0 = off.</span></div>
+      <div class="field"><label for="ru-week">Overtime after (hours per week)</label><input class="input" id="ru-week" name="overtime_weekly_hours" type="number" min="1" max="80" value="${r.overtime_weekly_hours}"><span class="hint">40 under the US federal rule.</span></div>
+      <div class="field"><label for="ru-day">Overtime after (hours per day)</label><input class="input" id="ru-day" name="overtime_daily_hours" type="number" min="0" max="24" value="${r.overtime_daily_hours}"><span class="hint">0 = no daily limit. Some states (e.g. California) use 8.</span></div>
+      <div class="field"><label for="ru-ws">The workweek starts on</label><select class="select" id="ru-ws" name="week_starts">${DAYS_LONG.map((n, i) => `<option value="${i}" ${r.week_starts === i ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+      <div class="field full"><span class="label">Paid leave types</span>${checks('paid_leave_types', d.leave_types, r.paid_leave_types)}<span class="hint">Approved leave of these types is paid at the regular rate. Unpaid leave is never paid.</span></div>
+      <div class="field"><label for="ru-lh">Paid leave hours per day</label><input class="input" id="ru-lh" name="leave_hours_per_day" type="number" min="0" max="24" value="${r.leave_hours_per_day}"></div>
+    </div>${d.can_edit ? '<div class="error-box hidden" data-error role="alert"></div><div class="row row-end"><button class="btn btn-primary" type="submit">Save pay rules</button></div>' : ''}</form>`;
+  const f = $('#rules-form', box);
+  const RANK = { weekly: 52, biweekly: 26, semimonthly: 24, monthly: 12 }; const FTEXT = Object.fromEntries(d.frequencies.map((x) => [x.key, x.label]));
+  const sync = () => {
+    const st = d.states.find((x) => x.code === f.elements.state.value);
+    const fr = { employee: f.elements.employee_frequency.value, manager: f.elements.manager_frequency.value };
+    for (const g of ['employee', 'manager']) {
+      $$(`[data-when="${g}:monthly"]`, f).forEach((x) => x.classList.toggle('hidden', fr[g] !== 'monthly'));
+      $$(`[data-when="${g}:other"]`, f).forEach((x) => x.classList.toggle('hidden', fr[g] === 'monthly'));
+      const need = st ? (g === 'manager' ? st.managers : st.employees) : null;
+      $(`[data-warn="${g}"]`, f).innerHTML = need && RANK[fr[g]] < RANK[need] ? scheduleWarning({ state_name: st.name, required_text: FTEXT[need], note: st.note, source: d.source }, g === 'manager' ? 'managers' : 'employees') : '';
+      $(`[data-warn="${g}"]`, f).classList.toggle('hidden', !(need && RANK[fr[g]] < RANK[need]));
+    }
+    $$('[data-when="any:biweekly"]', f).forEach((x) => x.classList.toggle('hidden', !Object.values(fr).includes('biweekly')));
+  };
+  f.addEventListener('change', sync); sync();
+  if (!d.can_edit) { $$('input, select', f).forEach((x) => { x.disabled = true; }); return; }
+  f.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const num = (n) => Number(f.elements[n].value);
+    const body = { property_id: pid, state: f.elements.state.value, employee_frequency: f.elements.employee_frequency.value, employee_pay_lag_days: num('employee_pay_lag_days'),
+      biweekly_anchor: f.elements.biweekly_anchor.value || r.biweekly_anchor, employee_payday: num('employee_payday'), short_break_paid_minutes: num('short_break_paid_minutes'), overtime_weekly_hours: num('overtime_weekly_hours'),
+      overtime_daily_hours: num('overtime_daily_hours'), week_starts: num('week_starts'), leave_hours_per_day: num('leave_hours_per_day'),
+      paid_breaks: $$('input[name=paid_breaks]:checked', f).map((c) => c.value), paid_leave_types: $$('input[name=paid_leave_types]:checked', f).map((c) => c.value) };
+    if (d.can_edit_manager_payday) Object.assign(body, { manager_payday: num('manager_payday'), manager_frequency: f.elements.manager_frequency.value, manager_pay_lag_days: num('manager_pay_lag_days') });
+    const err = $('[data-error]', f); err.classList.add('hidden');
+    try { const x = await api('PUT', '/api/payroll/settings', body); toast(x.problems?.length ? 'Pay rules saved, but the pay schedule is below the state rule' : 'Pay rules saved', x.problems?.length ? 'error' : 'ok'); await payrollRulesTab(box, pid); } catch (x) { err.textContent = x.message; err.classList.remove('hidden'); }
+  });
+}
+
+// ---------------------------------------------------------------- my pay (employee and manager)
+async function viewMyPay(el) {
+  const draw = async () => {
+    const [d, pay] = await Promise.all([api('GET', '/api/me/payroll'), api('GET', '/api/me/pay')]);
+    const m = d.month; const who = d.handled_by === 'owner' ? 'the owner' : 'your manager';
+    const waiting = d.statements.filter((s) => s.can_respond);
+    const stText = (s) => (s.payout_status ? payoutPill(s.payout_status) : s.run_status === 'approved' ? pill('on_break', `Approved · paid ${fYmd(s.payout_date)}`) : s.open_disputes ? pill('late', 'Dispute open') : slipPill(s.status));
+    el.innerHTML = `${pageHead({ title: isManager() ? 'My pay' : 'My salary & payslips', sub: `Your pay at ${esc(d.property_name)}, in US dollars, paid ${esc(d.frequency_text.toLowerCase())}. Your rates are set by ${who}; you cannot change them.` })}
+      ${waiting.length ? `<div class="note-box">${icon('alert')}<div><b>Please check your ${waiting.map((s) => esc(monthText(s.period))).join(', ')} pay</b><div class="hint">Confirm it, or raise a dispute if something is wrong.</div></div><button class="btn btn-primary" data-open="${waiting[0].id}">Check now</button></div>` : ''}
+      <div class="tiles">${tile('Regular rate', d.current ? `${money(d.current.hourly)}/h` : 'Not set', d.current ? `Since ${fYmd(d.current.effective_from)}` : `Ask ${who}`, d.current ? null : 'warning', 'dollar')}
+        ${tile('Overtime rate', d.current ? `${money(d.current.overtime)}/h` : '—', 'For overtime hours', null, 'timer')}
+        ${tile('This pay period so far', money(m.gross), `${esc(m.period_label)} · ${hrsOf(m.totals.payable_minutes)} paid · ${hrsOf(m.totals.overtime_minutes)} overtime`, null, 'chart')}
+        ${tile('Estimated for the period', money(m.projected_gross), `${m.remaining_scheduled_minutes ? `If you work your ${hrsOf(m.remaining_scheduled_minutes)} of shifts left` : 'Gross, before deductions'} · paid ${esc(fYmd(d.pay_date))}`, null, 'calendar')}</div>
+      ${d.upcoming.length ? `<div class="note-box ok">${icon('dollar')}<div><b>New rate from ${esc(fYmd(d.upcoming[0].effective_from))}: ${money(d.upcoming[0].hourly)}/h, overtime ${money(d.upcoming[0].overtime)}/h</b></div></div>` : ''}
+      ${m.warnings.length ? `<div class="note-box">${icon('alert')}<div><b>Things that affect this pay period</b><ul class="hint">${m.warnings.map((w) => `<li>${w.date ? `${esc(fYmd(w.date))}: ` : ''}${esc(w.text)}</li>`).join('')}</ul></div></div>` : ''}
+      <div class="card card-gap"><div class="card-head"><div class="grow"><h3>Pay statements & salary slips</h3><div class="sub">One for each pay period, after ${who} calculates it. Download approved slips as PDF.</div></div></div>
+        <div class="table-wrap">${d.statements.length ? `<table class="table"><thead><tr><th>Pay period</th><th class="right">Gross</th><th class="right">Deductions</th><th class="right">Net</th><th>Status</th><th></th></tr></thead><tbody>
+        ${d.statements.map((s) => `<tr><td><button class="link-btn" data-open="${s.id}"><b>${esc(monthText(s.period))}</b></button><div class="hint">${esc(s.number)}</div></td><td class="right">${money(s.gross)}</td><td class="right">${money(s.deductions)}</td>
+          <td class="right"><b>${money(s.net)}</b></td><td>${stText(s)}</td><td class="right"><div class="row row-end">${s.can_respond ? `<button class="btn btn-sm btn-primary" data-open="${s.id}">Check</button>` : `<button class="btn btn-sm" data-open="${s.id}">View</button>`}
+          <a class="btn btn-sm btn-ghost btn-icon" href="/api/payslips/${s.id}/pdf" aria-label="Download the ${esc(monthText(s.period))} salary slip" title="Salary slip (PDF)">${icon('download')}</a></div></td></tr>`).join('')}</tbody></table>`
+        : emptyState('No statements yet', 'note', `Your first statement appears after ${who} calculates a pay period.`)}</div></div>
+      <div class="grid-2 even card-gap"><div class="card"><div class="card-head"><div class="grow"><h3>Bank account</h3><div class="sub">Where your pay goes</div></div></div><div id="mp-bank"></div>${testModeNote(pay.config)}</div>
+        <div class="card"><div class="card-head"><div class="grow"><h3>Payments</h3><div class="sub">Money sent to you</div></div></div>
+        ${pay.payouts.length ? `<ul class="list compact">${pay.payouts.map((p) => `<li class="list-item"><div class="grow"><b>${money(p.amount)}</b> · ${esc(monthText(p.period))} <span class="faint">${esc(p.reference)}</span>
+          <div class="hint">${p.completed_at ? esc(fDateTime(p.completed_at, homeTz())) : esc(timeAgo(p.created_at))} · ••${esc(p.account_last4)}${p.utr ? ` · bank ref ${esc(p.utr)}` : ''}${p.failure_reason ? ` · ${esc(p.failure_reason)}` : ''}</div></div>${payoutPill(p.status)}</li>`).join('')}</ul>`
+        : emptyState('No payments yet', 'card')}</div></div>
+      ${d.history.length > 1 ? `<div class="card card-gap"><div class="card-head"><div class="grow"><h3>Rate history</h3></div></div><ul class="list compact">${d.history.map((r) => `<li class="list-item"><div class="grow"><b>${money(r.hourly)}/h</b> · overtime ${money(r.overtime)}/h</div><span class="faint">from ${esc(fYmd(r.effective_from))}</span></li>`).join('')}</ul></div>` : ''}`;
+    bankAccountBox($('#mp-bank', el), { account: pay.account, cfg: pay.config, base: '/api/me', onChange: draw });
+    $$('[data-open]', el).forEach((b) => b.addEventListener('click', () => slipModal(Number(b.dataset.open), { onAnswer: draw })));
+    if (pay.payouts.some((p) => p.status === 'processing')) refreshPayouts(draw);
+  };
+  await draw();
+}
+
+// ---------------------------------------------------------------- super admin: every hotel, view only
+async function viewPayrollOverview(el) {
+  let month = prevMonth(monthOf());
+  const draw = async () => {
+    const d = await api('GET', `/api/payroll/overview${qs({ period: month })}`);
+    const t = d.totals; const p = d.payouts;
+    const runCell = (list) => (list.length ? list.map((r) => `<div class="run-line"><a href="#/payroll/${r.id}">${esc(r.period_label)}</a> ${runPill(r)}<div class="hint">${r.people} people · ${money(r.net)} net${r.open_disputes ? ` · ${r.open_disputes} disputed` : ''}</div></div>`).join('') : '<span class="faint">Not started</span>');
+    const sum = (list, k) => list.reduce((x, r) => x + r[k], 0);
+    el.innerHTML = `${pageHead({ title: 'Payroll', sub: 'Every hotel\'s payroll, payments and disputes. View only: owners and managers run payroll.' })}
+      ${testModeNote(d.config)}
+      <div class="row wrap range-row"><label class="label" for="po-month">Month</label><input class="input pay-month" type="month" id="po-month" value="${esc(month)}" max="${esc(monthOf())}"><span class="grow"></span>${exportButtons('po-exp')}</div>
+      <div class="tiles">${tile('Gross payroll', money(t.gross), `${t.people} people`, null, 'dollar')}${tile('Net payroll', money(t.net), `${t.approved} of ${t.runs} payrolls approved`, null, 'card')}
+        ${tile('Paid', money(p.processed?.amount || 0), `${p.processing?.count || 0} on the way`, null, 'check')}${tile('Open disputes', t.open_disputes, 'All months', t.open_disputes ? 'warning' : null, t.open_disputes ? null : 'check')}</div>
+      <div class="card card-gap"><div class="card-head"><div class="grow"><h3>Hotels</h3><div class="sub">${esc(monthText(month))}</div></div></div><div class="table-wrap"><table class="table"><thead><tr><th>Hotel</th><th>Owner</th><th>Employees</th><th>Managers</th></tr></thead><tbody>
+        ${d.hotels.map((h) => `<tr><td><b>${esc(h.name)}</b><div class="hint">${esc(h.city || '')}${h.active ? '' : ' · inactive'}</div>
+          <div class="hint">Employees ${esc(h.schedule.employee.toLowerCase())} · managers ${esc(h.schedule.manager.toLowerCase())}${h.state ? '' : ' · state not set'}</div>
+          ${h.schedule_problems.length ? pill('late', 'Pay schedule below state rule') : ''}</td><td>${esc(h.owner_name || '-')}</td><td>${runCell(h.employee)}</td><td>${runCell(h.manager)}</td></tr>`).join('')}</tbody></table></div></div>
+      <div class="grid-2 even card-gap"><div class="card"><div class="card-head"><div class="grow"><h3>Disputes</h3></div></div>${d.disputes.length ? `<ul class="list compact">${d.disputes.slice(0, 15).map((x) => `<li class="list-item"><div class="grow"><b>${esc(x.name)}</b> <span class="faint">${esc(x.property_name)} · ${esc(monthText(x.period))}</span><div class="hint">“${esc(x.message)}”</div></div>${x.status === 'open' ? pill('late', 'Open') : pill('on_duty', 'Answered')}</li>`).join('')}</ul>` : emptyState('No disputes', 'check')}</div>
+        <div class="card"><div class="card-head"><div class="grow"><h3>Failed payments</h3></div></div>${d.failed.length ? `<ul class="list compact">${d.failed.map((x) => `<li class="list-item"><div class="grow"><b>${esc(x.name)}</b> · ${money(x.amount)} <span class="faint">${esc(x.property_name)} · ${esc(x.reference)}</span><div class="hint">${esc(x.failure_reason || '')}</div></div>${payoutPill(x.status)}</li>`).join('')}</ul>` : emptyState('No failed payments', 'check')}</div></div>
+      <div class="card card-gap"><div class="card-head"><div class="grow"><h3>Recent rate changes</h3><div class="sub">Who changed whose hourly rate</div></div></div><div class="table-wrap">${d.rate_changes.length ? `<table class="table"><thead><tr><th>Person</th><th>Hotel</th><th class="right">Regular</th><th class="right">Overtime</th><th>From</th><th>Set by</th></tr></thead><tbody>
+        ${d.rate_changes.map((r) => `<tr><td>${esc(r.name)}</td><td>${esc(r.property_name)}</td><td class="right">${money(r.hourly)}</td><td class="right">${money(r.overtime)}</td><td>${esc(fYmd(r.effective_from))}</td><td>${esc(r.set_by || '-')} <span class="faint">${esc(ROLE_LABEL[r.set_by_role] || '')} · ${esc(timeAgo(r.set_at))}</span></td></tr>`).join('')}</tbody></table>` : emptyState('No rates set yet', 'dollar')}</div></div>`;
+    $('#po-month', el).addEventListener('change', (e) => { if (e.target.value) { month = e.target.value; draw(); } });
+    bindExport('po-exp', () => ({ name: `payroll-${month}`, title: `Payroll ${monthText(month)}`, sub: 'All hotels',
+      headers: ['Hotel', 'Owner', 'Employees pay periods', 'Employees people', 'Employees net', 'Managers pay periods', 'Managers people', 'Managers net'],
+      rows: d.hotels.map((h) => [h.name, h.owner_name || '', h.employee.map((r) => `${r.period_label} (${r.status})`).join('; ') || 'not started', sum(h.employee, 'people'), sum(h.employee, 'net').toFixed(2),
+        h.manager.map((r) => `${r.period_label} (${r.status})`).join('; ') || 'not started', sum(h.manager, 'people'), sum(h.manager, 'net').toFixed(2)]) }));
+  };
+  await draw();
+}
