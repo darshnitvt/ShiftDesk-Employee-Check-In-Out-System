@@ -1,6 +1,6 @@
 # ShiftDesk: how the system works
 
-ShiftDesk records staff attendance for hotels and motels. Four kinds of people sign in, each with their own panel.
+ShiftDesk records staff attendance for hotels and motels and turns it into payroll. Four kinds of people sign in, each with their own panel.
 Employees check themselves in and out on their own dashboard. Managers follow attendance, assign tasks and set shifts and departments, but can't check anyone else in or out.
 
 This document shows the system as simple flowcharts: who uses it, what each module does, and how the main tasks
@@ -13,12 +13,12 @@ flow from start to finish. The diagrams display on GitHub. To see them locally, 
 
 | User | Signs in? | In one sentence |
 |---|---|---|
-| **Super Admin** | Yes | Runs the ShiftDesk platform: creates owners, bills them, keeps the system healthy. Never sees hotel staff or attendance. |
-| **Owner** | Yes | Owns one or more hotels: follows their managers, sets the attendance rules, approves corrections to a manager's own times. |
-| **Hotel Manager** | Yes | Runs one hotel day to day: follows attendance, assigns tasks, sets shifts and departments, decides leave, keeps staff records. |
-| **Employee** | Yes, once their manager creates a sign-in | Works the shifts: checks in and out, takes breaks, completes tasks, follows their hours, applies for leave, uploads documents. |
+| **Super Admin** | Yes | Runs the ShiftDesk platform: creates owners, bills them, keeps the system healthy. Never sees staff records or attendance; payroll is view only. |
+| **Owner** | Yes | Owns one or more hotels: follows their managers, sets the attendance rules, approves corrections to a manager's own times, runs the managers' payroll. |
+| **Hotel Manager** | Yes | Runs one hotel day to day: follows attendance, assigns tasks, sets shifts and departments, decides leave, keeps staff records, runs the employees' payroll. |
+| **Employee** | Yes, once their manager creates a sign-in | Works the shifts: checks in and out, takes breaks, completes tasks, follows their hours, applies for leave, uploads documents, checks their pay. |
 
-Each level only sees the level directly below it:
+Each level only sees the level directly below it (payroll is the exception: the owner and, view only, the Super Admin can see it too):
 
 ```mermaid
 flowchart TD
@@ -41,11 +41,13 @@ flowchart LR
     end
     People -->|web browser| UI["ShiftDesk web app<br/>screens for each role"]
     UI -->|secure API calls| SV["ShiftDesk server<br/>checks role and hotel on every request"]
-    SV --> DB[("Database<br/>hotels, people, attendance,<br/>leave, billing, audit log")]
+    SV --> DB[("Database<br/>hotels, people, attendance,<br/>leave, payroll, billing, audit log")]
     SV --> DOC[("Employee documents<br/>encrypted, private storage")]
-    SV --> BK[("Daily backups<br/>newest 14 kept")]
+    SV --> BK[("Automatic backups<br/>one a day kept for 30 days")]
     SV --> AL["Live alerts<br/>breaks, no-shows,<br/>missed check-outs, overtime"]
     AL --> UI
+    SV --> PP["Payment provider<br/>simulated for now"]
+    PP -->|payment status| SV
 ```
 
 ---
@@ -93,6 +95,7 @@ flowchart TB
         SA7[Roles and permissions, read-only]
         SA8[Platform settings and security policies]
         SA9[System health and backups]
+        SA10[Payroll of every hotel, view only]
     end
     subgraph OWP["Owner panel"]
         direction TB
@@ -105,6 +108,7 @@ flowchart TB
         OW7[Announcements to managers]
         OW8[Audit log of their managers]
         OW9[Settings: attendance rules, breaks, permissions]
+        OW10[Payroll: managers' pay, rates, pay rules]
     end
     subgraph MGP["Hotel Manager panel"]
         direction TB
@@ -120,6 +124,8 @@ flowchart TB
         MG9[Reports]
         MG10[My attendance and my audit log]
         MG11[Announcements and hotel settings, read-only]
+        MG13[Payroll: employees' rates, review, authorize]
+        MG14[My pay]
     end
     subgraph EMP["Employee panel"]
         direction TB
@@ -130,6 +136,7 @@ flowchart TB
         EM4[My leave: apply and follow]
         EM5[My documents]
         EM6[Notifications]
+        EM8[My salary and payslips]
     end
     ALL["Every role: My Profile, password,<br/>2-step verification, signed-in devices,<br/>notification bell, theme follows the device"]
     SAP --- ALL
@@ -235,7 +242,37 @@ flowchart TD
 
 ---
 
-## 8. Owners, hotels and billing (Super Admin)
+## 8. Payroll
+
+The hotel manager runs the employees' payroll and the owner runs the managers'. **Payments are simulated and taxes are estimates** until a payroll provider is connected.
+
+```mermaid
+flowchart TD
+    A([Pay period ends]) --> B["Calculated from attendance:<br/>hours, overtime, breaks, leave,<br/>allowances and deductions"]
+    B --> C["Taxes worked out:<br/>federal, Social Security, Medicare,<br/>state, New York City"]
+    C --> D{Everyone has<br/>an hourly rate?}
+    D -->|No| D1[Manager sets the rate] --> B
+    D -->|Yes| E[Each person is asked<br/>to check their pay]
+    E --> F[Payroll Review Request,<br/>with a question or file if needed]
+    F --> G{Manager reviews<br/>each statement}
+    G -->|Return for correction| H[Fix attendance, rate or item,<br/>then recalculate]
+    H -->|figures changed| E
+    G -->|Approve| I{All approved and<br/>no open question?}
+    I -->|No| G
+    I -->|Yes| J["Authorize Payroll<br/>with the password"]
+    J --> K[Payroll locked, payments submitted<br/>for pay day]
+    K --> L{Payment arrived?}
+    L -->|Yes| M[Salary slip ready, person notified,<br/>references kept in the history]
+    L -->|Failed or returned| N[Payer checks the bank account<br/>and selects Pay the rest] --> K
+```
+
+- Review requests close the day before pay day, unless the payroll was ready too late for that.
+- Someone without a checked bank account is not paid with the others. Their payment is submitted once the account is ready.
+- How often people are paid is set per hotel. A schedule less frequent than the hotel's state allows shows a warning.
+
+---
+
+## 9. Owners, hotels and billing (Super Admin)
 
 ```mermaid
 flowchart TD
@@ -254,7 +291,7 @@ ShiftDesk keeps the billing records; it does not charge cards.
 
 ---
 
-## 9. Use cases by user
+## 10. Use cases by user
 
 ### Super Admin
 | Use case | Where |
@@ -268,6 +305,7 @@ ShiftDesk keeps the billing records; it does not charge cards.
 | Reset an owner's password or 2-step verification | Owners → owner page |
 | Set security policies: require 2-step, session length | Platform Settings |
 | Check system health, make and download backups | System Health & Backups |
+| See every hotel's payroll, open questions and failed payments, without changing them | Payroll |
 
 ### Owner
 | Use case | Where |
@@ -284,6 +322,8 @@ ShiftDesk keeps the billing records; it does not charge cards.
 | Set attendance rules, break allowances, paid breaks and manager permissions | Settings |
 | Send announcements to their managers | Notifications & Announcements |
 | Compare hotels: hours, punctuality, workforce | Reports & Analytics |
+| Set managers' rates, review and authorize their payroll | Payroll |
+| Choose how often managers are paid and their pay day | Payroll → Pay rules |
 
 ### Hotel Manager
 | Use case | Where |
@@ -304,6 +344,11 @@ ShiftDesk keeps the billing records; it does not charge cards.
 | Create an employee's sign-in, reset their password or 2-step, turn access off | Staff → the person |
 | Check an employee's documents | Staff → the person |
 | Keep their contact number up to date | My Profile |
+| Set hourly rates, allowances and deductions | Payroll → People & rates |
+| Check, correct, approve and authorize the employees' payroll | Payroll → Pay runs |
+| Follow payments and send failed ones again | Payroll → Payments, Pay runs |
+| Set the employees' pay schedule, overtime, paid breaks and leave | Payroll → Pay rules |
+| See their own pay | My pay |
 
 ### Employee
 | Use case | Where |
@@ -314,12 +359,14 @@ ShiftDesk keeps the billing records; it does not charge cards.
 | See their schedule | My shifts |
 | Apply for leave, see the decision, cancel an application | My leave |
 | Upload required documents | My documents |
+| Check their pay, send a review request or question, download salary slips | My salary & payslips |
+| Enter their bank account and Form W-4 tax details | My salary & payslips |
 | Read decisions and reminders | Notifications, bell |
 | Photo, contact details, emergency contact, password, 2-step | My Profile |
 
 ---
 
-## 10. Rules the system enforces
+## 11. Rules the system enforces
 
 | Rule | What happens |
 |---|---|
@@ -334,7 +381,12 @@ ShiftDesk keeps the billing records; it does not charge cards.
 | Each role sees only its own level | Super Admin: owners. Owner: their own hotels and managers. Manager: their own hotel. Employee: their own record. |
 | Employees can't change times | Only a manager can correct an entry, with a reason. The employee is told. |
 | The owner decides what employees may do | Self check-in, leave applications and attendance history can each be switched off under Settings. |
-| No pay or payroll | Pay rates are switched off for every role. Saved rates stay in the database, unseen. |
+| Pay is private | Only the person, their hotel's manager (employees only), the owner and the Super Admin (view only) can see it. |
+| Nobody runs their own payroll | The manager pays the employees; the owner pays the managers. |
+| No payment without a full review | Authorize Payroll needs every statement approved, no open question, and the payer's password. |
+| No rate, no bulk approval | People who worked without an hourly rate have to be reviewed one by one. |
+| An authorized payroll is locked | It can't be recalculated. Rates can't be changed for days it covers. |
+| Test payments only | Payments are simulated and taxes are estimates until a payroll provider is connected. |
 | Sign-in lock | 5 wrong passwords or codes lock that sign-in for 15 minutes. Wrong current passwords when changing a password are limited the same way. |
 | Temporary passwords | Must be changed before anything else works. |
 | Real dates only | Dates such as 31 February are refused. |

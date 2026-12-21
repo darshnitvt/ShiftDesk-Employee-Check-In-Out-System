@@ -1,15 +1,14 @@
 # ShiftDesk — Workforce Control for Hotels & Motels
 
-ShiftDesk tracks attendance across hotels and motels. It has four roles. Each role has its own panel, and each level
+ShiftDesk tracks attendance across hotels and motels and turns it into payroll. It has four roles. Each role has its own panel, and each level
 only sees the level directly below it:
 
 | Role | Scope |
 |---|---|
-| **Super Admin** | Runs the platform: creates **owners**, sees each owner's hotels, subscription and invoices, bills owners, sends announcements to owners and reads what owners did. **Never sees managers, employees or attendance**: those belong to the owner. |
-| **Owner** | Owns one or more hotels. Sees each hotel and who manages it, follows each manager's hours and attendance, approves corrections to a manager's own times, sees a simple list of employees (names and roles only) and can share an employee with another of their hotels, sets the rules and permissions for their hotels and sends announcements to their managers. No billing and no pay or payroll features. |
-| **Hotel Manager** | Runs daily operations at their own hotel: attendance, shifts, breaks, leave, departments and staff. Reads the owner's announcements and hotel rules, and has their own attendance and audit log. |
-
-| **Employee** | Sees and records only their own work: checks in and out, takes breaks, follows their hours and shifts, applies for leave, and keeps their contact details, photo and documents up to date. |
+| **Super Admin** | Runs the platform: creates **owners**, sees each owner's hotels, subscription and invoices, bills owners, sends announcements to owners and reads what owners did. **Never sees staff records or attendance**: those belong to the owner. The one exception is a view-only payroll overview. |
+| **Owner** | Owns one or more hotels. Sees each hotel and who manages it, follows each manager's hours and attendance, approves corrections to a manager's own times, sees a simple list of employees (names and roles only) and can share an employee with another of their hotels, sets the rules and permissions for their hotels and sends announcements to their managers. Runs the managers' payroll and can also handle the employees'. No billing. |
+| **Hotel Manager** | Runs daily operations at their own hotel: attendance, shifts, breaks, leave, departments, staff and the employees' payroll. Reads the owner's announcements and hotel rules, and has their own attendance and audit log. |
+| **Employee** | Sees and records only their own work: checks in and out, takes breaks, follows their hours and shifts, applies for leave, checks their pay and gets their salary slips, and keeps their contact details, photo and documents up to date. |
 
 An employee needs a sign-in, which their manager creates on the staff page. Managers can still record everything for
 people without one.
@@ -97,6 +96,7 @@ create owners under **Owners** and tick their hotels, or run `npm run db:migrate
 | **Dashboard** | Owners (each as a card with their hotels, plan and status), money collected and outstanding, a 6-month chart of payments, alerts (initial passwords, overdue invoices, hotels without an owner) and recent owner activity. |
 | **Owners** | Every owner. Create an owner with their company and contact details and tick the hotels they own. **Select an owner** to see their details, hotels, subscription, invoices and recent activity: add or edit a hotel, change the subscription, record a payment, reset the owner's password or 2-step verification, or disable the owner (which signs out everyone at their hotels). |
 | **Reports & Analytics** | About owners only: hotels and managers per owner, plans, hotel registrations, money collected, subscriptions by status and owner sign-ins, with CSV, Excel and PDF export. |
+| **Payroll** | View only: every hotel's pay runs for a month, totals, open questions about pay, failed payments and recent rate changes, with CSV, Excel and PDF export. |
 | **Notifications & Announcements** | Send announcements to all owners or chosen owners, and see live platform alerts. |
 | **Audit Logs** | What owners did: sign-ins, hotel changes, announcements and account changes. |
 | **Roles & Permissions** | Read-only: what each role does, and the default permissions a new owner starts with. Each owner changes them for their own hotels. |
@@ -106,7 +106,7 @@ create owners under **Owners** and tick their hotels, or run `npm run db:migrate
 | **My Profile** | Profile details, password, 2-step verification and recent sign-in activity. |
 
 The server enforces this split: the Super Admin's account is refused by every hotel endpoint (staff, attendance,
-shifts, breaks, leave, departments, reports).
+shifts, breaks, leave, departments, reports). Payroll can be viewed but not changed.
 
 ### Owner panel
 - **Dashboard**: all of the owner's hotels today: attendance, late arrivals, hours worked today and this week, alerts about managers and manager activity.
@@ -114,7 +114,8 @@ shifts, breaks, leave, departments, reports).
 - **Managers**: every manager with their hotel, whether they are working now, and hours today, this week and over 30 days. Select a manager for their check-ins, check-outs, hours chart and full history. Create manager accounts, edit them, reset passwords and 2-step verification.
   **Set shift** and **Notify shift** give a manager their working hours and tell them about it.
 - **Hotel location**: under **My Hotels → Edit hotel**, the position and the permitted distance for check-in and check-out.
-- **All Employees**: names, job titles, departments, hotels and employment status. Contact details, pay and attendance stay with the manager.
+- **Payroll**: the managers' pay, and everything about pay at their hotels (see [Payroll](#payroll)).
+- **All Employees**: names, job titles, departments, hotels and employment status. Contact details and attendance stay with the manager.
   **Share** lets someone also work at another of the owner's hotels: they can check in there too, but only their own manager can edit them.
 - **Manager attendance**: which manager worked at which hotel, when they checked in and out, breaks and hours, with CSV, Excel and PDF export.
   **Correction requests** from managers about their own times are approved or rejected here.
@@ -147,6 +148,7 @@ shifts, breaks, leave, departments, reports).
 - **Documents** (on the staff page): open what the employee uploaded, then approve it or reject it with a reason.
 - **Attendance logs** with corrections that need a reason (the original time is kept). A manager can't correct their own entries: they **ask the owner**, who approves or rejects.
 - **Reports**: today, this week, this month or the last 30 days, by employee (hours worked, counted hours, overtime, breaks, late and early, absences, leave), by department, by day, breaks and leave. Every report exports to CSV, Excel or PDF.
+- **Payroll**: the employees' rates, pay runs, payments and pay rules (see [Payroll](#payroll)). **My pay** shows the manager's own pay, which the owner handles.
 - **My attendance**: the manager's own check-ins, check-outs, hours and history.
 - **My audit log**: everything the manager did.
 - **Announcements** (read-only) from the owner, and **Hotel settings**: the hotel's details and the rules the owner set (read-only).
@@ -157,13 +159,46 @@ shifts, breaks, leave, departments, reports).
 - **My tasks**: work from the manager, with due dates. Tick a task when it is done, with an optional note.
 - **My shifts**: the weekly schedule.
 - **My leave**: apply, follow the decision, or cancel an application.
+- **My salary & payslips**: hourly rates, an estimate for the current pay period, pay statements and salary slips (PDF), the bank account, payments and Form W-4 tax details.
 - **My documents**: required documents (photo ID, Form I-9, Form W-4, signed employment agreement) plus certificates and others. PDF, JPEG or PNG, up to 3 MB each.
   Only the employee and their own manager can open them. The list is `DOCUMENT_TYPES` in `src/documents.js`.
-- **Notifications**: leave decisions, document checks, shift changes, corrected times and missing documents.
+- **Notifications**: leave decisions, document checks, shift changes, corrected times, missing documents and everything about pay.
 - **My Profile**: photo, contact details, emergency contact, password and 2-step verification.
 
 **Everyone:** a light or dark theme that follows the device (the theme button changes it for the open tab), a notification bell, US time zones (each property shows its own local time),
 keyboard accessible and fully responsive from 320px phones to wide desktops.
+
+## Payroll
+
+> **Test mode.** Payments are simulated and taxes are estimates. Don't pay real people with it until a payroll provider is connected.
+
+The hotel manager runs the employees' payroll; the owner runs the managers'. All amounts are in US dollars. Each pay period goes through five steps:
+
+1. **Calculated.** After the pay period ends, the daily job calculates it from attendance: regular and overtime hours at the rates in force each day, paid and
+   unpaid breaks, paid leave, allowances, bonuses and deductions. A manager can also calculate it by hand, and recalculate until it is authorized.
+2. **Staff check.** Each person sees their hours, gross pay, taxes, deductions and net pay, and sends a **Payroll Review Request**, with a question and a file if something is
+   wrong. Requests close the day before pay day, unless the payroll was ready too late for that. Anyone who hasn't answered after two days is reminded once.
+3. **Your review.** The manager approves each statement or returns it for correction with a reason. **Approve all without questions** leaves out open questions,
+   returned statements and people who worked without an hourly rate. If someone's figures change in a recalculation, they check them again.
+4. **Authorize Payroll.** Needs the payer's password, every statement approved and no open question. It locks the payroll and submits the payments, scheduled for pay day.
+5. **Paid.** When the payment arrives, the salary slip is ready, the person is notified, and the payment and bank references stay in the history. Failed payments can be sent again with **Pay the rest**.
+
+- **People & rates**: regular and overtime hourly rates with a start date and history, allowances, bonuses and deductions, tax details and the bank account.
+- **Pay rules** per hotel: weekly, every two weeks, twice a month or monthly for each group; pay day; overtime limits; paid breaks and paid leave.
+  The first schedule follows the hotel's state, and a schedule less frequent than the state allows shows a warning. Check current state law: the built-in rules are a guide.
+- **Taxes**: federal income tax (using Form W-4 choices), Social Security, Medicare, state income tax and New York City tax. Not included: other local taxes, state programs such as
+  California SDI and New York PFL, and pre-tax benefits. State tax uses the single filer's brackets for everyone.
+- **Never stored**: Social Security numbers, and full bank account numbers (only the last 4 digits, with the routing number).
+
+**Payment provider** (`src/payouts.js`), chosen with environment variables:
+
+| Variable | Meaning |
+|---|---|
+| `PAYOUT_PROVIDER` | `demo` (default): built in, no account needed, nothing leaves ShiftDesk. `stripe`: Stripe Connect with **test keys only**; taxes are then entered by hand and payments wait for pay day. |
+| `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | For `stripe`. Live keys are refused. Webhook address: `/api/webhooks/stripe`. |
+| `PAYROLL_WEBHOOK_SECRET` | Optional, for `demo`: turns on the signed webhook at `/api/webhooks/payroll`. Without it, payment status is checked by the app and the daily job. |
+
+Demo bank accounts: use any valid US routing number. An account number ending in `9999` fails the bank check, `0000` makes the payment fail, and `1111` makes it bounce back.
 
 ## 2-step verification (Google Authenticator)
 
@@ -198,7 +233,9 @@ How it's protected:
 
 **Vercel + Supabase (recommended):** see [docs/DEPLOY_VERCEL.md](docs/DEPLOY_VERCEL.md). On Vercel the web page is served from `public/`,
 the API runs as one function (`api/index.js`), sessions, sign-in locks and 2-step tickets live in the database, and a scheduled job
-(`/api/cron/maintenance`, protected by `CRON_SECRET`) makes the automatic backups into a private Supabase Storage bucket.
+(`/api/cron/maintenance`, protected by `CRON_SECRET`) makes the automatic backups into a private Supabase Storage bucket and does the daily payroll work.
+
+**When an update changes the database:** run `npm run db:backup`, then `npm run db:migrate`, **before** the new version goes live.
 
 **Your own server:**
 - Serve it over **HTTPS** behind a reverse proxy (nginx, Caddy, IIS), and set `NODE_ENV=production` to add the `Secure` flag to the session cookie.
@@ -224,7 +261,7 @@ the API runs as one function (`api/index.js`), sessions, sign-in locks and 2-ste
   **My Profile → Where you're signed in** lists each device and can sign out one or all others. HSTS is sent when served over HTTPS.
 - **Access control:**
   - Every API route checks the user's role, permissions and property: managers can't reach another property, and owners can't reach another owner's hotels. Employees reach only their own record.
-  - Pay features are switched off: hourly rates are never sent to anyone (saved rates stay in the database).
+  - Pay is visible only to the person, their hotel's manager (employees only), the hotel's owner, and the Super Admin (view only).
 - **2-step verification:** optional, or required by the owner for every manager, using an authenticator app (see above).
 - **Sign-in lockout:** 5 failed attempts within 15 minutes (wrong passwords or wrong codes) lock sign-in for that username from that address for 15 minutes.
   Old failures stop counting after 15 minutes, and the server clears the record of them automatically.
@@ -241,6 +278,7 @@ the API runs as one function (`api/index.js`), sessions, sign-in locks and 2-ste
   - All output is HTML-escaped.
   - CSV exports guard against formula injection.
 - **Employee documents:** checked by their content (not the file name), encrypted (AES-256-GCM) before they are stored, and opened only through the server by the employee or their manager.
+- **Payroll:** authorizing, paying and changing a bank account need the password again. An authorized payroll is locked. Provider webhooks must be signed, and each event is handled once.
 - **Audit trail:** every change is recorded.
 
 ## Project layout
@@ -249,6 +287,10 @@ server.js          HTTP server, router, auth, API endpoints, notification engine
 src/db.js          PostgreSQL connection, transactions, settings, password hashing, initial data
 src/schema.sql     the database tables (applied by npm run db:migrate; safe to run again)
 src/documents.js   employee documents: types, checks, encryption and storage
+src/payroll.js     pay calculation: pay periods, state pay schedules, overtime, breaks, leave
+src/payroll-tax.js tax estimates for the demo payroll provider
+src/payouts.js     payment providers (demo, Stripe test mode) and their webhooks
+src/payslip-pdf.js pay statement and salary slip PDF
 src/backup.js      backups: export / import, Supabase Storage or a local folder
 api/index.js       Vercel entry point (the whole API is one function)
 scripts/           db:migrate, db:import-sqlite, db:backup, db:restore, demo:data, and the Vercel build check
@@ -259,7 +301,7 @@ public/css/app.css design tokens (light + dark), components, responsive layout
 public/js/app.js   front-end views (vanilla JS, no build step)
 public/js/qr.js    QR code generator for the authenticator setup (no third-party service)
 data/              development only: local backups and secret.key (never committed)
-tests/             unit tests (time maths, 2-step codes) and an end-to-end smoke test
+tests/             unit tests (time maths, 2-step codes), payroll and payment tests, and an end-to-end smoke test
 docs/              system flow and documentation, VERCEL_MIGRATION_PLAN.md, DEPLOY_VERCEL.md
 ```
 
@@ -268,7 +310,7 @@ docs/              system flow and documentation, VERCEL_MIGRATION_PLAN.md, DEPL
 The tests use Node's built-in test runner and an embedded PostgreSQL (PGlite), so no database server or Supabase account is needed.
 
 ```bash
-npm test            # everything (about 2 minutes)
+npm test            # everything (a few minutes)
 npm run test:unit   # time-zone, shift and 2-step code maths only
 npm run test:smoke  # end-to-end: starts a private server with a fresh demo database
 ```
@@ -276,7 +318,8 @@ npm run test:smoke  # end-to-end: starts a private server with a fresh demo data
 The smoke test signs in as every role and goes through every module over the API: sign-in and lockout, role separation,
 owners and billing, backups, managers, staff, departments, shifts, check-in, tasks, breaks, leave, corrections, shared
 employees, reports, the audit log and 2-step verification. `tests/serverless.test.js` checks the serverless behaviour: two server instances sharing one database (sessions, lockout, 2-step
-tickets), the scheduled job, backup and restore, and importing an old SQLite file. `tests/employee.test.js` covers the employee panel and the sample-data script. Tests never touch your own database. Run `npm test`
+tickets), the scheduled job, backup and restore, and importing an old SQLite file. `tests/employee.test.js` covers the employee panel and the sample-data script. `tests/payroll.test.js` and `tests/payouts.test.js` cover a full month of payroll, taxes,
+reviews, authorization, webhooks and failed payments. Tests never touch your own database. Run `npm test`
 before every commit.
 
 ## Typography: Manrope
