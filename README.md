@@ -122,7 +122,7 @@ shifts, breaks, leave, departments, reports). Payroll can be viewed but not chan
 - **Reports & Analytics**: hotel comparison, hours, punctuality, workforce by department and role, and usage.
 - **Notifications & Announcements**: an inbox of messages from the platform, and announcements sent to the managers of all or chosen hotels.
 - **Audit Logs**: what the managers at their hotels did, with the hotel for each entry.
-- **Settings**: attendance rules (late grace, overtime, alerts), break allowances, which breaks count as work time, what managers may do (including whether they may edit the hotel's phone and address) and what employees may do (apply for leave, see their history), for all of the owner's hotels.
+- **Settings**: attendance rules (late grace, overtime, alerts), break allowances, which breaks are paid (the same setting as in each hotel's pay rules), what managers may do (including whether they may edit the hotel's phone and address) and what employees may do (apply for leave, see their history), for all of the owner's hotels.
 - Owners don't run daily operations (they can't check people in or approve leave) and have no billing. An owner can never see another owner's hotels, managers or employees; the server checks this on every request.
 
 ### Hotel Manager
@@ -133,7 +133,7 @@ shifts, breaks, leave, departments, reports). Payroll can be viewed but not chan
 - **One check-in per shift**: once someone has checked in and out, their shift is complete and they cannot check in again until their next scheduled shift. Overnight shifts count as the day they started.
 - **Only during the shift, only at the hotel**: check-in opens 15 minutes before the allotted shift and closes when it ends. Check-in and check-out need the device's GPS position
   within the hotel's permitted radius (200 m by default). This applies to employees and to the manager's own attendance. Only the distance is stored.
-- **Breaks**: who is on break now, the break log with allowances (whether each break counts as work time), and emergency/medical breaks to mark as reviewed.
+- **Breaks**: who is on break now, the break log with allowances (whether each break counts as work time, from the pay rules), and emergency/medical breaks to mark as reviewed.
 - **Shifts**: the weekly roster by department; change anyone's shift times, working days and department. **Split shifts** (two parts in one day, e.g. 7–11 AM and 4–8 PM) are supported.
   Employees are notified of every change, and **Notify team** sends everyone (or one person) their shift with an optional message. The manager's own shift is set by the owner.
 - **Leave** (Annual, Sick, Casual, Emergency, Unpaid, Other): record leave as approved or waiting for a decision, then approve or reject. Approved leave shows on the roster and
@@ -180,12 +180,14 @@ The hotel manager runs the employees' payroll; the owner runs the managers'. All
    wrong. Requests close the day before pay day, unless the payroll was ready too late for that. Anyone who hasn't answered after two days is reminded once.
 3. **Your review.** The manager approves each statement or returns it for correction with a reason. **Approve all without questions** leaves out open questions,
    returned statements and people who worked without an hourly rate. If someone's figures change in a recalculation, they check them again.
-4. **Authorize Payroll.** Needs the payer's password, every statement approved and no open question. It locks the payroll and submits the payments, scheduled for pay day.
-5. **Paid.** When the payment arrives, the salary slip is ready, the person is notified, and the payment and bank references stay in the history. Failed payments can be sent again with **Pay the rest**.
+4. **Authorize Payroll.** Needs the payer's password and every statement approved. Someone with an open question is held back on their own and doesn't delay the others: they move to a separate
+   "held back" payroll for the same period, which is authorized and paid once the question is answered. Authorizing locks the payroll and submits the payments, scheduled for pay day.
+5. **Paid.** When the payment arrives, the salary slip is ready, the person is notified, and the payment and bank references stay in the history. The slip keeps the hotel, manager and approver details from the day it was authorized. Failed payments can be sent again with **Pay the rest**.
 
 - **People & rates**: regular and overtime hourly rates with a start date and history, allowances, bonuses and deductions, tax details and the bank account.
+- **Reports**: authorized payroll over up to 24 months by pay period, by person and, for owners, by hotel (one or all): hours, gross, taxes, deductions, net and what is paid, with CSV, Excel and PDF export.
 - **Pay rules** per hotel: weekly, every two weeks, twice a month or monthly for each group; pay day; overtime limits; paid breaks and paid leave.
-  The first schedule follows the hotel's state, and a schedule less frequent than the state allows shows a warning. Check current state law: the built-in rules are a guide.
+  Attendance reports use the same paid breaks. The first schedule follows the hotel's state, and a schedule less frequent than the state allows shows a warning. Check current state law: the built-in rules are a guide.
 - **Taxes**: federal income tax (using Form W-4 choices), Social Security, Medicare, state income tax and New York City tax. Not included: other local taxes, state programs such as
   California SDI and New York PFL, and pre-tax benefits. State tax uses the single filer's brackets for everyone.
 - **Never stored**: Social Security numbers, and full bank account numbers (only the last 4 digits, with the routing number).

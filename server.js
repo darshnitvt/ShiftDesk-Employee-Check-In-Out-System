@@ -11,7 +11,7 @@ import { db, IS_PRODUCTION, IS_SERVERLESS, schemaReady, hashPassword, verifyPass
 import { makeBackup, listBackups, readBackup, deleteBackups, backupsToPrune, storageLabel, NAME_RE as BACKUP_NAME } from './src/backup.js';
 import { DOCUMENT_TYPES, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, sniffType, saveDocument, readDocument, deleteDocument } from './src/documents.js';
 import { payoutConfig, cleanBankInput, createRecipient, startOnboarding, dashboardLink, accountStatus, createPayout, fetchPayout, recoverFunds, verifyWebhook, readWebhook, calculateTaxes, ProviderError } from './src/payouts.js';
-import { DEFAULT_POLICY, cleanPolicy, periodBounds, payoutDate, rateOn, calculatePay, applyTaxes, reviewWindow, PER_YEAR, parsePeriod, periodFor, isPeriodOf, prevPeriodOf, nextPeriodOf, periodLabel, payTiming,
+import { DEFAULT_POLICY, isPaidBreak, cleanPolicy, periodBounds, payoutDate, rateOn, calculatePay, applyTaxes, reviewWindow, PER_YEAR, parsePeriod, periodFor, isPeriodOf, prevPeriodOf, nextPeriodOf, periodLabel, payTiming,
   defaultFrequencies, frequencyProblem, stateFrom, STATE_PAY_RULES, STATE_NAMES, STATE_SOURCE, FREQUENCIES, FREQUENCY_TEXT } from './src/payroll.js';
 import { payslipPdf } from './src/payslip-pdf.js';
 import { cleanW4, FILING } from './src/payroll-tax.js';
@@ -547,10 +547,35 @@ route('PUT', '/api/settings', ADMIN, async ({ user, body, ip }) => {
   await audit(user.id, 'settings.updated', JSON.stringify(v).slice(0, 400), ip);
   return await getSettings();
 });
+/** Which breaks are paid at an owner's hotels: `all` = at every hotel, `some` = only at some of them. Stored in each hotel's pay rules. */
+async function ownerPaidBreaks(ownerId) {
+  const pids = (await db.prepare('SELECT id FROM properties WHERE owner_id=? ORDER BY id').all(ownerId)).map((p) => p.id);
+  const lists = []; for (const id of pids) lists.push((await payrollRules(id)).paid_breaks);
+  const all = BREAK_REASONS.filter((r) => lists.length && lists.every((l) => l.includes(r)));
+  return { pids, all, some: BREAK_REASONS.filter((r) => !all.includes(r) && lists.some((l) => l.includes(r))) };
+}
+/** Applies only the breaks the owner switched on or off, so other differences between the hotels stay. */
+async function saveOwnerPaidBreaks(user, wanted, ip) {
+  const { pids, all } = await ownerPaidBreaks(user.id);
+  const on = wanted.filter((r) => !all.includes(r)); const off = all.filter((r) => !wanted.includes(r));
+  if (!on.length && !off.length) return;
+  await tx(async () => {
+    for (const pid of pids) {
+      const before = (await payrollRules(pid)).paid_breaks;
+      const next = BREAK_REASONS.filter((r) => (before.includes(r) || on.includes(r)) && !off.includes(r));
+      if (next.length === before.length && next.every((r) => before.includes(r))) continue;
+      // only this rule is written: the hotel's other pay rules stay as they are (or on their defaults)
+      const saved = JSON.parse((await db.prepare('SELECT rules FROM payroll_settings WHERE property_id=? FOR UPDATE').get(pid))?.rules || '{}');
+      await db.prepare(`INSERT INTO payroll_settings (property_id, rules, updated_by, updated_at) VALUES (?,?,?,?)
+        ON CONFLICT (property_id) DO UPDATE SET rules=EXCLUDED.rules, updated_by=EXCLUDED.updated_by, updated_at=EXCLUDED.updated_at`).run(pid, JSON.stringify({ ...saved, paid_breaks: next }), user.id, new Date().toISOString());
+      await audit(user.id, 'payroll.settings_changed', `paid_breaks: ${JSON.stringify(before)} -> ${JSON.stringify(next)}`, ip, pid);
+    }
+  });
+}
 /** An owner's own settings: attendance rules, break allowances and what their managers and employees may do. */
 route('GET', '/api/owner/settings', OWNER, async ({ user }) => {
-  const r = await getRules(user.id);
-  return { rules: r, permissions: Object.fromEntries(Object.entries(PERMISSIONS).map(([role, list]) => [role, list.map(([key, label, description]) => ({ key, label, description, on: !!r.permissions[role][key] }))])) };
+  const r = await getRules(user.id); const paid = await ownerPaidBreaks(user.id);
+  return { rules: { ...r, paid_breaks: paid.all }, paid_breaks_some: paid.some, permissions: Object.fromEntries(Object.entries(PERMISSIONS).map(([role, list]) => [role, list.map(([key, label, description]) => ({ key, label, description, on: !!r.permissions[role][key] }))])) };
 });
 route('PUT', '/api/owner/settings', OWNER, async ({ user, body, ip }) => {
   const int = (v, label, min, max) => { const n = Number(v); if (!Number.isInteger(n) || n < min || n > max) fail(400, `${label} must be ${min}-${max}`); return n; };
@@ -565,10 +590,10 @@ route('PUT', '/api/owner/settings', OWNER, async ({ user, body, ip }) => {
     early_checkin_minutes: body.early_checkin_minutes === undefined ? cur.early_checkin_minutes : int(body.early_checkin_minutes, 'Early check-in', 0, 120),
     require_location: typeof body.require_location === 'boolean' ? body.require_location : cur.require_location,
     break_limits: Object.fromEntries(BREAK_REASONS.map((r) => [r, int(body.break_limits?.[r], `${r} limit`, 5, 120)])),
-    paid_breaks: Array.isArray(body.paid_breaks) ? BREAK_REASONS.filter((r) => body.paid_breaks.includes(r)) : cur.paid_breaks,
     permissions,
   };
   await saveRules(user.id, v);
+  if (Array.isArray(body.paid_breaks)) await saveOwnerPaidBreaks(user, BREAK_REASONS.filter((r) => body.paid_breaks.includes(r)), ip);
   await audit(user.id, 'settings.owner_updated', `grace ${v.grace_minutes} min, overtime ${v.overtime_hours} h, check-in opens ${v.early_checkin_minutes} min early, location check ${v.require_location ? 'on' : 'OFF'}`, ip);
   return { settings: await getRules(user.id) };
 });
@@ -1396,7 +1421,7 @@ route('POST', '/api/me/tasks/:id', EMPLOYEE, async ({ user, body, params, ip }) 
 route('GET', '/api/breaks', MANAGER, async ({ user, query }) => {
   const pids = await propsFromQuery(user, query);
   const p = await db.prepare('SELECT id, timezone, owner_id FROM properties WHERE id=?').get(pids[0]);
-  const rules = await getRules(p.owner_id);
+  const [rules, pay] = await par([() => getRules(p.owner_id), () => payrollRules(p.id)]);
   const today = todayIn(p.timezone);
   const from = isDate(query.get('from') || '') ? query.get('from') : today;
   const to = isDate(query.get('to') || '') ? query.get('to') : today;
@@ -1415,12 +1440,13 @@ route('GET', '/api/breaks', MANAGER, async ({ user, query }) => {
       const minutes = Math.round(b.ms / 60000);
       rows.push({ event_id: b.id, staff_id: sh.staff_id, staff_name: names.get(sh.staff_id)?.name, position: names.get(sh.staff_id)?.position,
         reason: b.reason, note: b.note, start: new Date(b.start).toISOString(), end: b.end ? new Date(b.end).toISOString() : null,
-        status: b.end ? 'Completed' : 'Active', minutes, allowed, over: Math.max(0, minutes - allowed), paid: rules.paid_breaks.includes(b.reason),
+        status: b.end ? 'Completed' : 'Active', minutes, allowed, over: Math.max(0, minutes - allowed),
+        paid: b.end ? isPaidBreak(b.reason, minutes, pay) : pay.paid_breaks.includes(b.reason), // a running break may still get too long to be paid
         needs_review: REVIEW_BREAKS.includes(b.reason), review: reviews.get(b.id) || null });
     }
   }
   rows.sort((a, b) => b.start.localeCompare(a.start));
-  return { from, to, timezone: p.timezone, limits: rules.break_limits, paid_breaks: rules.paid_breaks, rows };
+  return { from, to, timezone: p.timezone, limits: rules.break_limits, paid_breaks: pay.paid_breaks, short_break_paid_minutes: pay.short_break_paid_minutes, rows };
 });
 route('POST', '/api/breaks/:id/review', MANAGER, async ({ user, body, params, ip }) => {
   await needPerm(user, 'breaks_review', 'reviewing breaks');
@@ -2483,7 +2509,7 @@ route('GET', '/api/reports', MANAGER, async ({ user, query }) => {
   await needPerm(user, 'reports_view', 'reports');
   const pids = await propsFromQuery(user, query);
   const p = await db.prepare('SELECT id, name, timezone, owner_id FROM properties WHERE id=?').get(pids[0]);
-  const rules = await getRules(p.owner_id);
+  const [rules, pay] = await par([() => getRules(p.owner_id), () => payrollRules(p.id)]);
   const today = todayIn(p.timezone);
   const from = isDate(query.get('from') || '') ? query.get('from') : addDays(today, -6);
   const to = isDate(query.get('to') || '') ? query.get('to') : today;
@@ -2512,7 +2538,7 @@ route('GET', '/api/reports', MANAGER, async ({ user, query }) => {
 
   const agg = new Map(staff.map((s) => [s.id, { ...s, days: new Set(), shifts: 0, elapsedMs: 0, workedMs: 0, breakMs: 0, paidBreakMs: 0, deductedBreakMs: 0,
     paidMs: 0, overtimeMs: 0, breaks: 0, late: 0, lateMinutes: 0, early: 0, earlyMinutes: 0, open: 0, absences: 0, leaveDays: 0, scheduledDays: 0 }]));
-  const breakAgg = new Map(BREAK_REASONS.map((r) => [r, { reason: r, count: 0, minutes: 0, over: 0, overMinutes: 0, paid: rules.paid_breaks.includes(r), allowed: rules.break_limits[r] ?? 15 }]));
+  const breakAgg = new Map(BREAK_REASONS.map((r) => [r, { reason: r, count: 0, minutes: 0, paidMinutes: 0, over: 0, overMinutes: 0, paid: pay.paid_breaks.includes(r), allowed: rules.break_limits[r] ?? 15 }]));
   const perDay = new Map(dates.map((d) => [d, { date: d, scheduled: 0, present: new Set(), onLeave: 0, absent: 0, hoursMs: 0, late: 0 }]));
   for (const sh of shifts) {
     const a = agg.get(sh.staff_id); if (!a) continue;
@@ -2524,7 +2550,7 @@ route('GET', '/api/reports', MANAGER, async ({ user, query }) => {
       const min = Math.round(b.ms / 60000);
       ba.count++; ba.minutes += min;
       if (min > ba.allowed) { ba.over++; ba.overMinutes += min - ba.allowed; }
-      if (rules.paid_breaks.includes(b.reason)) paidBreak += b.ms;
+      if (isPaidBreak(b.reason, min, pay)) { paidBreak += b.ms; ba.paidMinutes += min; }
     }
     const breakMs = sh.liveBreakMs ?? sh.breakMs;
     const paid = Math.max(0, elapsed - (breakMs - paidBreak));
@@ -2573,7 +2599,7 @@ route('GET', '/api/reports', MANAGER, async ({ user, query }) => {
   const totals = rows.reduce((t, r) => { for (const f of ['hours', 'paidHours', 'overtimeHours', 'breakHours', 'paidBreakHours', 'deductedBreakHours', 'late', 'early', 'absences', 'leaveDays']) t[f] = round1((t[f] || 0) + r[f]); return t; }, { people: rows.length });
   return {
     from, to, property: { id: p.id, name: p.name, timezone: p.timezone },
-    rules: { overtime_hours: rules.overtime_hours, grace_minutes: rules.grace_minutes, paid_breaks: rules.paid_breaks, break_limits: rules.break_limits },
+    rules: { overtime_hours: rules.overtime_hours, grace_minutes: rules.grace_minutes, paid_breaks: pay.paid_breaks, short_break_paid_minutes: pay.short_break_paid_minutes, break_limits: rules.break_limits },
     totals, rows,
     departments: [...byDept.values()].sort((a, b) => a.department.localeCompare(b.department)),
     daysList: [...perDay.values()].map((d) => ({ date: d.date, scheduled: d.scheduled, present: d.present.size, onLeave: d.onLeave, absent: d.absent, late: d.late, hours: H(d.hoursMs),
@@ -2945,6 +2971,7 @@ let payrollReady = false;
 async function needPayroll() {
   if (payrollReady) return;
   if (!(await db.prepare("SELECT to_regclass('public.tax_profiles') AS t").get())?.t) fail(503, 'The database is not up to date for payroll yet. Run "npm run db:migrate".');
+  if (!(await db.prepare("SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='payroll_runs' AND column_name='part'").get())) fail(503, 'The database is not up to date for payroll yet. Run "npm run db:migrate".');
   payrollReady = true;
 }
 const PERIOD = /^\d{4}-(0[1-9]|1[0-2])$/; // a calendar month
@@ -3408,7 +3435,7 @@ async function periodChoices(pid, grp, rules, today, { back = 120, ahead = 0 } =
   const out = []; let id = periodFor(addDays(today, ahead), freq, rules);
   const stop = addDays(today, -back);
   while (out.length < 40 && periodBounds(id).last >= stop) { out.push(id); id = prevPeriodOf(id, rules); }
-  const runs = new Map((await db.prepare(`SELECT id, period, status FROM payroll_runs WHERE property_id=? AND grp=? AND substr(period,1,7) >= ?`).all(pid, grp, stop.slice(0, 7))).map((r) => [r.period, r]));
+  const runs = new Map((await db.prepare(`SELECT id, period, status FROM payroll_runs WHERE property_id=? AND grp=? AND part=1 AND substr(period,1,7) >= ?`).all(pid, grp, stop.slice(0, 7))).map((r) => [r.period, r]));
   return out.map((p) => { const b = periodBounds(p); return { period: p, label: periodText(p), first: b.first, last: b.last, ended: b.last < today, run_id: runs.get(p)?.id ?? null, run_status: runs.get(p)?.status ?? null }; });
 }
 const propertyRow = (pid) => db.prepare('SELECT id, name, address, city, phone, timezone, owner_id FROM properties WHERE id=?').get(pid);
@@ -3419,6 +3446,8 @@ async function lockedThrough(staffId) {
   for (const r of rows) { const b = parsePeriod(r.period); if (b && (!best || b.last > best.last)) best = { period: r.period, last: b.last }; }
   return best;
 }
+/** Pay periods of this person that are still in review. One can be older than the lock: a held-back statement, whose pay can still be corrected with a one-time item. */
+const periodsInReview = async (staffId) => (await db.prepare(`SELECT DISTINCT r.period FROM payslips ps JOIN payroll_runs r ON r.id=ps.run_id WHERE ps.staff_id=? AND ps.current=1 AND r.status='review' ORDER BY r.period`).all(staffId)).map((r) => r.period);
 /** The first day a pay change may still touch. */
 const openFrom = (lock) => (lock ? addDays(lock.last, 1) : '0000-00-00');
 
@@ -3476,6 +3505,8 @@ route('GET', '/api/payroll/people/:id', MGMT, async ({ user, params }) => {
   // pay periods an item can start or end in: from the first open one (at most about four months back) to about a year ahead
   const periods = []; let pp = periodFor(from > addDays(today, -120) ? from : addDays(today, -120), frequency, rules);
   while (periods.length < 60 && periodBounds(pp).first <= addDays(today, 370)) { periods.push({ period: pp, label: periodText(pp), first: periodBounds(pp).first }); pp = nextPeriodOf(pp, rules); }
+  const held = lock ? (await periodsInReview(s.id)).filter((x) => periodBounds(x).first < from) : [];
+  periods.unshift(...held.map((x) => ({ period: x, label: `${periodText(x)} (held back, one time only)`, first: periodBounds(x).first })));
   return { person: { id: s.id, name: s.name, position: s.position, property_id: s.property_id, property_name: s.property_name, payee_role: s.payee_role, active: s.active },
     current: rateOut(rateOn(rates, today)), rates: rates.map(rateOut), items: items.map(itemOut), account: accountOut(account), tax_profile: taxProfileOut(await taxProfileOf(s.id)), taxes_by_provider: payoutConfig().taxes, filing: FILING, in_nyc: rules.state === 'NY' && /new york/i.test(p.city || ''), open_from: from === '0000-00-00' ? null : from,
     locked_through: lock ? { period: lock.period, label: periodText(lock.period), last: lock.last } : null, frequency, frequency_text: FREQUENCY_TEXT[frequency],
@@ -3533,7 +3564,7 @@ route('POST', '/api/payroll/people/:id/items', MGMT, async ({ user, body, params
   if (!parsePeriod(from) || (to && !parsePeriod(to))) fail(400, 'Choose the pay period it starts in (and ends in)');
   if (to && periodBounds(to).last < periodBounds(from).first) fail(400, 'The last pay period cannot be before the first');
   const lock = await lockedThrough(s.id);
-  if (lock && periodBounds(from).first < openFrom(lock)) fail(409, `Pay up to ${dayText(lock.last)} (${periodText(lock.period)}) is already approved. Start from a later pay period.`);
+  if (lock && periodBounds(from).first < openFrom(lock) && !(to === from && (await periodsInReview(s.id)).includes(from))) fail(409, `Pay up to ${dayText(lock.last)} (${periodText(lock.period)}) is already approved. Start from a later pay period.`);
   await db.prepare(`INSERT INTO pay_items (staff_id, type, category, label, amount_cents, percent, period_from, period_to, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`)
     .run(s.id, type, category, label, amount, percent, from, to, user.id, new Date().toISOString());
   const what = `${label}: ${percent != null ? `${percent}% of gross` : usdText(amount)} ${to === from ? `in ${periodText(from)}` : `from ${periodText(from)}${to ? ` to ${periodText(to)}` : ''}`}`;
@@ -3549,7 +3580,8 @@ route('DELETE', '/api/payroll/items/:id', MGMT, async ({ user, params, ip }) => 
   const lock = await lockedThrough(s.id);
   const now = new Date().toISOString();
   // approved pay periods keep it: the item then just ends with the last approved one
-  if (lock && periodBounds(it.period_from).first < openFrom(lock)) {
+  const heldOnce = it.period_to === it.period_from && (await periodsInReview(s.id)).includes(it.period_from); // only in a statement that is still in review
+  if (lock && periodBounds(it.period_from).first < openFrom(lock) && !heldOnce) {
     await db.prepare('UPDATE pay_items SET period_to=? WHERE id=?').run(lock.period, it.id);
   } else await db.prepare('UPDATE pay_items SET removed_at=?, removed_by=? WHERE id=?').run(now, user.id, it.id);
   await audit(user.id, `payroll.${it.type}_removed`, `${s.name}: ${it.label}`, ip, s.property_id);
@@ -3564,7 +3596,8 @@ async function runMembers(run) {
     FROM staff s LEFT JOIN users u ON u.id=s.user_id LEFT JOIN departments d ON d.id=s.department_id
     WHERE s.property_id=? AND ${run.grp === 'manager' ? "u.role='manager'" : "(u.role IS NULL OR u.role<>'manager')"}
       AND (s.active=1 OR EXISTS (SELECT 1 FROM events e WHERE e.staff_id=s.id AND e.local_date BETWEEN ? AND ?))
-    ORDER BY s.name`).all(run.property_id, first, last);
+      ${run.part > 1 ? 'AND EXISTS (SELECT 1 FROM payslips ps WHERE ps.run_id=? AND ps.staff_id=s.id)' : ''}
+    ORDER BY s.name`).all(run.property_id, first, last, ...(run.part > 1 ? [run.id] : [])); // a held-back part has only its own people
 }
 /**
  * Calculates a pay period for several people at once (the same few queries, whatever the number of people), with the tax
@@ -3666,7 +3699,9 @@ const RUN_SUMMARY = `(SELECT COUNT(*) FROM payslips ps WHERE ps.run_id=r.id AND 
   (SELECT COUNT(*) FROM payouts po JOIN payslips ps ON ps.id=po.payslip_id WHERE ps.run_id=r.id AND po.status IN ('processing','awaiting_authorization')) AS paying,
   (SELECT COUNT(*) FROM payouts po JOIN payslips ps ON ps.id=po.payslip_id WHERE ps.run_id=r.id AND po.status IN ('failed','reversed')
      AND NOT EXISTS (SELECT 1 FROM payouts p2 WHERE p2.payslip_id=ps.id AND p2.id>po.id)) AS pay_problems`;
-const runOut = (r) => ({ id: r.id, property_id: r.property_id, property_name: r.property_name, period: r.period, period_label: periodText(r.period),
+/** A pay period in words; a later part holds the people whose question was open when the rest was authorized. */
+const runLabel = (r) => `${periodText(r.period)}${r.part > 1 ? ` (held back${r.part > 2 ? ` ${r.part - 1}` : ''})` : ''}`;
+const runOut = (r) => ({ id: r.id, property_id: r.property_id, property_name: r.property_name, period: r.period, period_label: runLabel(r), part: r.part,
   period_start: parsePeriod(r.period)?.first ?? null, period_end: parsePeriod(r.period)?.last ?? null, frequency: parsePeriod(r.period)?.frequency ?? null, grp: r.grp, status: r.status, version: r.version,
   payout_date: r.payout_date, calculated_at: r.calculated_at, published_at: r.published_at, published_by: r.published_by_name ?? null, approved_at: r.approved_at,
   approved_by: r.approved_by_name ?? null, paid_at: r.paid_at, people: r.people ?? 0, gross: (r.gross_cents ?? 0) / 100, net: (r.net_cents ?? 0) / 100, warnings: r.warnings ?? 0,
@@ -3680,8 +3715,56 @@ route('GET', '/api/payroll/runs', ['superadmin', 'owner', 'manager'], async ({ u
   // a month lists every pay period that starts in it
   const rows = await db.prepare(`SELECT r.*, p.name AS property_name, ab.name AS approved_by_name, ${RUN_SUMMARY} FROM payroll_runs r JOIN properties p ON p.id=r.property_id
     LEFT JOIN users ab ON ab.id=r.approved_by WHERE r.property_id IN ${inList(pids)}${user.role === 'manager' ? " AND r.grp='employee'" : ''}${period ? (PERIOD.test(period) ? ' AND substr(r.period,1,7)=?' : ' AND r.period=?') : ''}
-    ORDER BY r.period DESC, p.name, r.grp DESC LIMIT 300`).all(...pids, ...(period ? [period] : []));
+    ORDER BY r.period DESC, p.name, r.grp DESC, r.part LIMIT 300`).all(...pids, ...(period ? [period] : []));
   return rows.map(runOut);
+});
+const MAX_REPORT_MONTHS = 24;
+/**
+ * Payroll report over several months: totals, by pay period, by person and by hotel. Only authorized payrolls count, because the others can
+ * still change; those are listed as pending. A pay period belongs to the month it starts in. Managers see their hotel's employees only.
+ */
+route('GET', '/api/payroll/report', ['owner', 'manager'], async ({ user, query }) => {
+  await needPayroll();
+  const pids = await propsFromQuery(user, query);
+  const thisMonth = new Date().toISOString().slice(0, 7);
+  const to = query.get('to') || thisMonth; const from = query.get('from') || `${to.slice(0, 4)}-01`;
+  if (!PERIOD.test(from) || !PERIOD.test(to)) fail(400, 'Month must look like 2026-12');
+  if (from > to) fail(400, '"From" must be before "To"');
+  const index = (m) => Number(m.slice(0, 4)) * 12 + Number(m.slice(5, 7));
+  if (index(to) - index(from) >= MAX_REPORT_MONTHS) fail(400, `Choose at most ${MAX_REPORT_MONTHS} months`);
+  const asked = query.get('grp') || '';
+  if (!['', 'employee', 'manager'].includes(asked)) fail(400, 'Choose employees or managers');
+  if (asked === 'manager' && !isOwnerUser(user)) fail(403, "The managers' payroll is handled by the owner");
+  const grp = isOwnerUser(user) ? asked : 'employee';
+  const where = `r.property_id IN ${inList(pids)} AND substr(r.period,1,7) BETWEEN ? AND ?${grp ? ' AND r.grp=?' : ''}`;
+  const args = [...pids, from, to, ...(grp ? [grp] : [])];
+  const [slips, waiting] = await par([
+    () => db.prepare(`SELECT ps.staff_id, ps.gross_cents, ps.taxes_cents, ps.deductions_cents, ps.net_cents, s.name, s.position, r.id AS run_id, r.period, r.part, r.grp, r.payout_date, r.property_id, p.name AS property_name,
+        (ps.data::json->'totals'->>'regular_minutes')::int AS regular_minutes, (ps.data::json->'totals'->>'overtime_minutes')::int AS overtime_minutes,
+        (SELECT COALESCE(SUM(po.amount_cents),0) FROM payouts po WHERE po.payslip_id=ps.id AND po.status='processed') AS paid_cents
+      FROM payslips ps JOIN payroll_runs r ON r.id=ps.run_id JOIN properties p ON p.id=r.property_id JOIN staff s ON s.id=ps.staff_id
+      WHERE ${where} AND r.status='approved' AND ps.current=1`).all(...args),
+    () => db.prepare(`SELECT r.id, r.period, r.part, r.grp, r.status, p.name AS property_name FROM payroll_runs r JOIN properties p ON p.id=r.property_id WHERE ${where} AND r.status<>'approved' ORDER BY r.period DESC, p.name`).all(...args)]);
+  const SUMS = ['regular_minutes', 'overtime_minutes', 'gross_cents', 'taxes_cents', 'other_cents', 'net_cents', 'paid_cents'];
+  const group = (key, info) => {
+    const m = new Map();
+    for (const x of slips) {
+      const k = key(x);
+      if (!m.has(k)) m.set(k, { ...info(x), staff: new Set(), runs: new Set(), ...Object.fromEntries(SUMS.map((f) => [f, 0])) });
+      const g = m.get(k); g.staff.add(x.staff_id); g.runs.add(x.run_id);
+      for (const f of SUMS) g[f] += Number(f === 'other_cents' ? x.deductions_cents - x.taxes_cents : x[f]);
+    }
+    return [...m.values()].map(({ staff, runs, ...g }) => ({ ...Object.fromEntries(Object.entries(g).filter(([k]) => !k.endsWith('_cents'))), people: staff.size, pay_periods: runs.size,
+      gross: g.gross_cents / 100, taxes: g.taxes_cents / 100, deductions: g.other_cents / 100, net: g.net_cents / 100, paid: g.paid_cents / 100, unpaid: (g.net_cents - g.paid_cents) / 100 }));
+  };
+  const start = (x) => parsePeriod(x.period).first;
+  return { from, to, grp: grp || 'all', property_id: pids.length === 1 ? pids[0] : null,
+    totals: group(() => 1, () => ({}))[0] || { regular_minutes: 0, overtime_minutes: 0, people: 0, pay_periods: 0, gross: 0, taxes: 0, deductions: 0, net: 0, paid: 0, unpaid: 0 },
+    periods: group((x) => x.run_id, (x) => ({ run_id: x.run_id, period: x.period, part: x.part, period_label: runLabel(x), grp: x.grp, property_name: x.property_name, payout_date: x.payout_date }))
+      .sort((a, b) => start(b).localeCompare(start(a)) || a.property_name.localeCompare(b.property_name) || a.grp.localeCompare(b.grp) || a.part - b.part),
+    people: group((x) => `${x.staff_id}|${x.property_id}|${x.grp}`, (x) => ({ staff_id: x.staff_id, name: x.name, position: x.position, grp: x.grp, property_name: x.property_name })).sort((a, b) => a.name.localeCompare(b.name)),
+    hotels: group((x) => `${x.property_id}|${x.grp}`, (x) => ({ property_id: x.property_id, property_name: x.property_name, grp: x.grp })).sort((a, b) => a.property_name.localeCompare(b.property_name) || a.grp.localeCompare(b.grp)),
+    pending: waiting.map((r) => ({ ...r, period_label: runLabel(r) })) };
 });
 /** The pay periods a payroll can be calculated for, with the schedule and its state check. */
 route('GET', '/api/payroll/periods', ['superadmin', 'owner', 'manager'], async ({ user, query }) => {
@@ -3698,7 +3781,7 @@ route('GET', '/api/payroll/periods', ['superadmin', 'owner', 'manager'], async (
  * started, and must not overlap a payroll of the same group (after a change of schedule), so no day is paid twice.
  */
 async function openRun(pid, period, grp, userId) {
-  const found = await db.prepare('SELECT id FROM payroll_runs WHERE property_id=? AND period=? AND grp=?').get(pid, period, grp);
+  const found = await db.prepare('SELECT id FROM payroll_runs WHERE property_id=? AND period=? AND grp=? AND part=1').get(pid, period, grp);
   if (found) return found.id;
   const rules = await payrollRules(pid); const p = await propertyRow(pid);
   const b = parsePeriod(period);
@@ -3709,8 +3792,8 @@ async function openRun(pid, period, grp, userId) {
   const near = await db.prepare(`SELECT period FROM payroll_runs WHERE property_id=? AND grp=? AND substr(period,1,7) IN ${inList(months)}`).all(pid, grp, ...months);
   const clash = near.map((r) => r.period).find((o) => { const x = parsePeriod(o); return x && x.first <= b.last && x.last >= b.first; });
   if (clash) fail(409, `${periodText(period)} overlaps the payroll of ${periodText(clash)}. Days can only be paid once.`);
-  const row = await db.prepare(`INSERT INTO payroll_runs (property_id, period, grp, created_by, created_at) VALUES (?,?,?,?,?) ON CONFLICT (property_id, period, grp) DO NOTHING RETURNING id`)
-    .get(pid, period, grp, userId, new Date().toISOString()) || await db.prepare('SELECT id FROM payroll_runs WHERE property_id=? AND period=? AND grp=?').get(pid, period, grp);
+  const row = await db.prepare(`INSERT INTO payroll_runs (property_id, period, grp, created_by, created_at) VALUES (?,?,?,?,?) ON CONFLICT (property_id, period, grp, part) DO NOTHING RETURNING id`)
+    .get(pid, period, grp, userId, new Date().toISOString()) || await db.prepare('SELECT id FROM payroll_runs WHERE property_id=? AND period=? AND grp=? AND part=1').get(pid, period, grp);
   return row.id;
 }
 route('POST', '/api/payroll/runs', MGMT, async ({ user, body, ip }) => {
@@ -3740,8 +3823,10 @@ async function runDetail(user, id) {
     () => payrollRules(run.property_id),
   ]);
   const files = await disputeFiles(disputes.map((x) => x.id));
+  const parts = await db.prepare(`SELECT r.id, r.period, r.part, r.status, (SELECT COUNT(*) FROM payslips ps WHERE ps.run_id=r.id AND ps.current=1) AS people FROM payroll_runs r
+    WHERE r.property_id=? AND r.period=? AND r.grp=? AND r.id<>? ORDER BY r.part`).all(run.property_id, run.period, run.grp, run.id);
   const ended = periodBounds(run.period).last < todayIn(run.timezone);
-  return { ...runOut({ ...run, ...summary }), can_act: !isAdminUser(user), provider: payoutConfig(), rules: JSON.parse(run.rules || '{}'),
+  return { ...runOut({ ...run, ...summary }), can_act: !isAdminUser(user), other_parts: parts.map((x) => ({ id: x.id, part: x.part, period_label: runLabel(x), status: x.status, people: x.people })), provider: payoutConfig(), rules: JSON.parse(run.rules || '{}'),
     month_ended: ended, period_ended: ended, schedule_problem: frequencyProblem(rules.state, run.grp, parsePeriod(run.period).frequency),
     pay_date: run.payout_date || payoutDate(run.period, payTiming(rules, run.grp)),
     slips: slips.map((s) => { const d = JSON.parse(s.data); return { id: s.id, staff_id: s.staff_id, name: s.name, position: s.position, number: s.number, version: s.version, status: s.status,
@@ -3822,35 +3907,63 @@ route('POST', '/api/payroll/runs/:id/review-all', MGMT, async ({ user, params, i
   return await runDetail(user, run.id);
 });
 /**
- * Authorize Payroll: with the payer's password, once every statement is approved. Locks the payroll and submits the payments to
+ * Moves the people with an open question to the next part of this payroll, with all their statements and questions. Returns them.
+ * Runs inside the authorization's transaction.
+ */
+async function holdBack(run, now) {
+  await db.prepare('SELECT id FROM payroll_runs WHERE id=? FOR UPDATE').get(run.id);
+  const held = await db.prepare(`SELECT ps.staff_id, ps.net_cents, s.name FROM payslips ps JOIN staff s ON s.id=ps.staff_id WHERE ps.run_id=? AND ps.current=1
+    AND EXISTS (SELECT 1 FROM payslip_disputes x WHERE x.run_id=ps.run_id AND x.staff_id=ps.staff_id AND x.status='open') ORDER BY s.name`).all(run.id);
+  if (!held.length) return held;
+  const { id } = await db.prepare(`INSERT INTO payroll_runs (property_id, period, grp, part, status, version, rules, created_by, created_at, calculated_at, published_by, published_at)
+    SELECT r.property_id, r.period, r.grp, (SELECT MAX(o.part)+1 FROM payroll_runs o WHERE o.property_id=r.property_id AND o.period=r.period AND o.grp=r.grp), 'review', r.version, r.rules, r.created_by, ?, r.calculated_at, r.published_by, r.published_at
+    FROM payroll_runs r WHERE r.id=? RETURNING id`).get(now, run.id);
+  const ids = held.map((h) => h.staff_id);
+  await db.prepare(`UPDATE payslips SET run_id=? WHERE run_id=? AND staff_id IN ${inList(ids)}`).run(id, run.id, ...ids);
+  await db.prepare(`UPDATE payslip_disputes SET run_id=? WHERE run_id=? AND staff_id IN ${inList(ids)}`).run(id, run.id, ...ids);
+  return held;
+}
+/**
+ * Authorize Payroll: with the payer's password, once every statement is approved. Someone with an open question is held back (see
+ * holdBack) and paid later; everyone else is paid now. Locks the payroll and submits the payments to
  * the provider, to be paid on the pay day (or at once with when: "now").
  */
 route('POST', '/api/payroll/runs/:id/authorize', MGMT, async ({ user, body, params, ip }) => {
   await needPayroll();
   const run = await runInScope(user, params.id, true);
   needReviewable(run);
-  if ((await db.prepare("SELECT COUNT(*) AS c FROM payslip_disputes WHERE run_id=? AND status='open'").get(run.id)).c) fail(409, 'Answer the open questions first');
-  const left = (await db.prepare("SELECT COUNT(*) AS c FROM payslips WHERE run_id=? AND current=1 AND review<>'approved'").get(run.id)).c;
+  const c = await db.prepare(`SELECT COUNT(*) AS people, COUNT(*) FILTER (WHERE q.open) AS held, COUNT(*) FILTER (WHERE NOT q.open AND q.review<>'approved') AS left_over FROM (SELECT ps.review,
+    EXISTS (SELECT 1 FROM payslip_disputes x WHERE x.run_id=ps.run_id AND x.staff_id=ps.staff_id AND x.status='open') AS open FROM payslips ps WHERE ps.run_id=? AND ps.current=1) q`).get(run.id);
+  const left = c.left_over;
   if (left) fail(409, `Review every statement first: ${left} ${left === 1 ? 'is' : 'are'} not approved yet`);
+  if (c.held === c.people) fail(409, 'Answer the open questions first');
   await reauth(user, body);
   const rules = await payrollRules(run.property_id); const today = todayIn(run.timezone);
   const planned = payoutDate(run.period, payTiming(rules, run.grp));
   const date = body.when === 'now' || planned < today ? today : planned;
   const now = new Date().toISOString();
-  // checked again in the same statement: a new question or a recalculation a moment ago stops it
-  if (!(await db.prepare(`UPDATE payroll_runs r SET status='approved', approved_by=?, approved_at=?, payout_date=? WHERE r.id=? AND r.status='review' AND r.version=?
-    AND NOT EXISTS (SELECT 1 FROM payslips ps WHERE ps.run_id=r.id AND ps.current=1 AND ps.review<>'approved') AND NOT EXISTS (SELECT 1 FROM payslip_disputes x WHERE x.run_id=r.id AND x.status='open')`)
-    .run(user.id, now, date, run.id, run.version)).changes) fail(409, 'Someone else changed this payroll a moment ago');
+  const issued = JSON.stringify({ ...await slipHeader(run.property_id, run.grp), approved_by: user.name, approved_role: approverTitle(user.role) });
+  const held = await tx(async () => {
+    const back = await holdBack(run, now);
+    // checked again in the same statement: a new question or a recalculation a moment ago stops it
+    if (!(await db.prepare(`UPDATE payroll_runs r SET status='approved', approved_by=?, approved_at=?, payout_date=? WHERE r.id=? AND r.status='review' AND r.version=?
+      AND NOT EXISTS (SELECT 1 FROM payslips ps WHERE ps.run_id=r.id AND ps.current=1 AND ps.review<>'approved') AND NOT EXISTS (SELECT 1 FROM payslip_disputes x WHERE x.run_id=r.id AND x.status='open')`)
+      .run(user.id, now, date, run.id, run.version)).changes) fail(409, 'Someone else changed this payroll a moment ago');
+    await db.prepare('UPDATE payslips SET issued=? WHERE run_id=? AND current=1').run(issued, run.id);
+    return back;
+  });
   const slips = await db.prepare('SELECT staff_id, net_cents, number FROM payslips WHERE run_id=? AND current=1').all(run.id);
   const totals = slips.reduce((a, s) => a + s.net_cents, 0);
-  await audit(user.id, 'payroll.authorized', `${run.property_name}, ${GROUP_TEXT[run.grp]}, ${periodText(run.period)} (version ${run.version}): ${slips.length} people, ${usdText(totals)} net, pay day ${dayText(date)}`, ip, run.property_id);
+  await audit(user.id, 'payroll.authorized', `${run.property_name}, ${GROUP_TEXT[run.grp]}, ${periodText(run.period)} (version ${run.version}): ${slips.length} people, ${usdText(totals)} net, pay day ${dayText(date)}${held.length ? `; held back for an open question: ${held.map((h) => h.name).join(', ')}` : ''}`, ip, run.property_id);
+  for (const h of held) await notifyStaff(h.staff_id, { type: 'payroll', severity: 'warning', title: `Your ${periodText(run.period)} pay waits for the answer to your question`, link: '#/pay', roles: ['employee', 'manager'],
+    message: `The rest of the payroll was authorized. Your ${run.grp === 'manager' ? 'hotel owner' : 'manager'} answers your question first; your pay is authorized after that.` });
   for (const s of slips) await notifyStaff(s.staff_id, { type: 'payroll', title: `Your ${periodText(run.period)} pay is authorized`, link: '#/pay', roles: ['employee', 'manager'],
     message: `${usdText(s.net_cents)} will be paid ${date <= today ? 'now' : `on ${dayText(date)}`}. Your salary slip is ready as soon as the payment arrives.` });
   // the owner hears when a manager authorizes the employees' payroll
   if (run.grp === 'employee' && !isOwnerUser(user)) await notifyOwner(run.property_id, { title: `Employees' payroll authorized: ${periodText(run.period)}`,
-    message: `${user.name} authorized ${usdText(totals)} net for ${slips.length} people at ${run.property_name}. Pay day ${dayText(date)}.` });
+    message: `${user.name} authorized ${usdText(totals)} net for ${slips.length} people at ${run.property_name}. Pay day ${dayText(date)}.${held.length ? ` Held back for an open question: ${held.length}.` : ''}` });
   const result = await sendRunPayments(run.id, user.id);
-  return { ...(await runDetail(user, run.id)), result };
+  return { ...(await runDetail(user, run.id)), result: { ...result, held: held.map((h) => h.name) } };
 });
 /** Pays the people of an authorized payroll who have no payment yet, or whose payment failed. */
 route('POST', '/api/payroll/runs/:id/pay', MGMT, async ({ user, body, params, ip }) => {
@@ -3929,19 +4042,27 @@ async function payslipInScope(user, id) {
   checkRunAccess(user, { ...ps, id: ps.run_id }, false);
   return ps;
 }
+/** The hotel's details and who the person reports to, as they are now. Kept on each slip when its payroll is authorized. */
+async function slipHeader(pid, grp) {
+  const p = await propertyRow(pid);
+  const reportsTo = grp === 'manager' ? (await db.prepare('SELECT name FROM users WHERE id=?').get(p.owner_id))?.name
+    : (await db.prepare("SELECT string_agg(name, ', ' ORDER BY id) AS n FROM users WHERE property_id=? AND role='manager' AND active=1").get(pid))?.n;
+  return { hotel: { name: p.name, address: p.address, city: p.city, phone: p.phone, timezone: p.timezone }, reports_to: reportsTo || null };
+}
+const approverTitle = (role) => (role === 'owner' ? 'Hotel Owner' : 'Hotel Manager');
 async function slipForPdf(ps) {
-  const p = await propertyRow(ps.property_id);
   const d = JSON.parse(ps.data);
-  const reportsTo = ps.grp === 'manager' ? (await db.prepare('SELECT name FROM users WHERE id=?').get(p.owner_id))?.name
-    : (await db.prepare("SELECT string_agg(name, ', ' ORDER BY id) AS n FROM users WHERE property_id=? AND role='manager' AND active=1").get(ps.property_id))?.n;
   const po = await db.prepare("SELECT id, status, provider_status, pay_date, completed_at, authorized_at, utr, provider FROM payouts WHERE payslip_id=? ORDER BY id DESC LIMIT 1").get(ps.id);
   const final = ps.run_status === 'approved' && ps.current;
+  // an authorized slip shows the details it was issued with, whatever changed at the hotel since
+  const head = final && ps.issued ? JSON.parse(ps.issued) : { ...await slipHeader(ps.property_id, ps.grp), approved_by: ps.approved_by_name, approved_role: approverTitle(ps.approved_by_role) };
   return { number: ps.number, version: ps.version, period: ps.period, status: final ? 'final' : ps.run_status === 'draft' ? 'draft' : 'review',
-    hotel: { name: p.name, address: p.address, city: p.city, phone: p.phone, timezone: p.timezone },
-    staff: { ...d.person, id: ps.staff_id, role: ps.grp }, reports_to: reportsTo || '-', data: d,
-    approved_by: final ? ps.approved_by_name : null, approved_at: final ? ps.approved_at : null, approved_role: ps.approved_by_role === 'owner' ? 'Hotel Owner' : 'Hotel Manager',
+    hotel: head.hotel, staff: { ...d.person, id: ps.staff_id, role: ps.grp }, reports_to: head.reports_to || '-', data: d,
+    approved_by: final ? head.approved_by : null, approved_at: final ? ps.approved_at : null, approved_role: head.approved_role,
     payout: po ? { status: po.status, scheduled: po.status === 'processing' && po.provider_status === 'scheduled' ? po.pay_date : null, at: po.completed_at || po.authorized_at, reference: po.utr, method: po.provider === 'demo' ? 'ACH Direct Deposit (demo)' : 'Bank transfer via Stripe (test mode)', payout_ref: payoutRef(po.id) } : null,
-    payout_date: ps.payout_date, generated_at: new Date().toISOString() };
+    payout_date: ps.payout_date,
+    // the salary slip is made when the payment arrives; until then the statement dates from the authorization
+    generated_at: final ? (po?.status === 'processed' && po.completed_at) || ps.approved_at : new Date().toISOString() };
 }
 /** Whether a person can still send a review request for a statement, and until when. rules: the hotel's payroll rules. */
 function requestWindow(ps, rules, timezone) {

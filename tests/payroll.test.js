@@ -246,6 +246,64 @@ describe('a month of payroll', () => {
     assert.ok(o.rate_changes.some((x) => x.name === 'Tess Walker'));
     is(await mgr.get('/api/payroll/overview'), 403, 'manager');
   });
+  it('an authorized salary slip never changes, whatever changes at the hotel later', async () => {
+    const pdf = async () => (await emp.get(`/api/payslips/${S.slip}/pdf`)).data;
+    const first = await pdf(); assert.match(first, /Seaside Grand Hotel/); assert.match(first, /Olivia Bennett/);
+    const [h] = await sql('SELECT name, phone FROM properties WHERE id=$1', [S.pid]);
+    await sql("UPDATE properties SET name='Renamed Resort', phone='(305) 555-9999' WHERE id=$1", [S.pid]);
+    await sql("UPDATE users SET name='Olivia Changed' WHERE property_id=$1 AND role='manager'", [S.pid]);
+    try {
+      await sleep(1100); assert.equal(await pdf(), first, 'the same file, also the date it was generated');
+      const v = (await emp.get(`/api/payslips/${S.slip}`)).data; assert.equal(v.hotel.name, 'Seaside Grand Hotel'); assert.equal(v.reports_to, 'Olivia Bennett');
+      // a slip authorized before this was kept is frozen by the migration, once
+      await sql('UPDATE payslips SET issued=NULL WHERE id=$1', [S.slip]); assert.match(await pdf(), /Renamed Resort/);
+      await runScript('migrate.js', ['--no-seed'], { DATABASE_URL: database.url });
+    } finally {
+      await sql('UPDATE properties SET name=$1, phone=$2 WHERE id=$3', [h.name, h.phone, S.pid]);
+      await sql("UPDATE users SET name='Olivia Bennett' WHERE property_id=$1 AND role='manager'", [S.pid]);
+    }
+    assert.match(await pdf(), /Renamed Resort/); assert.match(await pdf(), /Authorized electronically by Olivia Changed/);
+  });
+  it('payroll report: authorized payrolls by pay period, person and hotel', async () => {
+    const url = `/api/payroll/report?from=${LAST}&to=${LAST}`;
+    const r = await mgr.get(url); ok(r, 'manager'); const d = r.data;
+    const run = (await mgr.get(`/api/payroll/runs/${S.run}`)).data; const cents = (n) => Math.round(n * 100);
+    assert.equal(d.periods.length, 1); assert.equal(d.periods[0].run_id, S.run);
+    for (const k of ['gross', 'taxes', 'net']) assert.equal(cents(d.totals[k]), cents(run[k]), k);
+    assert.equal(cents(d.totals.gross - d.totals.taxes - d.totals.deductions), cents(d.totals.net));
+    const t = d.people.find((x) => x.staff_id === S.tess);
+    assert.equal(t.gross, 1301); assert.equal(t.taxes, 99.52); assert.equal(t.deductions, 130.1); assert.equal(t.net, 1071.38); assert.equal(t.paid, 1071.38); assert.equal(t.unpaid, 0);
+    assert.equal(t.overtime_minutes, 660); assert.equal(t.regular_minutes, 40 * 60 + 240); assert.equal(t.pay_periods, 1);
+    const all = (await owner.get(url)).data;
+    assert.ok(all.hotels.some((h) => h.property_id === S.pid && h.grp === 'employee')); assert.equal(cents(all.totals.net), cents(d.totals.net));
+    assert.equal((await owner2.get(url)).data.periods.length, 0, "another owner's hotels are not in it"); assert.equal((await other.get(url)).data.people.length, 0, 'another hotel');
+    is(await mgr.get(`${url}&grp=manager`), 403, "the managers' pay"); is(await mgr.get(`${url}&property_id=${S.pid + 1}`), 403, 'another hotel by id');
+    is(await emp.get(url), 403, 'employee'); is(await admin.get(url), 403, 'super admin');
+    is(await mgr.get('/api/payroll/report?from=2026-05&to=2026-01'), 400, 'the wrong way round'); is(await mgr.get('/api/payroll/report?from=2020-01&to=2026-01'), 400, 'too long');
+  });
+  it('one paid-break setting: pay rules, attendance reports and the owner\'s settings agree', async () => {
+    const report = async () => (await mgr.get(`/api/reports?from=${LAST}-08&to=${LAST}-13`)).data; const tess = (d) => d.rows.find((x) => x.id === S.tess);
+    const rules = async () => (await mgr.get('/api/payroll/settings')).data.rules;
+    // six days with a 30-minute lunch (unpaid) and a 10-minute coffee (paid)
+    let d = await report(); assert.equal(tess(d).paidHours, 51); assert.equal(tess(d).paidBreakHours, 1); assert.deepEqual(d.rules.paid_breaks, ['Tea/Coffee', 'Medical']);
+    const before = await rules();
+    // coffee is no longer a paid type, but a break of up to 20 minutes still is: the same as in payroll
+    ok(await mgr.put('/api/payroll/settings', { paid_breaks: ['Medical'] }), 'manager'); assert.equal(tess(await report()).paidHours, 51);
+    ok(await mgr.put('/api/payroll/settings', { short_break_paid_minutes: 0 }), 'no short paid breaks'); assert.equal(tess(await report()).paidHours, 50);
+    ok(await mgr.put('/api/payroll/settings', { short_break_paid_minutes: before.short_break_paid_minutes, paid_breaks: before.paid_breaks }), 'back');
+    // the owner's switch writes the pay rules of every hotel they own, and touches nothing else
+    const own = async () => (await owner.get('/api/owner/settings')).data; const s = await own();
+    assert.deepEqual(s.rules.paid_breaks, ['Tea/Coffee', 'Medical']); assert.deepEqual(s.paid_breaks_some, []);
+    ok(await owner.put('/api/owner/settings', { ...s.rules, paid_breaks: [...s.rules.paid_breaks, 'Lunch'] }), 'owner adds lunch');
+    assert.deepEqual({ ...await rules(), paid_breaks: null }, { ...before, paid_breaks: null }); assert.ok((await rules()).paid_breaks.includes('Lunch'));
+    assert.ok((await other.get('/api/payroll/settings')).data.rules.paid_breaks.includes('Lunch'), 'their other hotel'); assert.equal(tess(await report()).paidHours, 54);
+    // one hotel differs: the owner sees it, and saving other settings does not overwrite it
+    ok(await mgr.put('/api/payroll/settings', { paid_breaks: before.paid_breaks }), 'this hotel only');
+    const mixed = await own(); assert.deepEqual(mixed.paid_breaks_some, ['Lunch']);
+    ok(await owner.put('/api/owner/settings', { ...mixed.rules, grace_minutes: 12 }), 'something else');
+    assert.ok(!(await rules()).paid_breaks.includes('Lunch')); assert.ok((await other.get('/api/payroll/settings')).data.rules.paid_breaks.includes('Lunch'));
+    assert.equal(tess((await report())).paidHours, 51);
+  });
   it("runs the managers' payroll for the owner only", async () => {
     const r = await owner.post('/api/payroll/runs', { property_id: S.pid, period: LAST, grp: 'manager' }); ok(r, 'owner');
     assert.equal(r.data.grp, 'manager');
@@ -370,6 +428,47 @@ describe('pay schedules by state', () => {
     ok(await other.put(`/api/payroll/payees/${next.staff_id}/bank-account`, { holder_name: next.name, account_number: '998877665', bank_code: '021000021', password: 'Manager@123' }), 'second account');
     await new Client(srv.base).get('/api/cron/maintenance', { authorization: `Bearer ${CRON_SECRET}` });
     assert.equal((await other.get(`/api/payroll/runs/${x.id}`)).data.slips.find((s) => s.staff_id === next.staff_id).payout_scheduled, a.data.payout_date);
+  });
+  it('holds back only the person with an open question: the others are paid, and they follow after the answer', async () => {
+    const PASS = { password: 'Manager@123' }; const get = async (c, id) => (await c.get(`/api/payroll/runs/${id}`)).data;
+    const older = (await other.get('/api/payroll/periods')).data.periods.filter((x) => x.ended)[2];
+    // (a later week is authorized already, so this also checks that a held-back week can still be corrected)
+    let run = (await other.post('/api/payroll/runs', { period: older.period })).data; const total = run.slips.length; assert.ok(total > 2);
+    ok(await other.post(`/api/payroll/runs/${run.id}/publish`), 'publish');
+    const who = run.slips.find((s) => s.net > 0); // asks a question from their own sign-in
+    const acc = await other.post(`/api/staff/${who.staff_id}/account`, { password: TEMP }); ok(acc, 'sign-in');
+    const me = new Client(srv.base); await me.login(acc.data.username, TEMP); ok(await me.post('/api/me/password', { current: TEMP, next: PW }), 'password');
+    const slip = (await me.get('/api/me/payroll')).data.statements.find((x) => x.period === older.period);
+    ok(await me.post(`/api/me/payslips/${slip.id}/review-request`, { message: 'Is my overtime right?' }), 'question');
+    is(await other.post(`/api/payroll/runs/${run.id}/authorize`, PASS), 409, 'the others are not approved yet');
+    ok(await other.post(`/api/payroll/runs/${run.id}/review-all`), 'approve the others');
+    const a = await other.post(`/api/payroll/runs/${run.id}/authorize`, PASS); ok(a, 'authorize'); run = a.data;
+    assert.equal(run.status, 'approved'); assert.deepEqual(run.result.held, [who.name]); assert.equal(run.slips.length, total - 1); assert.ok(!run.slips.some((s) => s.staff_id === who.staff_id));
+    assert.equal(run.other_parts.length, 1); const heldId = run.other_parts[0].id;
+    let held = await get(other, heldId);
+    assert.equal(held.status, 'review'); assert.equal(held.part, 2); assert.equal(held.slips.length, 1); assert.equal(held.slips[0].staff_id, who.staff_id); assert.equal(held.disputes.filter((x) => x.status === 'open').length, 1);
+    assert.ok((await me.get('/api/me/notifications')).data.messages.some((m) => /waits for the answer to your question/.test(m.title)));
+    const mine = async () => (await me.get('/api/me/payroll')).data.statements.filter((x) => x.period === older.period);
+    assert.equal((await mine()).length, 1); assert.equal((await mine())[0].run_status, 'review');
+    assert.equal((await sql('SELECT COUNT(*)::int AS c FROM payouts WHERE staff_id=$1 AND period=$2', [who.staff_id, older.period]))[0].c, 0, 'not paid yet');
+    is(await other.post(`/api/payroll/runs/${heldId}/authorize`, PASS), 409, 'nobody left without a question'); is(await mgr.get(`/api/payroll/runs/${heldId}`), 404, 'another hotel');
+    // the main payroll is locked and found again for the period; the held one can still be corrected, and only has this person
+    is(await other.post('/api/payroll/runs', { period: older.period }), 409, 'the period is locked');
+    const item = (o) => ({ type: 'earning', category: 'bonus', label: 'Missing overtime', amount: 25, period_from: older.period, period_to: older.period, ...o }); const items = `/api/payroll/people/${who.staff_id}/items`;
+    is(await other.post(items, item({ period_to: null })), 409, 'an ongoing item would reach into authorized weeks');
+    is(await other.post(`/api/payroll/people/${run.slips[0].staff_id}/items`, item()), 409, 'someone whose week is authorized');
+    const person = async () => (await other.get(`/api/payroll/people/${who.staff_id}`)).data;
+    assert.ok((await person()).periods.some((x) => x.period === older.period));
+    ok(await other.post(items, item({ label: 'Mistake' })), 'a wrong one'); ok(await other.del(`/api/payroll/items/${(await person()).items.find((i) => i.label === 'Mistake').id}`), 'removed');
+    assert.ok(!(await person()).items.some((i) => i.label === 'Mistake')); ok(await other.post(items, item()), 'correction');
+    held = (await other.post(`/api/payroll/runs/${heldId}/calculate`)).data; assert.equal(held.slips.length, 1); assert.equal(held.slips[0].gross, who.gross + 25); assert.equal(held.version, 2);
+    const rep = (await other.get(`/api/payroll/report?from=${older.first.slice(0, 7)}&to=${older.first.slice(0, 7)}`)).data; assert.ok(rep.pending.some((x) => x.id === heldId && /held back/.test(x.period_label)));
+    ok(await other.post(`/api/payroll/payslips/${held.slips[0].id}/review`, { decision: 'approve', note: 'Added the missing overtime.' }), 'answer and approve');
+    if (held.slips[0].account_status !== 'verified') ok(await other.put(`/api/payroll/payees/${who.staff_id}/bank-account`, { holder_name: who.name, account_number: '445566779', bank_code: '021000021', ...PASS }), 'bank account');
+    const b = await other.post(`/api/payroll/runs/${heldId}/authorize`, PASS); ok(b, 'authorize the held one'); assert.equal(b.data.status, 'approved'); assert.equal(b.data.result.sent, 1); assert.deepEqual(b.data.result.held, []);
+    const paid = await sql("SELECT amount_cents FROM payouts WHERE staff_id=$1 AND period=$2 AND purpose='salary'", [who.staff_id, older.period]);
+    assert.equal(paid.length, 1, 'paid once'); assert.equal(paid[0].amount_cents, Math.round(b.data.net * 100)); assert.equal((await mine()).length, 1);
+    assert.equal((await get(other, run.id)).net, run.net, 'the main payroll did not change');
   });
   it('reminds people who have not answered their statement for two days, once', async () => {
     const me = (await other.get('/api/me')).data.user;

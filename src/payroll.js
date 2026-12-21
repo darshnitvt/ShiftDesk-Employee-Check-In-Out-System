@@ -217,6 +217,8 @@ export function rateOn(rates, date) {
   for (const r of rates) if (r.effective_from <= date && (!best || r.effective_from > best.effective_from)) best = r;
   return best;
 }
+/** Is a break of this type and length paid? Used by payroll and by the attendance reports, so both always agree. */
+export const isPaidBreak = (reason, minutes, policy = DEFAULT_POLICY) => policy.paid_breaks.includes(reason) || minutes <= policy.short_break_paid_minutes;
 const weekStartOf = (date, startsOn) => addDays(date, -((weekdayOf(date) - startsOn + 7) % 7));
 const centsFor = (minutes, rateCents) => Math.round((minutes * rateCents) / 60);
 /**
@@ -250,7 +252,7 @@ export function calculatePay({ period, staff, events, rates, leave = new Map(), 
     const total = Math.round((s.end - s.start) / 60000);
     const breaks = s.breakList.map((b) => {
       const minutes = Math.round(b.ms / 60000);
-      return { reason: b.reason, minutes, paid: P.paid_breaks.includes(b.reason) || minutes <= P.short_break_paid_minutes };
+      return { reason: b.reason, minutes, paid: isPaidBreak(b.reason, minutes, P) };
     });
     const unpaid = breaks.filter((b) => !b.paid).reduce((a, b) => a + b.minutes, 0);
     const payable = Math.max(0, total - unpaid);
