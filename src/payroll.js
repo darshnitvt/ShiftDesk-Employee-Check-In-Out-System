@@ -21,7 +21,7 @@ import { BREAK_REASONS, LEAVE_TYPES } from './db.js';
 
 export const FREQUENCIES = ['weekly', 'biweekly', 'semimonthly', 'monthly'];
 export const FREQUENCY_TEXT = { weekly: 'Weekly', biweekly: 'Every two weeks', semimonthly: 'Twice a month', monthly: 'Monthly' };
-const PER_YEAR = { weekly: 52, biweekly: 26, semimonthly: 24, monthly: 12 };
+export const PER_YEAR = { weekly: 52, biweekly: 26, semimonthly: 24, monthly: 12 };
 export const DEFAULT_POLICY = {
   state: '',                     // US state of the hotel (two letters); decides the default pay schedule
   employee_frequency: 'monthly', // how often employees are paid (set by the manager)
@@ -320,4 +320,31 @@ export function calculatePay({ period, staff, events, rates, leave = new Map(), 
     totals: t, days, leave: leaveDays, earnings, deductions,
     gross_cents: gross, deductions_cents: ded, net_cents: gross - ded, warnings,
   };
+}
+
+/**
+ * Adds the provider's tax withholding to a calculation. tax: { lines, notes, ... } from calculateTaxes, or null when the
+ * provider does not calculate taxes (then the payer's own tax lines stay as they are).
+ * Taxes come first; the other deductions can take at most what is left.
+ */
+export function applyTaxes(r, tax) {
+  if (!tax) return { ...r, taxes: [], taxes_cents: 0, tax: null };
+  const manual = r.deductions.filter((d) => d.code === 'tax');
+  const deductions = r.deductions.filter((d) => d.code !== 'tax');
+  const warnings = r.warnings.filter((w) => w.code !== 'negative');
+  if (manual.length) warnings.push({ date: null, code: 'manual_tax', text: `Not used, because the payroll provider calculates the taxes: ${manual.map((m) => m.label).join(', ')}` });
+  const taxes = tax.lines; const taxTotal = taxes.reduce((a, x) => a + x.amount_cents, 0);
+  let other = deductions.reduce((a, x) => a + x.amount_cents, 0);
+  if (taxTotal + other > r.gross_cents) { warnings.push({ date: null, code: 'negative', text: 'Taxes and deductions are more than the pay: the net pay is set to $0.00' }); other = r.gross_cents - taxTotal; }
+  const { lines, ...info } = tax;
+  return { ...r, warnings, deductions, taxes, taxes_cents: taxTotal, tax: info, deductions_cents: taxTotal + other, net_cents: r.gross_cents - taxTotal - other };
+}
+/**
+ * Until when a person can send a payroll review request: the end of the day before the pay day. A statement that only became
+ * ready on that day or later stays open until the payroll is authorized. Dates are YYYY-MM-DD in the hotel's time zone.
+ */
+export function reviewWindow(payDate, readyDate, today) {
+  const until = addDays(payDate, -1);
+  if (readyDate >= until) return { until: null, open: true };
+  return { until, open: today <= until };
 }

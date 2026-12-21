@@ -207,6 +207,7 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .table td { padding: 12px 16px; border-bottom: 1px solid var(--border); vertical-align: middle; }
 .table tbody tr:last-child td { border-bottom: 0; }
 .table tbody tr:hover td { background: color-mix(in srgb, var(--surface-2) 60%, transparent); }
+.table td.nowrap { white-space: nowrap; }
 .table td.right, .table th.right { text-align: right; }
 .cell-person { display: flex; align-items: center; gap: 10px; }
 .cell-person .n { font-weight: 600; }

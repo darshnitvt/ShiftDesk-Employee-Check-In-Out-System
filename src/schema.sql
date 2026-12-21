@@ -297,6 +297,23 @@ CREATE TABLE IF NOT EXISTS payslip_dispute_files (
   uploaded_by INTEGER REFERENCES users(id) DEFERRABLE INITIALLY IMMEDIATE, created_at TEXT COLLATE "C" NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_dispute_files ON payslip_dispute_files(dispute_id);
+-- The review of each statement: the person sends a payroll review request, the payer approves it or returns it for correction.
+-- Every statement must be approved before the payroll can be authorized.
+ALTER TABLE payslips ADD COLUMN IF NOT EXISTS taxes_cents INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE payslips ADD COLUMN IF NOT EXISTS review TEXT COLLATE "C" NOT NULL DEFAULT 'none' CHECK (review IN ('none','requested','approved','returned'));
+ALTER TABLE payslips ADD COLUMN IF NOT EXISTS requested_at TEXT COLLATE "C";
+ALTER TABLE payslips ADD COLUMN IF NOT EXISTS reviewed_by INTEGER REFERENCES users(id) DEFERRABLE INITIALLY IMMEDIATE;
+ALTER TABLE payslips ADD COLUMN IF NOT EXISTS reviewed_at TEXT COLLATE "C";
+ALTER TABLE payslips ADD COLUMN IF NOT EXISTS review_note TEXT COLLATE "C" NOT NULL DEFAULT '';
+-- What a person put on their Form W-4 (never their Social Security number). Used for the tax withholding.
+CREATE TABLE IF NOT EXISTS tax_profiles (
+  staff_id INTEGER PRIMARY KEY REFERENCES staff(id) DEFERRABLE INITIALLY IMMEDIATE,
+  filing_status TEXT COLLATE "C" NOT NULL CHECK (filing_status IN ('single','married','head')), two_jobs INTEGER NOT NULL DEFAULT 0,
+  dependents_cents INTEGER NOT NULL DEFAULT 0, other_income_cents INTEGER NOT NULL DEFAULT 0, deductions_cents INTEGER NOT NULL DEFAULT 0,
+  extra_cents INTEGER NOT NULL DEFAULT 0, exempt INTEGER NOT NULL DEFAULT 0, nyc_resident INTEGER NOT NULL DEFAULT 0,
+  updated_by INTEGER REFERENCES users(id) DEFERRABLE INITIALLY IMMEDIATE, updated_at TEXT COLLATE "C" NOT NULL
+);
+ALTER TABLE tax_profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE pay_rates ENABLE ROW LEVEL SECURITY;
 ALTER TABLE pay_items ENABLE ROW LEVEL SECURITY;
 ALTER TABLE payroll_settings ENABLE ROW LEVEL SECURITY;
@@ -336,6 +353,8 @@ CREATE TABLE IF NOT EXISTS payouts (
   cancelled_by INTEGER REFERENCES users(id) DEFERRABLE INITIALLY IMMEDIATE, cancelled_at TEXT COLLATE "C",
   completed_at TEXT COLLATE "C", updated_at TEXT COLLATE "C" NOT NULL
 );
+-- the day the provider should pay it (set when the payroll is authorized before the pay day)
+ALTER TABLE payouts ADD COLUMN IF NOT EXISTS pay_date TEXT COLLATE "C";
 CREATE INDEX IF NOT EXISTS idx_payouts_property ON payouts(property_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_payouts_staff ON payouts(staff_id, created_at);
 -- A person can be paid one salary per month: a second one is refused while the first is waiting, on its way or paid.
