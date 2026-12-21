@@ -6,15 +6,17 @@
 //           Each person gets a Stripe Express account and enters their own bank details on Stripe's pages (ShiftDesk never
 //           sees them). Paying = a transfer from the platform's Stripe balance to the person's account, then a payout
 //           from there to their bank. If the bank payout fails, the transfer is reversed so the money comes back.
+// What a provider can do is told by payoutConfig(): taxes = it calculates tax withholding (calculateTaxes); scheduled = it takes
+// a payment before the pay day and pays it on that day. Without them, tax lines are entered by hand and pay waits for the pay day.
 // Choose with PAYOUT_PROVIDER (default: demo). Settings are read on every call, so tests can change them.
 import crypto from 'node:crypto';
+import { estimateTaxes } from './payroll-tax.js';
 
 export class ProviderError extends Error {
   constructor(message, { status = 502, retryable = false } = {}) { super(message); this.status = status; this.retryable = retryable; }
 }
 
 const env = (k, d = '') => (process.env[k] ?? d).trim();
-const isIfsc = (v) => /^[A-Z]{4}0[A-Z0-9]{6}$/.test(v);
 /** US bank routing number (9 digits with the ABA check digit). */
 const isRouting = (v) => /^\d{9}$/.test(v) && [3, 7, 1, 3, 7, 1, 3, 7, 1].reduce((a, w, i) => a + w * Number(v[i]), 0) % 10 === 0;
 
@@ -26,10 +28,10 @@ export function payoutConfig() {
     let problem = null;
     if (!key) problem = 'Stripe is chosen but STRIPE_SECRET_KEY is missing.';
     else if (!/^(sk|rk)_test_/.test(key)) problem = 'Only Stripe test keys (sk_test_... or rk_test_...) are allowed. Live payouts are switched off in this version.';
-    return { provider: 'stripe', label: 'Stripe (test mode)', test: true, ready: !problem, problem, currency: 'USD', onboarding: 'hosted', webhooks: !!env('STRIPE_WEBHOOK_SECRET') };
+    return { provider: 'stripe', label: 'Stripe (test mode)', test: true, ready: !problem, problem, currency: 'USD', onboarding: 'hosted', webhooks: !!env('STRIPE_WEBHOOK_SECRET'), taxes: false, scheduled: false };
   }
-  if (name !== 'demo') return { provider: name, label: name, test: true, ready: false, problem: `Unknown PAYOUT_PROVIDER "${name}". Use demo or stripe.`, currency: 'USD', onboarding: 'form' };
-  return { provider: 'demo', label: 'Demo payments (simulated)', test: true, ready: true, problem: null, currency: 'USD', onboarding: 'form', webhooks: false };
+  if (name !== 'demo') return { provider: name, label: name, test: true, ready: false, problem: `Unknown PAYOUT_PROVIDER "${name}". Use demo or stripe.`, currency: 'USD', onboarding: 'form', taxes: false, scheduled: false };
+  return { provider: 'demo', label: 'Demo payments (simulated)', test: true, ready: true, problem: null, currency: 'USD', onboarding: 'form', webhooks: !!env('PAYROLL_WEBHOOK_SECRET'), taxes: true, scheduled: true };
 }
 function ready() { const c = payoutConfig(); if (!c.ready) throw new ProviderError(c.problem, { status: 503 }); return c; }
 
@@ -39,8 +41,8 @@ export function cleanBankInput(body) {
   const number = String(body.account_number ?? '').replace(/[\s-]/g, '');
   const code = String(body.bank_code ?? '').replace(/\s/g, '').toUpperCase();
   if (holder.length < 2 || holder.length > 80) return { error: 'Enter the account holder name as the bank has it' };
-  if (!/^[A-Za-z0-9]{5,35}$/.test(number)) return { error: 'The account number must be 5 to 35 letters or digits' };
-  if (!(isRouting(code) || isIfsc(code))) return { error: 'Enter a valid 9-digit US routing number' };
+  if (!/^\d{4,17}$/.test(number)) return { error: 'The account number must be 4 to 17 digits (a US bank account)' };
+  if (!isRouting(code)) return { error: 'Enter a valid 9-digit US routing number' };
   return { holder_name: holder, account_number: number, bank_code: code, account_last4: number.slice(-4) };
 }
 
@@ -55,14 +57,17 @@ const demo = {
     if (/^demo_fa_9999_/.test(fund_account_id)) return { status: 'failed', note: 'The bank says this account does not exist' };
     return { status: 'verified', registered_name: holder_name.toUpperCase(), note: 'Account is active' };
   },
-  async createPayout({ fund_account_id, amount_cents }) {
+  async createPayout({ fund_account_id, amount_cents, pay_date }) {
     const last4 = /^demo_fa_(\w{4})_/.exec(fund_account_id)?.[1] || '';
     const outcome = last4 === '0000' ? 'f' : last4 === '1111' ? 'r' : 'p';
-    return { provider_payout_id: `demo_pout_${outcome}${Date.now().toString(36)}_${rid(8)}`, provider_status: 'processing', status: 'processing', provider_amount: amount_cents, provider_currency: 'USD' };
+    // a later pay date: the payment is scheduled and starts that day
+    const start = Math.max(Date.now(), pay_date ? Date.parse(`${pay_date}T12:00:00Z`) : 0); const later = start > Date.now() && pay_date > new Date().toISOString().slice(0, 10);
+    return { provider_payout_id: `demo_pout_${outcome}${(later ? start : Date.now()).toString(36)}_${rid(8)}`, provider_status: later ? 'scheduled' : 'processing', status: 'processing', provider_amount: amount_cents, provider_currency: 'USD' };
   },
   async fetchPayout(id) {
     const m = /^demo_pout_([fpr])([0-9a-z]+)_/.exec(id);
     if (!m) throw new ProviderError('Unknown demo payout');
+    if (parseInt(m[2], 36) > Date.now()) return { provider_status: 'scheduled', status: 'processing' };
     if (Date.now() - parseInt(m[2], 36) < DEMO_DELAY()) return { provider_status: 'processing', status: 'processing' };
     const ref = `DEMO${parseInt(crypto.createHash('sha256').update(id).digest('hex').slice(0, 10), 16).toString().padStart(12, '0').slice(0, 12)}`;
     if (m[1] === 'f') return { provider_status: 'failed', status: 'failed', failure_reason: 'The bank rejected the transfer (demo)' };
@@ -175,10 +180,23 @@ export const createPayout = (p) => impl().createPayout(p);
 export const fetchPayout = (id, meta) => impl().fetchPayout(id, meta);
 export const recoverFunds = (meta) => (ready().provider === 'stripe' ? stripeImpl.recover(meta) : null);
 
+/**
+ * Tax withholding for several people at once, or null when this provider does not calculate taxes.
+ * list: [{ gross_cents, ytd_gross_cents, periods, pay_date, state, city, profile }]; answers in the same order: { lines: [{ code, label, amount_cents }], notes, ... }.
+ */
+export async function calculateTaxes(list) {
+  const c = payoutConfig();
+  if (!c.ready || !c.taxes) return null;
+  return list.map((x) => ({ ...estimateTaxes(x), provider: c.label }));
+}
+
 // ------------------------------------------------------------------ webhooks
-/** True when the body was signed with STRIPE_WEBHOOK_SECRET in the last 5 minutes (Stripe-Signature: t=...,v1=...). */
+/**
+ * True when the body was signed with the provider's webhook secret in the last 5 minutes (header: t=...,v1=...).
+ * stripe: STRIPE_WEBHOOK_SECRET. demo: PAYROLL_WEBHOOK_SECRET (off unless it is set).
+ */
 export function verifyWebhook(raw, header, now = Date.now()) {
-  const secret = env('STRIPE_WEBHOOK_SECRET');
+  const secret = env(payoutConfig().provider === 'stripe' ? 'STRIPE_WEBHOOK_SECRET' : 'PAYROLL_WEBHOOK_SECRET');
   if (!secret || typeof header !== 'string') return false;
   const parts = header.split(',').map((p) => p.split('='));
   const t = Number(parts.find(([k]) => k === 't')?.[1]);
@@ -186,8 +204,15 @@ export function verifyWebhook(raw, header, now = Date.now()) {
   const want = crypto.createHmac('sha256', secret).update(`${t}.`).update(raw).digest();
   return parts.filter(([k, v]) => k === 'v1' && /^[0-9a-f]{64}$/i.test(v || '')).some(([, v]) => crypto.timingSafeEqual(want, Buffer.from(v, 'hex')));
 }
-/** What a Stripe event says, in our terms: a bank payout update, an account update, or nothing we use. */
+const DEMO_STATUS = { paid: 'processed', failed: 'failed', returned: 'reversed', processing: 'processing' };
+/** What an event says, in our terms: a payment update, an account update, or nothing we use. */
 export function readWebhook(evt) {
+  if (payoutConfig().provider === 'demo') {
+    // { id, type: 'payment.updated', data: { id, status: paid|failed|returned|processing, trace_number, failure_reason } }
+    const d = evt?.data;
+    if (evt?.type !== 'payment.updated' || !Object.hasOwn(DEMO_STATUS, String(d?.status))) return { kind: 'other' };
+    return { kind: 'payout', id: String(d.id), provider_status: d.status, status: DEMO_STATUS[d.status], bank_reference: d.trace_number ? String(d.trace_number).slice(0, 60) : null, failure_reason: d.failure_reason ? String(d.failure_reason).slice(0, 200) : null };
+  }
   const o = evt?.data?.object;
   if (!o) return { kind: 'other' };
   if (o.object === 'payout' && String(evt.type).startsWith('payout.')) return { kind: 'payout', id: o.id, account: evt.account || null, ...stripePayoutResult(o) };

@@ -47,7 +47,7 @@ export async function closeDb() { if (pool) { const p = pool; pool = null; await
 
 const txStore = new AsyncLocalStorage(); // the connection of the transaction we are inside, if any
 // Tables without an `id` column: inserts into them do not return one.
-const NO_ID = new Set(['payroll_settings', 'settings', 'owner_settings', 'owner_subscriptions', 'break_reviews', 'login_attempts', 'pending_2fa']);
+const NO_ID = new Set(['payroll_settings', 'tax_profiles', 'settings', 'owner_settings', 'owner_subscriptions', 'break_reviews', 'login_attempts', 'pending_2fa']);
 const sqlCache = new Map();
 /**
  * The SQL in this app is written with `?` placeholders (as in the SQLite version). This turns it into Postgres SQL:

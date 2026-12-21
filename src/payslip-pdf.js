@@ -27,7 +27,7 @@ export function payslipPdf(s) {
   p.text(L, 40, fit(s.hotel.name, 20, 330, true), { size: 20, bold: true, color: '#ffffff' });
   p.text(L, 58, fit([s.hotel.address, s.hotel.city].filter(Boolean).join(', '), 9, 330), { size: 9, color: '#d7efe9' });
   p.text(L, 71, fit(s.hotel.phone ? `Phone ${s.hotel.phone}` : '', 9, 330), { size: 9, color: '#d7efe9' });
-  p.text(R, 40, 'SALARY SLIP', { size: 16, bold: true, color: '#ffffff', align: 'right' });
+  p.text(R, 40, s.payout?.status === 'processed' ? 'SALARY SLIP' : 'PAY STATEMENT', { size: 16, bold: true, color: '#ffffff', align: 'right' });
   p.text(R, 58, monthText(s.period), { size: 10, color: '#d7efe9', align: 'right' });
   p.text(R, 71, `Slip ${s.number}`, { size: 9, color: '#d7efe9', align: 'right' });
   if (s.status !== 'final') { p.text(R, 84, s.status === 'draft' ? 'DRAFT - not approved yet' : 'FOR REVIEW - not approved yet', { size: 8, bold: true, color: '#ffd27a', align: 'right' }); }
@@ -57,33 +57,35 @@ export function payslipPdf(s) {
   // earnings and deductions side by side
   const half = (R - L - 16) / 2; const xE = L; const xD = L + half + 16;
   const head = (x, label) => { p.box(x, y, half, 20, { fill: '#0f3d3e' }); p.text(x + 8, y + 14, label, { size: 9, bold: true, color: '#ffffff' }); p.text(x + half - 8, y + 14, 'Amount', { size: 9, bold: true, color: '#ffffff', align: 'right' }); };
-  head(xE, 'EARNINGS'); head(xD, 'DEDUCTIONS');
+  head(xE, 'EARNINGS'); head(xD, 'TAXES AND DEDUCTIONS');
   let yE = y + 34; let yD = y + 34;
   for (const e of d.earnings) {
     const sub = e.minutes != null ? ` - ${hrs(e.minutes)}${e.rate_cents && !d.rate_changes?.length ? ` x ${usd(e.rate_cents)}` : ''}` : '';
     p.text(xE + 8, yE, fit(`${e.label}${sub}`, 8.5, half - 90), { size: 8.5 }); p.text(xE + half - 8, yE, usd(e.amount_cents), { size: 8.5, align: 'right' });
     p.line(xE, yE + 5, xE + half, yE + 5, { color: '#e5e7eb' }); yE += 17;
   }
-  if (!d.deductions.length) { p.text(xD + 8, yD, 'No deductions', { size: 8.5, color: '#6b7280' }); yD += 17; }
-  for (const x of d.deductions) {
+  const minus = [...(d.taxes || []), ...d.deductions]; // taxes first, then the other deductions
+  if (!minus.length) { p.text(xD + 8, yD, 'No deductions', { size: 8.5, color: '#6b7280' }); yD += 17; }
+  for (const x of minus) {
     p.text(xD + 8, yD, fit(x.label, 8.5, half - 90), { size: 8.5 }); p.text(xD + half - 8, yD, usd(x.amount_cents), { size: 8.5, align: 'right' });
     p.line(xD, yD + 5, xD + half, yD + 5, { color: '#e5e7eb' }); yD += 17;
   }
   y = Math.max(yE, yD) + 4;
   p.text(xE + 8, y, 'Gross salary', { size: 9.5, bold: true }); p.text(xE + half - 8, y, usd(d.gross_cents), { size: 9.5, bold: true, align: 'right' });
-  p.text(xD + 8, y, 'Total deductions', { size: 9.5, bold: true }); p.text(xD + half - 8, y, usd(d.deductions_cents), { size: 9.5, bold: true, align: 'right' });
+  p.text(xD + 8, y, d.tax ? 'Total taxes and deductions' : 'Total deductions', { size: 9.5, bold: true }); p.text(xD + half - 8, y, usd(d.deductions_cents), { size: 9.5, bold: true, align: 'right' });
   y += 16;
   p.box(L, y, R - L, 34, { fill: '#e6f4f1' });
   p.text(L + 12, y + 22, 'NET SALARY (USD)', { size: 11, bold: true, color: '#0f3d3e' });
   p.text(R - 12, y + 23, usd(d.net_cents), { size: 16, bold: true, color: '#0f3d3e', align: 'right' });
   y += 52;
+  if (d.tax?.estimate) { p.text(L, y, fit(`Taxes are estimates from ${d.tax.provider} for testing; they are not an official tax calculation.`, 7.5, R - L), { size: 7.5, color: '#6b7280' }); y += 6; }
   if (d.deductions.some((x) => x.code === 'tax')) { p.text(L, y, fit('Tax lines are amounts set by the payer; they are not an official tax calculation.', 7.5, R - L), { size: 7.5, color: '#6b7280' }); y += 6; }
   y += 8;
 
   // payment
   p.text(L, y, 'PAYMENT', { size: 9, bold: true, color: '#0f3d3e' }); y += 6; p.line(L, y, R, y, { color: '#0f3d3e', width: 0.8 }); y += 16;
   const pay = s.payout;
-  pair(L, y, 'STATUS', pay ? STATUS[pay.status] || pay.status : s.status === 'final' ? 'Approved, not paid yet' : 'Not approved yet', 150);
+  pair(L, y, 'STATUS', pay ? (pay.scheduled ? `Scheduled for ${dateText(pay.scheduled)}` : STATUS[pay.status] || pay.status) : s.status === 'final' ? 'Authorized, not paid yet' : 'Not approved yet', 150);
   pair(L + 160, y, 'PAYMENT DATE', pay?.at ? dateTimeText(pay.at, tz) : s.payout_date ? `Planned ${dateText(s.payout_date)}` : '-', 150);
   pair(L + 320, y, 'METHOD / PAYOUT', pay ? `${pay.method} - ${pay.payout_ref}` : '-', 196);
   if (pay?.reference) p.text(L + 320, y + 36, fit(`Bank reference ${pay.reference}`, 8.5, 196), { size: 8.5, color: '#374151' });
@@ -92,9 +94,9 @@ export function payslipPdf(s) {
   // authorization
   p.text(L, y, 'AUTHORIZATION', { size: 9, bold: true, color: '#0f3d3e' }); y += 6; p.line(L, y, R, y, { color: '#0f3d3e', width: 0.8 }); y += 16;
   if (s.approved_at) {
-    p.text(L, y, fit(`Approved electronically by ${s.approved_by} (${s.approved_role || (s.staff.role === 'manager' ? 'Hotel Owner' : 'Hotel Manager')}) on ${dateTimeText(s.approved_at, tz)}`, 9, R - L), { size: 9 });
+    p.text(L, y, fit(`Authorized electronically by ${s.approved_by} (${s.approved_role || (s.staff.role === 'manager' ? 'Hotel Owner' : 'Hotel Manager')}) on ${dateTimeText(s.approved_at, tz)}`, 9, R - L), { size: 9 });
     p.text(L, y + 14, `Verification code ${slipSeal(s)} - confirmed with the approver's password in ShiftDesk.`, { size: 8, color: '#6b7280' });
-  } else p.text(L, y, 'Not approved yet. Figures may still change.', { size: 9, color: '#b45309' });
+  } else p.text(L, y, 'Not authorized yet. Figures may still change.', { size: 9, color: '#b45309' });
 
   // footer
   p.line(L, 752, R, 752, { color: '#e5e7eb' });

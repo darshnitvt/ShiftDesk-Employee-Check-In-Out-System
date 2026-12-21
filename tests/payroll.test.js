@@ -1,10 +1,12 @@
-// Monthly payroll end to end: rules, rates, pay items, calculation from real attendance, review (confirm / dispute),
-// new versions, approval with the password, payment, the PDF salary slip, locks after approval, and who may do what.
+// Payroll end to end: rules, rates, pay items, taxes, calculation from real attendance, the review request, questions,
+// approve / return for correction, new versions, Authorize Payroll with the password, payment, the PDF salary slip, locks after approval, and who may do what.
+import crypto from 'node:crypto';
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import pg from 'pg';
 import { startServer, startDatabase, runScript, Client } from './helpers.js';
-import { calculatePay, payoutDate, usHolidays, parsePeriod, periodFor, periodLabel, frequencyProblem, stateFrom, itemIn } from '../src/payroll.js';
+import { calculatePay, payoutDate, usHolidays, parsePeriod, periodFor, periodLabel, frequencyProblem, stateFrom, itemIn, applyTaxes, reviewWindow } from '../src/payroll.js';
+import { estimateTaxes } from '../src/payroll-tax.js';
 import { CRON_SECRET } from './helpers.js';
 
 const ok = (r, what) => assert.ok(r.status >= 200 && r.status < 300, `${what}: ${r.status} ${JSON.stringify(r.data).slice(0, 400)}`);
@@ -12,6 +14,7 @@ const is = (r, status, what) => assert.equal(r.status, status, `${what}: expecte
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const LAST = (() => { const d = new Date(); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() - 1); return d.toISOString().slice(0, 7); })();
 const weekday = (ymd) => new Date(`${ymd}T12:00:00Z`).getUTCDay();
+const HOOK = 'payroll-hook-secret-0123456789';
 const TEMP = 'Temp12345'; const PW = 'Employee2026x';
 const PNG = `data:image/png;base64,${Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(40)]).toString('base64')}`;
 const PDF = `data:application/pdf;base64,${Buffer.from('%PDF-1.4\n% test file\n%%EOF\n').toString('base64')}`;
@@ -24,7 +27,7 @@ const sql = async (q, args = []) => { const c = new pg.Client(database.url); awa
 before(async () => {
   database = await startDatabase({ maxConnections: 2 });
   await runScript('migrate.js', [], { DATABASE_URL: database.url });
-  srv = await startServer({ database, env: { DEMO_PAYOUT_DELAY_MS: '200' } });
+  srv = await startServer({ database, env: { DEMO_PAYOUT_DELAY_MS: '200', PAYROLL_WEBHOOK_SECRET: HOOK } });
   const c = () => new Client(srv.base);
   mgr = c(); other = c(); owner = c(); owner2 = c(); admin = c(); emp = c();
   await mgr.login('olivia_manager_seasidegrandhotel@shiftdesk', 'Manager@123');
@@ -82,10 +85,25 @@ describe('rates and pay items', () => {
   });
   it('allowances and deductions are added for chosen months', async () => {
     ok(await mgr.post(`/api/payroll/people/${S.tess}/items`, { type: 'earning', category: 'allowance', label: 'Meal allowance', amount: 50, period_from: LAST, period_to: LAST }), 'allowance');
-    ok(await mgr.post(`/api/payroll/people/${S.tess}/items`, { type: 'deduction', category: 'tax', label: 'Tax withholding (estimate)', percent: 10, period_from: LAST }), 'tax');
-    is(await mgr.post(`/api/payroll/people/${S.tess}/items`, { type: 'deduction', category: 'tax', label: 'Bad', percent: 150, period_from: LAST }), 400, 'over 100%');
+    ok(await mgr.post(`/api/payroll/people/${S.tess}/items`, { type: 'deduction', category: 'benefit', label: 'Health plan', percent: 10, period_from: LAST }), 'benefit');
+    is(await mgr.post(`/api/payroll/people/${S.tess}/items`, { type: 'deduction', category: 'tax', label: 'Tax by hand', percent: 10, period_from: LAST }), 400, 'the provider calculates taxes');
+    is(await mgr.post(`/api/payroll/people/${S.tess}/items`, { type: 'deduction', category: 'benefit', label: 'Bad', percent: 150, period_from: LAST }), 400, 'over 100%');
     const p = (await mgr.get(`/api/payroll/people/${S.tess}`)).data;
     assert.equal(p.items.length, 2); assert.equal(p.rates[0].hourly, 18);
+  });
+});
+
+describe('tax details (Form W-4)', () => {
+  it('are saved by the person or their payer only', async () => {
+    is(await emp.put('/api/me/tax-profile', { filing_status: 'divorced' }), 400, 'unknown status');
+    is(await emp.put('/api/me/tax-profile', { filing_status: 'single', extra: -5 }), 400, 'negative');
+    const r = await emp.put('/api/me/tax-profile', { filing_status: 'single', extra: 0 }); ok(r, 'own'); assert.equal(r.data.filing_status, 'single');
+    is(await other.put(`/api/payroll/people/${S.tess}/tax-profile`, { filing_status: 'head' }), 403, 'another hotel');
+    is(await mgr.put(`/api/payroll/people/${S.olivia}/tax-profile`, { filing_status: 'head' }), 403, "a manager's own, by the payer route");
+    is(await admin.put(`/api/payroll/people/${S.tess}/tax-profile`, { filing_status: 'head' }), 403, 'super admin');
+    ok(await mgr.put(`/api/payroll/people/${S.tess}/tax-profile`, { filing_status: 'single' }), 'the manager, from the paper form');
+    assert.equal((await emp.get('/api/me/payroll')).data.tax_profile.updated_by, 'Olivia Bennett');
+    assert.ok(JSON.stringify((await emp.get('/api/me/notifications')).data).includes('Your tax details for pay were changed'));
   });
 });
 
@@ -99,25 +117,32 @@ describe('a month of payroll', () => {
     assert.equal(t.totals.payable_minutes, 6 * 510 + 240); // lunch unpaid, coffee paid; the 21st: 4 hours
     assert.equal(t.totals.overtime_minutes, 660);            // 51 hours in the first week: 11 over 40
     assert.equal(t.gross, 720 + 297 + 72 + 50);              // 40 h x $18 + 11 h x $27 + 4 h x $18 + allowance
-    assert.equal(t.deductions, 113.9); assert.equal(t.net, 1025.1);
+    assert.equal(t.taxes, 70.62 + 16.52);                    // Social Security and Medicare; a year at this pay is below the standard deduction, no Florida tax
+    assert.equal(t.deductions, 113.9); assert.equal(t.net, 937.96);
     assert.ok(t.warnings.some((w) => w.code === 'missing_out' && w.date === `${LAST}-20`));
     is(await emp.get(`/api/payslips/${S.slip}`), 404, 'a draft is not shown to the employee');
     assert.equal((await emp.get('/api/me/payroll')).data.statements.length, 0);
     is(await other.get(`/api/payroll/runs/${S.run}`), 404, 'another hotel');
-    is(await mgr.post(`/api/payroll/runs/${S.run}/approve`, { password: 'Manager@123' }), 409, 'approve before review');
+    is(await mgr.post(`/api/payroll/runs/${S.run}/authorize`, { password: 'Manager@123' }), 409, 'authorize before review');
+    is(await mgr.post(`/api/payroll/payslips/${S.slip}/review`, { decision: 'approve' }), 409, 'approve a draft');
   });
-  it('is sent for review; a dispute blocks approval until it is answered', async () => {
+  it('goes to the employee, whose review request with a question reaches the manager', async () => {
     ok(await mgr.post(`/api/payroll/runs/${S.run}/publish`), 'publish');
     const mine = (await emp.get('/api/me/payroll')).data.statements;
-    assert.equal(mine.length, 1); assert.equal(mine[0].can_respond, true);
-    is(await emp.post(`/api/me/payslips/${S.slip}/dispute`, { message: 'no' }), 400, 'too short');
-    is(await emp.post(`/api/me/payslips/${S.slip}/dispute`, { message: 'Wrong hours on the 20th', file: { name: 'x.exe', data: 'data:application/octet-stream;base64,TVqQAAMAAAAEAAAA' } }), 400, 'not a PDF or image');
-    ok(await emp.post(`/api/me/payslips/${S.slip}/dispute`, { message: 'I worked on the 20th until 6 PM but forgot to check out.', file: { name: 'schedule.png', data: PNG } }), 'dispute with a file');
-    is(await emp.post(`/api/me/payslips/${S.slip}/confirm`), 409, 'confirm with an open dispute');
+    assert.equal(mine.length, 1); assert.equal(mine[0].can_request, true);
+    const v = (await emp.get(`/api/payslips/${S.slip}`)).data;
+    assert.equal(v.can_request, true); assert.equal(v.can_review, false); assert.ok(v.data.taxes.some((x) => x.code === 'social_security'));
+    const url = `/api/me/payslips/${S.slip}/review-request`;
+    is(await emp.post(url, { message: 'no' }), 400, 'too short');
+    is(await emp.post(url, { file: { name: 'schedule.png', data: PNG } }), 400, 'a file without a question');
+    is(await emp.post(url, { message: 'Wrong hours on the 20th', file: { name: 'x.exe', data: 'data:application/octet-stream;base64,TVqQAAMAAAAEAAAA' } }), 400, 'not a PDF or image');
+    is(await mgr.post(url, {}), 403, 'the manager for the employee');
+    ok(await emp.post(url, { message: 'I worked on the 20th until 6 PM but forgot to check out.', file: { name: 'schedule.png', data: PNG } }), 'request with a question');
+    is(await emp.post(url, {}), 409, 'again with an open question');
     const bell = (await mgr.get('/api/notifications')).data;
     assert.ok(bell.some((n) => n.type === 'payroll_dispute'), 'the manager is told');
-    assert.ok(bell.some((n) => n.title === `Tess Walker disputes their ${periodLabel(LAST)} pay` && /1 file attached/.test(n.message)), 'and gets a message');
-    assert.ok((await emp.get('/api/me/notifications')).data.messages.some((m) => m.title === 'Your dispute was sent'), 'the employee hears it was sent');
+    assert.ok(bell.some((n) => n.title === `Tess Walker's ${periodLabel(LAST)} payroll is ready for review` && /1 file attached/.test(n.message)), 'and gets a message');
+    assert.ok((await emp.get('/api/me/notifications')).data.messages.some((m) => m.title === 'Your payroll review request was sent'), 'the employee hears it was sent');
     // files: more can be added while it is open, up to 3; the payer and owner can open them, other hotels cannot
     let x = (await emp.get(`/api/payslips/${S.slip}`)).data.disputes[0];
     assert.equal(x.files.length, 1); assert.equal(x.files[0].name, 'schedule.png'); assert.equal(x.can_add_file, true);
@@ -134,48 +159,81 @@ describe('a month of payroll', () => {
     ok(await admin.get(`/api/payroll/dispute-files/${x.files[0].id}`), 'the super admin');
     is(await other.get(`/api/payroll/dispute-files/${x.files[0].id}`), 404, 'another hotel');
     is(await owner2.get(`/api/payroll/dispute-files/${x.files[0].id}`), 404, 'another owner');
-    is(await mgr.post(`/api/payroll/runs/${S.run}/approve`, { password: 'Manager@123' }), 409, 'approve with an open dispute');
-    const d = (await mgr.get(`/api/payroll/runs/${S.run}`)).data.disputes[0];
-    ok(await mgr.post(`/api/payroll/disputes/${d.id}/answer`, { status: 'resolved', answer: 'Added a one-time bonus for the 20th.' }), 'answer');
+    is(await mgr.post(`/api/payroll/runs/${S.run}/authorize`, { password: 'Manager@123' }), 409, 'authorize with an open question');
   });
-  it('can be recalculated after review: a new version, the old one kept', async () => {
+  it('is returned for correction, recalculated as a new version, and approved with an answer', async () => {
+    const review = (c, body, id = S.slip) => c.post(`/api/payroll/payslips/${id}/review`, body);
+    is(await review(emp, { decision: 'approve' }), 403, 'the employee'); is(await review(other, { decision: 'approve' }), 404, 'another hotel');
+    is(await review(admin, { decision: 'approve' }), 403, 'the super admin'); is(await review(mgr, { decision: 'maybe' }), 400, 'unknown decision');
+    is(await review(mgr, { decision: 'return' }), 400, 'return without a reason');
+    is(await review(mgr, { decision: 'approve' }), 400, 'approve without answering the question');
+    ok(await review(mgr, { decision: 'return', note: 'The hours of the 20th are missing.' }), 'return');
+    assert.ok((await emp.get('/api/me/notifications')).data.messages.some((m) => m.title === `Your ${periodLabel(LAST)} payroll is being corrected`));
+    is(await mgr.post(`/api/payroll/runs/${S.run}/authorize`, { password: 'Manager@123' }), 409, 'authorize a returned statement');
     ok(await mgr.post(`/api/payroll/people/${S.tess}/items`, { type: 'earning', category: 'bonus', label: 'Hours on the 20th', amount: 162, period_from: LAST, period_to: LAST }), 'bonus');
     const r = await mgr.post(`/api/payroll/runs/${S.run}/calculate`); ok(r, 'recalculate');
     const t = r.data.slips.find((s) => s.staff_id === S.tess);
-    assert.equal(r.data.version, 2); assert.equal(t.version, 2); assert.equal(t.gross, 1301); assert.equal(t.status, 'pending');
-    is(await emp.post(`/api/me/payslips/${S.slip}/confirm`), 409, 'the old version');
+    assert.equal(r.data.version, 2); assert.equal(t.version, 2); assert.equal(t.gross, 1301); assert.equal(t.review, 'none'); assert.equal(t.open_question, true);
+    is(await emp.post(`/api/me/payslips/${S.slip}/review-request`, {}), 409, 'the old version'); is(await review(mgr, { decision: 'approve', note: 'old one' }), 409, 'approve the old version');
     S.slip = t.id;
+    ok(await review(mgr, { decision: 'approve', note: 'Added the hours of the 20th.' }), 'approve with an answer');
     const v = (await emp.get(`/api/payslips/${S.slip}`)).data;
-    assert.equal(v.versions.length, 2); assert.equal(v.can_respond, true);
-    ok(await emp.post(`/api/me/payslips/${S.slip}/confirm`), 'confirm');
+    assert.equal(v.versions.length, 2); assert.equal(v.review, 'approved'); assert.equal(v.disputes[0].status, 'resolved'); assert.equal(v.disputes[0].answer, 'Added the hours of the 20th.');
   });
-  it('is approved with the password, then locked, and paid', async () => {
-    is(await admin.post(`/api/payroll/runs/${S.run}/approve`, { password: 'Admin@123' }), 403, 'super admin');
-    is(await mgr.post(`/api/payroll/runs/${S.run}/approve`, { password: 'wrong-pass1' }), 400, 'wrong password');
-    const r = await mgr.post(`/api/payroll/runs/${S.run}/approve`, { password: 'Manager@123' }); ok(r, 'approve');
-    assert.equal(r.data.status, 'approved'); assert.equal(r.data.approved_by, 'Olivia Bennett');
-    const { rules } = (await mgr.get('/api/payroll/settings')).data;
-    assert.equal(r.data.payout_date, payoutDate(LAST, rules.employee_payday));
+  it('a question after the approval takes it back; the same figures keep their review when recalculated', async () => {
+    const url = `/api/me/payslips/${S.slip}/review-request`;
+    is(await emp.post(url, {}), 409, 'already approved');
+    ok(await emp.post(url, { message: 'Is the health plan right?' }), 'one more question');
+    is(await mgr.post(`/api/payroll/runs/${S.run}/authorize`, { password: 'Manager@123' }), 409, 'authorize');
+    const x = (await mgr.get(`/api/payroll/runs/${S.run}`)).data.disputes.find((d) => d.status === 'open');
+    ok(await mgr.post(`/api/payroll/disputes/${x.id}/answer`, { status: 'rejected', answer: 'Yes, it is 10%.' }), 'answer only');
+    ok(await emp.post(url, {}), 'a request without a question'); is(await emp.post(url, {}), 409, 'twice');
+    const r = await mgr.post(`/api/payroll/runs/${S.run}/calculate`); ok(r, 'recalculate, nothing changed');
+    const t = r.data.slips.find((s) => s.staff_id === S.tess);
+    assert.equal(t.version, 3); assert.equal(t.review, 'requested'); S.slip = t.id;
+    is(await emp.post(`/api/payroll/runs/${S.run}/review-all`), 403, 'the employee approves all');
+    const a = await mgr.post(`/api/payroll/runs/${S.run}/review-all`); ok(a, 'approve all');
+    assert.equal(a.data.slips.find((s) => s.staff_id === S.tess).review, 'approved');
+    is(await mgr.post(`/api/payroll/runs/${S.run}/review-all`), 409, 'nothing left');
+    // people who worked without an hourly rate are left for a look at each one
+    const left = a.data.slips.filter((s) => s.review !== 'approved');
+    assert.ok(left.length && left.every((s) => s.warnings.some((w) => w.code === 'no_rate')));
+    for (const s of left) ok(await mgr.post(`/api/payroll/payslips/${s.id}/review`, { decision: 'approve' }), 'one by one');
+    const all = (await mgr.get(`/api/payroll/runs/${S.run}`)).data; assert.equal(all.reviewed, all.people);
+  });
+  it('Authorize Payroll needs the password, submits the payment, and locks the payroll', async () => {
+    is(await admin.post(`/api/payroll/runs/${S.run}/authorize`, { password: 'Admin@123' }), 403, 'super admin');
+    is(await other.post(`/api/payroll/runs/${S.run}/authorize`, { password: 'Manager@123' }), 404, 'another hotel');
+    is(await mgr.post(`/api/payroll/runs/${S.run}/authorize`, { password: 'wrong-pass1' }), 400, 'wrong password');
+    const r = await mgr.post(`/api/payroll/runs/${S.run}/authorize`, { password: 'Manager@123', when: 'now' }); ok(r, 'authorize');
+    assert.equal(r.data.status, 'approved'); assert.equal(r.data.approved_by, 'Olivia Bennett'); assert.equal(r.data.result.sent, 1);
+    is(await mgr.post(`/api/payroll/runs/${S.run}/authorize`, { password: 'Manager@123' }), 409, 'twice');
     // locked
     is(await mgr.post(`/api/payroll/runs/${S.run}/calculate`), 409, 'recalculate');
-    is(await mgr.post(`/api/payroll/people/${S.tess}/rates`, { hourly: 25, overtime: 37.5, effective_from: `${LAST}-15` }), 409, 'rate in an approved month');
-    is(await mgr.post(`/api/payroll/people/${S.tess}/items`, { type: 'earning', category: 'bonus', label: 'Late bonus', amount: 10, period_from: LAST }), 409, 'item in an approved month');
-    // paid (today is after the pay day, or paid now)
-    ok(await mgr.post(`/api/payroll/runs/${S.run}/pay`, { password: 'Manager@123' }), 'pay');
-    await sleep(300); await mgr.post('/api/payouts/refresh');
-    const done = (await mgr.get(`/api/payroll/runs/${S.run}`)).data;
-    const t = done.slips.find((s) => s.staff_id === S.tess);
-    assert.equal(t.payout_status, 'processed'); assert.ok(done.paid_at, 'run marked paid');
-    const paid = (await mgr.get('/api/payouts')).data.payouts.find((p) => p.staff_id === S.tess && p.period === LAST);
-    assert.equal(paid.amount, 1301 - 130.1);
+    is(await emp.post(`/api/me/payslips/${S.slip}/review-request`, { message: 'Too late now' }), 409, 'a question after it');
+    is(await mgr.post(`/api/payroll/people/${S.tess}/rates`, { hourly: 25, overtime: 37.5, effective_from: `${LAST}-15` }), 409, 'rate in an authorized month');
+    is(await mgr.post(`/api/payroll/people/${S.tess}/items`, { type: 'earning', category: 'bonus', label: 'Late bonus', amount: 10, period_from: LAST }), 409, 'item in an authorized month');
+    const before = (await emp.get(`/api/payslips/${S.slip}/pdf`)).data; assert.match(before, /PAY STATEMENT/);
+  });
+  it('the provider\'s signed webhook confirms the payment; the salary slip and history show it', async () => {
+    const [p] = await sql('SELECT id, provider_payout_id AS pid FROM payouts WHERE staff_id=$1', [S.tess]);
+    const hook = async (evt, secret = HOOK) => { const raw = JSON.stringify(evt); const t = Math.floor(Date.now() / 1000);
+      const r = await fetch(`${srv.base}/api/webhooks/payroll`, { method: 'POST', headers: { 'content-type': 'application/json', 'payroll-signature': `t=${t},v1=${crypto.createHmac('sha256', secret).update(`${t}.${raw}`).digest('hex')}` }, body: raw });
+      return { status: r.status, data: await r.json() }; };
+    const evt = { id: 'evt_1', type: 'payment.updated', data: { id: p.pid, status: 'paid', trace_number: '021000021234567' } };
+    is(await hook(evt, 'wrong-secret'), 400, 'bad signature'); ok(await hook(evt), 'paid'); assert.equal((await hook(evt)).data.duplicate, true);
+    const done = (await mgr.get(`/api/payroll/runs/${S.run}`)).data; const t = done.slips.find((s) => s.staff_id === S.tess);
+    assert.equal(t.payout_status, 'processed'); assert.equal(t.payout_reference, '021000021234567'); assert.ok(done.paid_at, 'run marked paid');
+    const paid = (await mgr.get('/api/payouts')).data.payouts.find((x) => x.staff_id === S.tess && x.period === LAST);
+    assert.equal(paid.amount, 1071.38); // 1301 - 80.66 Social Security - 18.86 Medicare - 130.10 health plan
     is(await mgr.post('/api/payouts', { staff_id: S.tess, period: LAST, amount: 5 }), 409, 'a second salary for the month');
-    const msgs = (await emp.get('/api/me/notifications')).data.messages.map((m) => m.title);
-    for (const t of [`Your ${periodLabel(LAST)} pay is approved`, 'Your pay is on its way', 'Your pay has been sent', `Your salary slip for ${periodLabel(LAST)} is ready`]) assert.ok(msgs.includes(t), t);
+    const msgs = (await emp.get('/api/me/notifications')).data.messages.map((x) => x.title);
+    for (const x of [`Your ${periodLabel(LAST)} pay is authorized`, 'Your pay is on its way', 'Your pay has been sent', `Your salary slip for ${periodLabel(LAST)} is ready`]) assert.ok(msgs.includes(x), x);
   });
   it('gives the employee a PDF salary slip; others cannot get it', async () => {
     const r = await emp.get(`/api/payslips/${S.slip}/pdf`);
     assert.equal(r.status, 200); assert.equal(r.headers.get('content-type'), 'application/pdf'); assert.match(r.data, /^%PDF-1\.4/);
-    assert.match(r.data, /Tess Walker/); assert.match(r.data, /Approved electronically by Olivia Bennett/); assert.match(r.data, /1,170\.90/);
+    assert.match(r.data, /SALARY SLIP/); assert.match(r.data, /Tess Walker/); assert.match(r.data, /Authorized electronically by Olivia Bennett/); assert.match(r.data, /1,071\.38/); assert.match(r.data, /Social Security/); assert.match(r.data, /021000021234567/);
     is(await other.get(`/api/payslips/${S.slip}/pdf`), 404, 'another hotel');
     is(await owner2.get(`/api/payslips/${S.slip}`), 404, 'another owner');
     ok(await owner.get(`/api/payslips/${S.slip}`), 'the owner');
@@ -184,7 +242,7 @@ describe('a month of payroll', () => {
   it('shows in the super admin overview', async () => {
     const o = (await admin.get(`/api/payroll/overview?period=${LAST}`)).data;
     const h = o.hotels.find((x) => x.id === S.pid);
-    assert.equal(h.employee.length, 1); assert.equal(h.employee[0].status, 'approved'); assert.equal(h.employee[0].net, 1170.9);
+    assert.equal(h.employee.length, 1); assert.equal(h.employee[0].status, 'approved'); assert.equal(h.employee[0].net, 1071.38); assert.equal(h.employee[0].taxes, 99.52);
     assert.ok(o.rate_changes.some((x) => x.name === 'Tess Walker'));
     is(await mgr.get('/api/payroll/overview'), 403, 'manager');
   });
@@ -192,6 +250,40 @@ describe('a month of payroll', () => {
     const r = await owner.post('/api/payroll/runs', { property_id: S.pid, period: LAST, grp: 'manager' }); ok(r, 'owner');
     assert.equal(r.data.grp, 'manager');
     is(await mgr.get(`/api/payroll/runs/${r.data.id}`), 403, 'the manager');
+  });
+});
+
+describe('taxes', () => {
+  const of = (o) => Object.fromEntries(estimateTaxes({ gross_cents: 500000, periods: 12, pay_date: '2026-12-05', state: 'FL', ...o }).lines.map((l) => [l.code, l.amount_cents]));
+  it('follow the federal tables of the pay date, and Form W-4', () => {
+    assert.deepEqual(of({}), { federal_income: 41833, social_security: 31000, medicare: 7250 }); // ($60,000 - $16,100): $1,240 + 12% of $31,500
+    // IRS Publication 15-T (2027), single: $1,280 + 12% of ($60,000 - $8,600 - $20,800) = $4,952 a year; the same with step 2 checked and married
+    assert.equal(of({ pay_date: '2027-01-05' }).federal_income, 41267); assert.equal(of({ pay_date: '2027-01-05', profile: { filing_status: 'married', two_jobs: 1 } }).federal_income, 41267);
+    assert.equal(of({ profile: { filing_status: 'single', dependents_cents: 220000, extra_cents: 2500 } }).federal_income, 23500 + 2500); // $5,020 - $2,200
+    assert.equal(of({ profile: { filing_status: 'single', exempt: 1 } }).federal_income, 0);
+  });
+  it('stop Social Security at the yearly wage base, add 0.9% Medicare, and know state and city tax', () => {
+    assert.equal(of({ ytd_gross_cents: 18400000 }).social_security, 3100); assert.equal(of({ ytd_gross_cents: 19000000 }).social_security, 0);
+    assert.equal(of({ ytd_gross_cents: 19800000 }).medicare, 7250 + 2700);
+    assert.equal(of({ state: 'CA' }).state_income, 15021); assert.equal(of({ state: 'IL' }).state_income, 24750); assert.equal(of({}).state_income, undefined);
+    assert.equal(of({ state: 'NY', city: 'New York, NY' }).local_income, undefined);
+    assert.ok(of({ state: 'NY', city: 'New York, NY', profile: { filing_status: 'single', nyc_resident: 1 } }).local_income > 0);
+    const all = of({ gross_cents: 1000, profile: { filing_status: 'single', extra_cents: 99999 } }); assert.equal(Object.values(all).reduce((a, b) => a + b, 0), 1000); // never more than the pay
+  });
+  it('come before other deductions, and replace tax lines entered by hand', () => {
+    const base = { gross_cents: 10000, warnings: [], deductions: [{ code: 'tax', label: 'By hand', amount_cents: 1000 }, { code: 'advance', label: 'Advance', amount_cents: 9500 }] };
+    const r = applyTaxes(base, { lines: [{ code: 'medicare', label: 'Medicare', amount_cents: 1500 }], notes: [] });
+    assert.equal(r.net_cents, 0); assert.equal(r.taxes_cents, 1500); assert.deepEqual(r.deductions.map((d) => d.code), ['advance']);
+    assert.deepEqual(r.warnings.map((w) => w.code).sort(), ['manual_tax', 'negative']);
+    assert.equal(applyTaxes(base, null).deductions.length, 2);
+  });
+});
+
+describe('the review window', () => {
+  it('closes the day before pay day, but stays open when the statement was ready too late', () => {
+    assert.deepEqual(reviewWindow('2026-12-15', '2026-12-10', '2026-12-14'), { until: '2026-12-14', open: true });
+    assert.equal(reviewWindow('2026-12-15', '2026-12-10', '2026-12-15').open, false);
+    assert.deepEqual(reviewWindow('2026-12-15', '2026-12-14', '2026-12-16'), { until: null, open: true });
   });
 });
 
@@ -250,9 +342,39 @@ describe('pay schedules by state', () => {
     is(clash, 409, 'overlap'); assert.match(clash.data.error, /overlaps/);
     ok(await other.put('/api/payroll/settings', { employee_frequency: 'weekly' }), 'back to weekly');
   });
+  it('sends the statements to the staff by itself when everyone has a rate, and schedules payments for the pay day', async () => {
+    const me = (await other.get('/api/me')).data.user;
+    const run = (await other.get('/api/payroll/runs')).data.find((x) => x.grp === 'employee');
+    const people = (await other.get('/api/payroll/payees')).data.filter((p) => p.active);
+    // worked, but no hourly rate: never approved in bulk
+    ok(await other.post(`/api/payroll/runs/${run.id}/publish`), 'send'); await other.post(`/api/payroll/runs/${run.id}/review-all`);
+    const unrated = (await other.get(`/api/payroll/runs/${run.id}`)).data.slips.filter((s) => s.warnings.some((w) => w.code === 'no_rate'));
+    assert.ok(unrated.length); assert.ok(unrated.every((s) => s.review !== 'approved'));
+    is(await other.post(`/api/payroll/runs/${run.id}/authorize`, { password: 'Manager@123' }), 409, 'authorize with missing rates');
+    for (const p of people) ok(await other.post(`/api/payroll/people/${p.id}/rates`, { hourly: 20, overtime: 30, effective_from: addDays(run.period_start, -30) }), 'rate');
+    await sql('DELETE FROM payslips WHERE run_id=$1', [run.id]); await sql('DELETE FROM payroll_runs WHERE id=$1', [run.id]);
+    ok(await other.put(`/api/payroll/payees/${people[0].id}/bank-account`, { holder_name: people[0].name, account_number: '445566778', bank_code: '021000021', password: 'Manager@123' }), 'bank account');
+    ok(await other.put('/api/payroll/settings', { employee_pay_lag_days: 20 }), 'a pay day after today');
+    await new Client(srv.base).get('/api/cron/maintenance', { authorization: `Bearer ${CRON_SECRET}` });
+    const x = (await other.get('/api/payroll/runs')).data.find((q) => q.grp === 'employee' && q.period === run.period);
+    assert.equal(x.status, 'review'); assert.equal(x.property_id, me.property_id);
+    ok(await other.post(`/api/payroll/runs/${x.id}/review-all`), 'approve all');
+    const a = await other.post(`/api/payroll/runs/${x.id}/authorize`, { password: 'Manager@123' }); ok(a, 'authorize');
+    assert.ok(a.data.payout_date > today()); assert.equal(a.data.result.sent, 1); assert.equal(a.data.result.skipped.length, a.data.slips.filter((s) => s.net > 0).length - 1);
+    const paidOne = a.data.slips.find((s) => s.staff_id === people[0].id);
+    assert.equal(paidOne.payout_status, 'processing'); assert.equal(paidOne.payout_scheduled, a.data.payout_date);
+    ok(await other.post('/api/payouts/refresh'), 'refresh'); await sleep(300);
+    assert.equal((await other.get(`/api/payroll/runs/${x.id}`)).data.slips.find((s) => s.staff_id === people[0].id).payout_status, 'processing', 'not paid before the day');
+    // someone who adds a bank account later is submitted by the daily job
+    const next = a.data.slips.find((s) => s.net > 0 && s.staff_id !== people[0].id);
+    ok(await other.put(`/api/payroll/payees/${next.staff_id}/bank-account`, { holder_name: next.name, account_number: '998877665', bank_code: '021000021', password: 'Manager@123' }), 'second account');
+    await new Client(srv.base).get('/api/cron/maintenance', { authorization: `Bearer ${CRON_SECRET}` });
+    assert.equal((await other.get(`/api/payroll/runs/${x.id}`)).data.slips.find((s) => s.staff_id === next.staff_id).payout_scheduled, a.data.payout_date);
+  });
   it('reminds people who have not answered their statement for two days, once', async () => {
     const me = (await other.get('/api/me')).data.user;
-    const run = (await other.get('/api/payroll/runs')).data.find((x) => x.grp === 'employee' && x.status === 'draft');
+    const older = (await other.get('/api/payroll/periods')).data.periods.filter((x) => x.ended)[1];
+    const run = (await other.post('/api/payroll/runs', { period: older.period })).data;
     ok(await other.post(`/api/payroll/runs/${run.id}/publish`), 'publish');
     const old = new Date(Date.now() - 3 * 86400000).toISOString();
     await sql('UPDATE payroll_runs SET published_at=$1 WHERE id=$2', [old, run.id]);
