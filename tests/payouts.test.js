@@ -3,7 +3,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { startServer, Client } from './helpers.js';
+import { startServer, Client, approveAccount } from './helpers.js';
 
 const ok = (r, what) => assert.ok(r.status >= 200 && r.status < 300, `${what}: ${r.status} ${JSON.stringify(r.data).slice(0, 300)}`);
 const is = (r, status, what) => assert.equal(r.status, status, `${what}: expected ${status}, got ${r.status} ${JSON.stringify(r.data).slice(0, 300)}`);
@@ -68,6 +68,16 @@ describe('bank accounts', () => {
     assert.ok(JSON.stringify(n).includes('Your bank account for pay was changed'));
     ok(await emp.put('/api/me/bank-account', { ...ACCOUNT, password: PW }), 'back to the first account');
   });
+  it('of employees are approved by the owner before any pay goes to them', async () => {
+    const of = async () => (await owner.get('/api/payroll/payees')).data.find((p) => p.id === S.tess).account;
+    const url = `/api/payroll/payees/${S.tess}/bank-account/approve`; const a = await of();
+    assert.equal(a.needs_owner, true); assert.match(JSON.stringify((await owner.get('/api/notifications')).data), /Approve Tess Walker's bank account/);
+    const early = await mgr.post('/api/payouts', { staff_id: S.tess, period: MONTH, amount: 100 }); is(early, 409, 'pay before approval'); assert.match(early.data.error, /owner has not approved/);
+    is(await mgr.post(url, { account_id: a.id, password: 'Manager@123' }), 403, 'the manager'); is(await emp.post(url, { account_id: a.id, password: PW }), 403, 'the employee');
+    is(await owner2.post(url, { account_id: a.id, password: 'Owner@123' }), 403, "another hotel's owner"); is(await owner.post(url, { account_id: a.id, password: 'nope12345' }), 400, 'wrong password');
+    is(await owner.post(url, { account_id: a.id - 1, password: 'Owner@123' }), 409, 'an account that was replaced');
+    await approveAccount(owner, S.tess); assert.equal((await of()).needs_owner, false); is(await owner.post(url, { account_id: a.id, password: 'Owner@123' }), 409, 'twice');
+  });
   it('fail the bank check for a demo account ending in 9999', async () => {
     const r = await owner.put(`/api/payroll/payees/${S.olivia}/bank-account`, { holder_name: 'Olivia Bennett', account_number: '5555559999', bank_code: '021000021', password: 'Owner@123' });
     ok(r, 'saved'); assert.equal(r.data.status, 'failed');
@@ -93,8 +103,10 @@ describe('a payout from start to finish', () => {
   it('is authorized only with the password, by someone who handles this pay', async () => {
     is(await other.post(`/api/payouts/${S.p1}/authorize`, { password: 'Manager@123' }), 404, 'another hotel cannot see it');
     is(await emp.post(`/api/payouts/${S.p1}/authorize`, { password: PW }), 403, 'employee');
-    is(await mgr.post(`/api/payouts/${S.p1}/authorize`, { password: 'nope12345' }), 400, 'wrong password');
-    const r = await mgr.post(`/api/payouts/${S.p1}/authorize`, { password: 'Manager@123' }); ok(r, 'authorize');
+    is(await owner.post(`/api/payouts/${S.p1}/authorize`, { password: 'nope12345' }), 400, 'wrong password');
+    is(await mgr.post(`/api/payouts/${S.p1}/authorize`, { password: 'Manager@123' }), 403, 'a payment outside payroll, by the manager');
+    assert.equal((await mgr.get(`/api/payouts/${S.p1}`)).data.can_authorize, false); assert.match(JSON.stringify((await owner.get('/api/notifications')).data), /\$1,850\.50 to Tess Walker waits for you/);
+    const r = await owner.post(`/api/payouts/${S.p1}/authorize`, { password: 'Owner@123' }); ok(r, 'authorize');
     assert.equal(r.data.status, 'processing'); assert.ok(r.data.provider_payout_id);
     is(await mgr.post(`/api/payouts/${S.p1}/authorize`, { password: 'Manager@123' }), 409, 'twice');
     is(await mgr.post(`/api/payouts/${S.p1}/cancel`), 409, 'cancel once sent');
@@ -127,14 +139,15 @@ describe('a payout from start to finish', () => {
 
 describe('failed payouts', () => {
   it('are reported, and can be prepared again to a corrected account', async () => {
-    ok(await emp.put('/api/me/bank-account', { ...ACCOUNT, account_number: '44440000', password: PW }), 'demo account that fails');
+    ok(await emp.put('/api/me/bank-account', { ...ACCOUNT, account_number: '44440000', password: PW }), 'demo account that fails'); await approveAccount(owner, S.tess);
     const r = await mgr.post('/api/payouts', { staff_id: S.tess, period: LAST_MONTH, amount: 300 }); ok(r, 'prepare');
-    ok(await mgr.post(`/api/payouts/${r.data.id}/authorize`, { password: 'Manager@123' }), 'authorize');
+    ok(await owner.post(`/api/payouts/${r.data.id}/authorize`, { password: 'Owner@123' }), 'authorize');
     await sleep(400); await mgr.post('/api/payouts/refresh');
     const f = (await mgr.get(`/api/payouts/${r.data.id}`)).data;
     assert.equal(f.status, 'failed'); assert.ok(f.failure_reason);
     assert.ok(JSON.stringify((await emp.get('/api/me/notifications')).data).includes('Your pay could not be sent'));
     ok(await emp.put('/api/me/bank-account', { ...ACCOUNT, password: PW }), 'corrected account');
+    is(await mgr.post(`/api/payouts/${r.data.id}/retry`), 409, 'the changed account is not approved yet'); await approveAccount(owner, S.tess);
     const again = await mgr.post(`/api/payouts/${r.data.id}/retry`); ok(again, 'retry');
     assert.equal(again.data.status, 'awaiting_authorization'); assert.equal(again.data.retry_of, f.reference);
     is(await mgr.post(`/api/payouts/${r.data.id}/retry`), 409, 'retry twice');

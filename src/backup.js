@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { db, tx, DATA_DIR, IS_SERVERLESS } from './db.js';
+import { db, tx, DATA_DIR, IS_SERVERLESS, encryptBuffer, decryptBuffer } from './db.js';
 
 /** Every table, parents before children. login_attempts, pending_2fa and error_log are short-lived and not backed up. */
 export const TABLES = ['settings', 'plans', 'properties', 'users', 'departments', 'designations', 'staff', 'staff_assignments', 'events',
@@ -39,7 +39,16 @@ export async function exportData() {
   return out;
 }
 export const compress = (data) => zlib.gzipSync(Buffer.from(JSON.stringify(data)), { level: 9 });
-export function decompress(buf) {
+/** Backup files are encrypted with the app's secret key: the file alone reveals nothing, and without the key it cannot be opened. */
+const SEALED = Buffer.from('SHIFTDESK-ENC1\n');
+export const seal = (buf) => Buffer.concat([SEALED, encryptBuffer(buf)]);
+function unseal(buf) {
+  if (!buf.subarray(0, SEALED.length).equals(SEALED)) return buf; // an older backup, not encrypted
+  try { return decryptBuffer(buf.subarray(SEALED.length)); }
+  catch { throw new Error('This backup cannot be opened: it is damaged, or it was made with another secret key (SHIFTDESK_SECRET_KEY_HEX)'); }
+}
+export function decompress(file) {
+  const buf = unseal(file);
   const text = (buf[0] === 0x1f && buf[1] === 0x8b ? zlib.gunzipSync(buf) : buf).toString('utf8');
   const data = JSON.parse(text);
   if (data?.format !== FORMAT || typeof data.tables !== 'object') throw new Error('This file is not a ShiftDesk backup');
@@ -66,7 +75,7 @@ export async function importData(data, { onTable, replace = false } = {}) {
   }
   const counts = {};
   await tx(async () => {
-    if (replace) await db.exec(`TRUNCATE ${[...TABLES, 'login_attempts', 'pending_2fa'].join(', ')} RESTART IDENTITY CASCADE`);
+    if (replace) await db.exec(`SET LOCAL shiftdesk.audit_maintenance='on'; TRUNCATE ${[...TABLES, 'login_attempts', 'pending_2fa'].join(', ')} RESTART IDENTITY CASCADE`);
     await db.exec('SET CONSTRAINTS ALL DEFERRED'); // users and properties point at each other
     for (const t of TABLES) {
       const src = data.tables[t];
@@ -110,7 +119,7 @@ const SUPA_URL = () => process.env.SUPABASE_URL?.replace(/\/+$/, '');
 const SUPA_KEY = () => process.env.SUPABASE_SERVICE_ROLE_KEY;
 const BUCKET = () => process.env.SUPABASE_BACKUP_BUCKET || 'backups';
 const LOCAL_DIR = path.join(DATA_DIR, 'backups');
-export const NAME_RE = /^shiftdesk-[a-z0-9-]+\.json\.gz$/;
+export const NAME_RE = /^shiftdesk-[a-z0-9-]+\.json\.gz(\.enc)?$/;
 export const useSupabase = () => !!(SUPA_URL() && SUPA_KEY());
 export const storageLabel = () => (useSupabase() ? `Supabase Storage, bucket "${BUCKET()}"` : `Local folder ${LOCAL_DIR}`);
 const kindOf = (name) => (name.includes('-auto-') ? 'Automatic' : name.includes('-before-') ? 'Before restore' : 'Manual');
@@ -131,8 +140,8 @@ function ensureStorage() {
 /** Saves a backup file. Returns its name. */
 export async function saveBackup(kind, buf) {
   ensureStorage();
-  const name = `shiftdesk-${kind}-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19).toLowerCase()}.json.gz`;
-  if (useSupabase()) await supa('POST', `object/${BUCKET()}/${name}`, buf, { 'Content-Type': 'application/gzip', 'x-upsert': 'true' });
+  const name = `shiftdesk-${kind}-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19).toLowerCase()}.json.gz.enc`;
+  if (useSupabase()) await supa('POST', `object/${BUCKET()}/${name}`, buf, { 'Content-Type': 'application/octet-stream', 'x-upsert': 'true' });
   else { fs.mkdirSync(LOCAL_DIR, { recursive: true }); fs.writeFileSync(path.join(LOCAL_DIR, name), buf); }
   return name;
 }
@@ -163,7 +172,7 @@ export async function deleteBackups(names) {
 
 /** Makes a backup now and stores it. Returns { name, size }. */
 export async function makeBackup(kind) {
-  const buf = compress(await exportData());
+  const buf = seal(compress(await exportData()));
   return { name: await saveBackup(kind, buf), size: buf.length, buf };
 }
 /**

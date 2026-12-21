@@ -3269,19 +3269,21 @@ async function viewSystem(el) {
       </div>
       <div class="grid-2 even">
         <div class="card"><div class="card-head"><div class="grow"><h3>${icon('archive', 'h-ic')}Backups</h3><div class="sub">Automatic copies are made by the scheduled job (all from the last 2 days, then one a day for 30 days) · ${fBytes(d.storage.backups_size)} in total</div></div>
-          <a class="btn btn-sm" href="/api/admin/backup" download>${icon('download')}Download a fresh copy</a></div>
+          <button class="btn btn-sm" data-backup="">${icon('download')}Download a fresh copy</button></div>
           ${d.backups.length ? `<div class="table-wrap"><table class="table compact"><thead><tr><th>Backup</th><th>Type</th><th class="right">Size</th><th></th></tr></thead><tbody>${d.backups.slice(0, 30).map((b) => `<tr><td><span class="n2">${esc(fDateTime(b.created_at, tz))}</span><span class="s mono-sm">${esc(b.name)}</span></td>
-            <td>${esc(b.kind)}</td><td class="right num">${fBytes(b.size)}</td><td class="right"><a class="btn btn-sm btn-ghost" href="/api/admin/backups/file?name=${encodeURIComponent(b.name)}" download>${icon('download')}Download</a></td></tr>`).join('')}</tbody></table></div>`
+            <td>${esc(b.kind)}</td><td class="right num">${fBytes(b.size)}</td><td class="right"><button class="btn btn-sm btn-ghost" data-backup="${esc(b.name)}">${icon('download')}Download</button></td></tr>`).join('')}</tbody></table></div>`
     : emptyState('No backups yet', 'archive', 'Select "Back up now" to make the first one.')}
-          ${d.storage.error ? `<p class="hint card-pad">${icon('alert')} Backup storage problem: ${esc(d.storage.error)}</p>` : ''}<p class="hint card-pad">${icon('alert')} Backups are compressed .json.gz files. Download one now and then and keep it somewhere else as well.</p></div>
+          ${d.storage.error ? `<p class="hint card-pad">${icon('alert')} Backup storage problem: ${esc(d.storage.error)}</p>` : ''}<p class="hint card-pad">${icon('alert')} Backups are encrypted with the site's secret key. Download one now and then and keep it somewhere else, and keep the secret key in a password manager: a backup cannot be opened without it.</p></div>
         <div class="card"><div class="card-head"><div class="grow"><h3>${icon('alert', 'h-ic')}Recent errors</h3><div class="sub">The latest server errors (the newest 200 are kept)</div></div>${d.errors.length ? pill('late', `${d.errors.length}`) : pill('on_duty', 'None')}</div>
           ${d.errors.length ? `<ul class="feed">${d.errors.map((e) => `<li><span class="ic out">${icon('alert')}</span><div class="grow"><div class="what"><code>${esc(e.where)}</code></div><div class="when">${esc(fDateTime(e.at, tz))} · ${esc(e.message)}</div></div></li>`).join('')}</ul>` : emptyState('No errors', 'check', 'The server has not reported any errors.')}
           <div class="card-head"><h3>Security measures</h3></div>
           <ul class="sec-list pad">${[['lock', 'Passwords hashed with scrypt and a per-user salt'], ['key', `Sign-in sessions expire after ${S.settings.session_hours} hours`], ['shield', 'Managers see only their own property; employees only their own records'],
-    ['alert', 'Sign-in locks for 15 minutes after 5 failed attempts'], ['clock', 'Punch times come from the server clock, not the device'], ['pin', 'Check-in and check-out only during the shift and at the hotel; the position itself is not stored'], ['history', 'Every change and correction is recorded in the audit logs']]
+    ['alert', 'Sign-in locks for 15 minutes after 5 failed attempts for a username, or 40 from one address'], ['clock', 'Punch times come from the server clock, not the device'], ['pin', 'Check-in and check-out only during the shift and at the hotel; the position itself is not stored'], ['history', 'Every change and correction is recorded in the audit logs']]
     .map(([i, t]) => `<li>${icon(i)}<span>${esc(t)}</span></li>`).join('')}</ul></div>
       </div>`;
     $('#sy-refresh').onclick = () => draw().then(() => toast('Health refreshed'));
+    $$('[data-backup]', el).forEach((b) => b.addEventListener('click', () => passwordModal({ title: 'Download a backup', submit: 'Download',
+      sub: 'It holds the data of every hotel, so your password is needed again.', onSubmit: async (body) => { await downloadBackup(b.dataset.backup, body); toast('Backup downloaded'); if (!b.dataset.backup) await draw(); } })));
     $('#sy-backup').onclick = async () => { try { const r = await api('POST', '/api/admin/backups'); toast(`Backup saved: ${r.name}`); draw(); } catch (e) { toast(e.message, 'error'); } };
   };
   await draw();
@@ -3293,6 +3295,15 @@ async function viewSystem(el) {
 const meAvatar = (size = '') => staffAvatar({ id: S.me.staff_id, name: S.me.name, has_photo: S.me.has_photo, photo_at: S.me.photo_at }, size);
 const fMonthDay = (ymd) => fYmd(ymd, { month: 'short', day: 'numeric' });
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+/** Saves a backup file; name '' makes a fresh one first. */
+async function downloadBackup(name, body) {
+  const res = await fetch('/api/admin/backups/download', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, name }) });
+  if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || `The download failed (${res.status})`);
+  const a = document.createElement('a'); a.href = URL.createObjectURL(await res.blob());
+  a.download = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') || '')?.[1] || name || 'shiftdesk-backup.json.gz.enc';
+  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
 
 async function viewEmployeeHome(el) {
   const tz = S.me.timezone;
@@ -3812,7 +3823,7 @@ const payoutPill = (st, scheduled) => (st === 'processing' && scheduled ? pill('
 const REVIEW_PILL = { none: ['', 'No request yet'], requested: ['on_break', 'Review requested'], approved: ['on_duty', 'Approved'], returned: ['late', 'Returned for correction'] };
 const reviewPill = (s) => (s.status === 'draft' ? pill('', 'Draft') : s.open_question && s.review !== 'returned' ? pill('late', 'Question to answer') : pill(...(REVIEW_PILL[s.review] || ['', s.review])));
 const ACCOUNT_PILL = { verified: ['on_duty', 'Ready'], verifying: ['on_break', 'Being checked'], unverified: ['on_break', 'Not finished'], failed: ['late', 'Failed check'] };
-const accountPill = (a) => (a ? pill(...(ACCOUNT_PILL[a.status || a] || ['', a.status || a])) : pill('late', 'No account'));
+const accountPill = (a) => (a?.needs_owner && a.status === 'verified' ? pill('on_break', 'Waiting for the owner') : a ? pill(...(ACCOUNT_PILL[a.status || a] || ['', a.status || a])) : pill('late', 'No account'));
 const ITEM_KINDS = { earning: [['allowance', 'Allowance'], ['bonus', 'Bonus'], ['incentive', 'Incentive'], ['other_earning', 'Other earning']],
   deduction: [['advance', 'Advance repayment'], ['tax', 'Tax withholding'], ['benefit', 'Benefit (e.g. insurance)'], ['other_deduction', 'Other deduction']] };
 /** Worked on a day without an hourly rate: never approved in bulk. */
@@ -3954,7 +3965,7 @@ async function viewPayrollRun(el, id) {
       : inReview ? `${recalc}${canBulk ? `<button class="btn" id="run-all">${icon('check')}<span>Approve all without questions</span></button>` : ''}<button class="btn btn-primary" id="run-authorize" ${blockers.length ? 'disabled' : ''}>${icon('lock')}<span>Authorize Payroll</span></button>`
       : unpaid.length ? `<button class="btn btn-primary" id="run-pay">${icon('card')}<span>Pay the rest</span></button>` : '';
     const total = r.slips.reduce((a, s) => ({ taxes: a.taxes + s.taxes, other: a.other + s.deductions }), { taxes: 0, other: 0 });
-    el.innerHTML = `<a class="back-row" href="#/payroll">${icon('back')}Payroll</a>${pageHead({ eyebrow: r.property_name, title: `${GROUP_LABEL[r.grp]} payroll · ${r.period_label}`,
+    el.innerHTML = `<a class="back-row" href="#/payroll">${icon('back')}Payroll</a>${pageHead({ eyebrow: esc(r.property_name), title: `${GROUP_LABEL[r.grp]} payroll · ${r.period_label}`,
       sub: `Version ${r.version}${r.calculated_at ? ` · calculated ${esc(timeAgo(r.calculated_at))}` : ''}${r.approved_at ? ` · authorized by ${esc(r.approved_by)} ${esc(timeAgo(r.approved_at))}` : ` · pay day ${esc(fYmd(r.pay_date))}`}`, actions })}
       <ol class="pay-steps">${steps}</ol>
       ${r.schedule_problem ? scheduleWarning(r.schedule_problem, GROUP_LABEL[r.grp].toLowerCase()) : ''}
@@ -4147,12 +4158,16 @@ async function personPayModal(id, cfg, done) {
 function bankAccountBox(box, { account: a, cfg, base, who = null, onChange }) {
   const self = !who;
   box.innerHTML = `${a ? `<div class="kv-grid"><div><span>Status</span>${accountPill(a)}</div>${a.account_last4 ? `<div><span>Account</span><b>••${esc(a.account_last4)}</b></div>` : ''}${a.holder_name ? `<div><span>Holder</span><b>${esc(a.holder_name)}</b></div>` : ''}${a.bank_code ? `<div><span>Routing number</span><b>${esc(a.bank_code)}</b></div>` : ''}</div>
+      ${a.needs_owner ? `<p class="hint">${isOwner() ? 'No pay goes to this account until you approve it. Check with the person that it is theirs.' : "The hotel's owner approves new and changed bank accounts before pay is sent to them."}</p>` : ''}
       ${a.status_note ? `<p class="hint">${esc(a.status_note)}</p>` : ''}${a.provider_changed ? '<p class="hint text-warn">Saved with another payment provider: enter it again.</p>' : ''}` : `<p class="muted">${self ? 'No bank account yet. Add one so your pay can be sent.' : `${esc(who)} has no bank account yet.`}</p>`}
-    <div class="row wrap">${cfg.onboarding === 'hosted' ? `<button type="button" class="btn btn-primary" data-bank="connect">${a?.status === 'verified' ? (self ? 'Change bank account on Stripe' : '') : 'Set up with Stripe'}</button>`
+    <div class="row wrap">${isOwner() && a?.needs_owner && a.status === 'verified' ? '<button type="button" class="btn btn-primary" data-bank="approve">Approve account</button>' : ''}${cfg.onboarding === 'hosted' ? `<button type="button" class="btn btn-primary" data-bank="connect">${a?.status === 'verified' ? (self ? 'Change bank account on Stripe' : '') : 'Set up with Stripe'}</button>`
       : `<button type="button" class="btn ${a ? '' : 'btn-primary'}" data-bank="form">${a ? 'Change bank account' : 'Add bank account'}</button>`}
       ${a && a.status !== 'verified' ? '<button type="button" class="btn" data-bank="verify">Check again</button>' : ''}</div>`;
   $$('[data-bank="connect"]', box).forEach((b) => { if (!b.textContent) b.remove(); });
   $('[data-bank="verify"]', box)?.addEventListener('click', async () => { try { const x = await api('POST', `${base}/bank-account/verify`); toast(x.status === 'verified' ? 'The account is ready' : x.status_note || 'Still being checked', x.status === 'failed' ? 'error' : 'ok'); await onChange(); } catch (e) { toast(e.message, 'error'); } });
+  $('[data-bank="approve"]', box)?.addEventListener('click', () => passwordModal({ title: `Approve ${who}'s bank account`, submit: 'Approve account',
+    sub: `Pay will be sent to ${esc(a.holder_name)}, account ending ${esc(a.account_last4)}. Ask ${esc(who)} in person if you are not sure it is theirs.`,
+    onSubmit: async (body) => { await api('POST', `${base}/bank-account/approve`, { ...body, account_id: a.id }); toast('Bank account approved'); await onChange(); } }));
   $('[data-bank="connect"]', box)?.addEventListener('click', () => passwordModal({ title: 'Bank account on Stripe', submit: 'Continue to Stripe',
     sub: `${self ? 'You' : esc(who)} enter${self ? '' : 's'} the bank details on Stripe's secure pages. ShiftDesk never sees the account number.`,
     onSubmit: async (body) => { const x = await api('POST', `${base}/bank-account/connect`, body); window.open(x.url, '_blank', 'noopener'); toast('Stripe opened in a new tab. Come back here when you are done and select "Check again".'); await onChange(); } }));
@@ -4180,7 +4195,7 @@ async function payrollPaymentsTab(box, pid) {
       ${list.map((p) => `<tr><td><b>${esc(p.reference)}</b><div class="hint">${esc(timeAgo(p.created_at))}</div></td><td>${esc(p.staff_name)}<div class="hint">${p.payee_role === 'manager' ? 'Manager' : esc(p.position || 'Employee')} · ••${esc(p.account_last4)}</div></td>
         <td>${esc(monthText(p.period))}<div class="hint">${p.purpose === 'salary' ? 'Salary' : 'Extra payment'}${p.note ? ` · ${esc(p.note)}` : ''}</div></td><td class="right"><b>${money(p.amount)}</b></td>
         <td>${payoutPill(p.status, p.provider_status === 'scheduled' && p.pay_date)}${p.utr ? `<div class="hint">Bank ref ${esc(p.utr)}</div>` : ''}${p.failure_reason ? `<div class="hint text-bad">${esc(p.failure_reason)}</div>` : ''}${p.retried_as ? `<div class="hint">Sent again as ${esc(p.retried_as)}</div>` : ''}</td>
-        <td class="right"><div class="row row-end">${p.can_handle && p.status === 'awaiting_authorization' ? `<button class="btn btn-sm btn-primary" data-auth="${p.id}">Authorize</button><button class="btn btn-sm btn-ghost" data-cancel="${p.id}">Cancel</button>` : ''}
+        <td class="right"><div class="row row-end">${p.can_handle && p.status === 'awaiting_authorization' ? `${p.can_authorize ? `<button class="btn btn-sm btn-primary" data-auth="${p.id}">Authorize</button>` : '<span class="hint">Waiting for the owner</span>'}<button class="btn btn-sm btn-ghost" data-cancel="${p.id}">Cancel</button>` : ''}
           ${p.can_handle && ['failed', 'reversed'].includes(p.status) && !p.retried_as ? `<button class="btn btn-sm" data-retry="${p.id}">Send again</button>` : ''}
           <button class="btn btn-sm btn-ghost btn-icon" data-log="${p.id}" aria-label="History of ${esc(p.reference)}">${icon('history')}</button></div></td></tr>`).join('')}</tbody></table>`
         : emptyState('No payments yet', 'card', 'Authorize a payroll to pay salaries.')}</div></div>`;
@@ -4189,7 +4204,7 @@ async function payrollPaymentsTab(box, pid) {
     $$('[data-auth]', box).forEach((b) => b.addEventListener('click', () => { const p = find(b.dataset.auth); passwordModal({ title: `Authorize ${p.reference}`, submit: `Pay ${money(p.amount)}`,
       sub: `${money(p.amount)} to ${esc(p.staff_name)} (account ••${esc(p.account_last4)}) for ${esc(monthText(p.period))}.`, onSubmit: async (body) => { await api('POST', `/api/payouts/${p.id}/authorize`, body); toast('Payment sent'); await draw(); } }); }));
     $$('[data-cancel]', box).forEach((b) => b.addEventListener('click', () => confirmModal('Cancel this payment?', 'It has not been sent. Nothing is paid.', 'Cancel payment', async () => { await api('POST', `/api/payouts/${b.dataset.cancel}/cancel`); toast('Cancelled'); await draw(); })));
-    $$('[data-retry]', box).forEach((b) => b.addEventListener('click', async () => { try { await api('POST', `/api/payouts/${b.dataset.retry}/retry`); toast('Prepared again: authorize it to send it'); await draw(); } catch (e) { toast(e.message, 'error'); } }));
+    $$('[data-retry]', box).forEach((b) => b.addEventListener('click', async () => { try { await api('POST', `/api/payouts/${b.dataset.retry}/retry`); toast('Prepared again: it is sent once it is authorized'); await draw(); } catch (e) { toast(e.message, 'error'); } }));
     $$('[data-log]', box).forEach((b) => b.addEventListener('click', () => payoutHistoryModal(Number(b.dataset.log))));
     if (list.some((p) => p.status === 'processing' && p.provider_status !== 'scheduled')) refreshPayouts(draw);
   };
@@ -4201,14 +4216,14 @@ async function payoutHistoryModal(id) {
     body: `<ul class="list compact">${p.events.map((e) => `<li class="list-item"><div class="grow"><b>${esc(PAYOUT_PILL[e.status]?.[1] || e.status)}</b> <span class="faint">${esc(fDateTime(e.at, homeTz()))}${e.by_name ? ` · ${esc(e.by_name)}` : ` · ${esc(e.source)}`}</span><div class="hint">${esc(e.detail)}</div></div></li>`).join('')}</ul>` });
 }
 async function oneOffPaymentModal(pid, done) {
-  const people = (await api('GET', `/api/payroll/payees${qs({ property_id: pid })}`)).filter((p) => p.account?.status === 'verified');
-  if (!people.length) { toast('Nobody has a checked bank account yet. Add one under People & rates.', 'error'); return; }
-  openModal({ title: 'One-off payment', sub: 'An extra payment outside the monthly payroll. It waits for your authorization before it is sent.', submit: 'Prepare payment',
+  const people = (await api('GET', `/api/payroll/payees${qs({ property_id: pid })}`)).filter((p) => p.account?.status === 'verified' && !p.account.needs_owner);
+  if (!people.length) { toast('Nobody has a bank account that is checked and approved by the owner yet. See People & rates.', 'error'); return; }
+  openModal({ title: 'One-off payment', sub: isOwner() ? 'An extra payment outside the monthly payroll. It waits for your authorization before it is sent.' : 'An extra payment outside the monthly payroll. The hotel\'s owner authorizes it before it is sent.', submit: 'Prepare payment',
     body: `<div class="form-grid"><div class="field full"><label for="oo-who">Person *</label><select class="select" id="oo-who" name="staff_id">${people.map((p) => `<option value="${p.id}">${esc(p.name)} (••${esc(p.account.account_last4)})</option>`).join('')}</select></div>
       <div class="field"><label for="oo-amt">Amount ($) *</label><input class="input" id="oo-amt" name="amount" type="number" min="1" max="50000" step="0.01" inputmode="decimal" required></div>
       <div class="field"><label for="oo-m">For month *</label><input class="input" id="oo-m" name="period" type="month" max="${esc(monthOf())}" value="${esc(monthOf())}"></div>
       <div class="field full"><label for="oo-note">What is it for? *</label><input class="input" id="oo-note" name="note" maxlength="200" required placeholder="e.g. Holiday bonus"></div></div>`,
-    onSubmit: async (f, close) => { await api('POST', '/api/payouts', { staff_id: Number(f.elements.staff_id.value), amount: f.elements.amount.value, period: f.elements.period.value, purpose: 'adjustment', note: val(f, 'note') }); close(); toast('Prepared: select Authorize to send it'); await done(); } });
+    onSubmit: async (f, close) => { await api('POST', '/api/payouts', { staff_id: Number(f.elements.staff_id.value), amount: f.elements.amount.value, period: f.elements.period.value, purpose: 'adjustment', note: val(f, 'note') }); close(); toast(isOwner() ? 'Prepared: select Authorize to send it' : 'Prepared: the owner is asked to authorize it'); await done(); } });
 }
 
 /** Authorized payroll over several months: by pay period, person and (for owners) hotel. */
@@ -4291,6 +4306,7 @@ async function payrollRulesTab(box, pid) {
       <div class="field"><label for="ru-ws">The workweek starts on</label><select class="select" id="ru-ws" name="week_starts">${DAYS_LONG.map((n, i) => `<option value="${i}" ${r.week_starts === i ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
       <div class="field full"><span class="label">Paid leave types</span>${checks('paid_leave_types', d.leave_types, r.paid_leave_types)}<span class="hint">Approved leave of these types is paid at the regular rate. Unpaid leave is never paid.</span></div>
       <div class="field"><label for="ru-lh">Paid leave hours per day</label><input class="input" id="ru-lh" name="leave_hours_per_day" type="number" min="0" max="24" value="${r.leave_hours_per_day}"></div>
+      <div class="field"><label for="ru-limit">Most a manager can authorize per person ($)</label><input class="input" id="ru-limit" name="manager_pay_limit" type="number" min="0" max="50000" value="${r.manager_pay_limit}" ${isOwner() ? '' : 'disabled'}><span class="hint">${isOwner() ? 'You authorize a payroll when someone would get more than this. You always approve new bank accounts and payments outside payroll.' : 'Set by the owner, who authorizes anything above it.'}</span></div>
     </div>${d.can_edit ? '<div class="error-box hidden" data-error role="alert"></div><div class="row row-end"><button class="btn btn-primary" type="submit">Save pay rules</button></div>' : ''}</form>`;
   const f = $('#rules-form', box);
   const RANK = { weekly: 52, biweekly: 26, semimonthly: 24, monthly: 12 }; const FTEXT = Object.fromEntries(d.frequencies.map((x) => [x.key, x.label]));
@@ -4315,7 +4331,7 @@ async function payrollRulesTab(box, pid) {
       biweekly_anchor: f.elements.biweekly_anchor.value || r.biweekly_anchor, employee_payday: num('employee_payday'), short_break_paid_minutes: num('short_break_paid_minutes'), overtime_weekly_hours: num('overtime_weekly_hours'),
       overtime_daily_hours: num('overtime_daily_hours'), week_starts: num('week_starts'), leave_hours_per_day: num('leave_hours_per_day'),
       paid_breaks: $$('input[name=paid_breaks]:checked', f).map((c) => c.value), paid_leave_types: $$('input[name=paid_leave_types]:checked', f).map((c) => c.value) };
-    if (d.can_edit_manager_payday) Object.assign(body, { manager_payday: num('manager_payday'), manager_frequency: f.elements.manager_frequency.value, manager_pay_lag_days: num('manager_pay_lag_days') });
+    if (d.can_edit_manager_payday) Object.assign(body, { manager_payday: num('manager_payday'), manager_frequency: f.elements.manager_frequency.value, manager_pay_lag_days: num('manager_pay_lag_days'), manager_pay_limit: num('manager_pay_limit') });
     const err = $('[data-error]', f); err.classList.add('hidden');
     try { const x = await api('PUT', '/api/payroll/settings', body); toast(x.problems?.length ? 'Pay rules saved, but the pay schedule is below the state rule' : 'Pay rules saved', x.problems?.length ? 'error' : 'ok'); await payrollRulesTab(box, pid); } catch (x) { err.textContent = x.message; err.classList.remove('hidden'); }
   });

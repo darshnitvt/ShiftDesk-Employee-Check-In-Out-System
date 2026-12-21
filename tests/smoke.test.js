@@ -188,9 +188,10 @@ describe('4. Super Admin panel', () => {
     const r = await admin.post('/api/admin/backups'); ok(r, 'backup'); assert.match(r.data.name, /^shiftdesk-manual-/);
     const h = await admin.get('/api/admin/health');
     assert.ok(h.data.backups.some((b) => b.name === r.data.name));
-    const file = await admin.get(`/api/admin/backups/file?name=${encodeURIComponent(r.data.name)}`);
+    const get = (name, password = 'Admin@123') => admin.post('/api/admin/backups/download', { name, password });
+    is(await get(r.data.name, 'wrong-pass1'), 400, 'download without the password'); const file = await get(r.data.name);
     is(file, 200, 'download'); assert.match(file.headers.get('content-disposition'), /attachment/);
-    is(await admin.get('/api/admin/backups/file?name=..%2Fshiftdesk.db'), 404, 'path in backup name refused');
+    is(await get('../shiftdesk.db'), 404, 'path in backup name refused');
   });
   it('saves platform settings', async () => {
     const cur = (await admin.get('/api/settings')).data;

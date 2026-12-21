@@ -348,6 +348,11 @@ CREATE TABLE IF NOT EXISTS payee_accounts (
   active INTEGER NOT NULL DEFAULT 1, created_by INTEGER REFERENCES users(id) DEFERRABLE INITIALLY IMMEDIATE, created_at TEXT COLLATE "C" NOT NULL,
   verified_at TEXT COLLATE "C", replaced_at TEXT COLLATE "C"
 );
+-- 1: entered or changed by someone other than the hotel's owner, and no pay goes to it until the owner approves it.
+-- (Accounts saved before this column existed stay usable.)
+ALTER TABLE payee_accounts ADD COLUMN IF NOT EXISTS needs_owner INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE payee_accounts ADD COLUMN IF NOT EXISTS approved_by INTEGER REFERENCES users(id) DEFERRABLE INITIALLY IMMEDIATE;
+ALTER TABLE payee_accounts ADD COLUMN IF NOT EXISTS approved_at TEXT COLLATE "C";
 CREATE UNIQUE INDEX IF NOT EXISTS idx_payee_accounts_current ON payee_accounts(staff_id) WHERE active=1;
 -- One payment to one person. Amounts are whole US cents. A payout waits for authorization (with the payer's password),
 -- is then sent to the provider once with its own idempotency key, and follows the provider's status from there.
@@ -387,3 +392,46 @@ ALTER TABLE payee_accounts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE payouts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE payout_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE webhook_events ENABLE ROW LEVEL SECURITY;
+
+-- ---------- protection inside the database ----------
+-- Row level security on every table: Supabase's public Data API then shows and changes nothing. The app connects as the owner of the
+-- tables, which is not affected. A new table must be added here (or beside its CREATE TABLE); a test checks that none is missing.
+ALTER TABLE settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE properties ENABLE ROW LEVEL SECURITY;
+ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE departments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE staff ENABLE ROW LEVEL SECURITY;
+ALTER TABLE events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE audit ENABLE ROW LEVEL SECURITY;
+ALTER TABLE announcements ENABLE ROW LEVEL SECURITY;
+ALTER TABLE leave_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE break_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE plans ENABLE ROW LEVEL SECURITY;
+ALTER TABLE subscriptions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE owner_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE owner_subscriptions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE owner_invoices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE designations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE break_reviews ENABLE ROW LEVEL SECURITY;
+ALTER TABLE correction_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE recovery_codes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE staff_assignments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE login_attempts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE pending_2fa ENABLE ROW LEVEL SECURITY;
+ALTER TABLE error_log ENABLE ROW LEVEL SECURITY;
+-- The audit log only grows: entries cannot be changed or removed, also not by hand. Restoring a backup is the exception; it says so
+-- for its own transaction with SET LOCAL shiftdesk.audit_maintenance='on'.
+CREATE OR REPLACE FUNCTION audit_guard() RETURNS trigger LANGUAGE plpgsql SET search_path = '' AS $$
+BEGIN
+  IF current_setting('shiftdesk.audit_maintenance', true) = 'on' THEN
+    IF TG_OP = 'UPDATE' THEN RETURN NEW; ELSIF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+    RETURN NULL;
+  END IF;
+  RAISE EXCEPTION 'The audit log cannot be changed (% refused)', TG_OP;
+END $$;
+DROP TRIGGER IF EXISTS audit_no_change ON audit;
+CREATE TRIGGER audit_no_change BEFORE UPDATE OR DELETE ON audit FOR EACH ROW EXECUTE FUNCTION audit_guard();
+DROP TRIGGER IF EXISTS audit_no_truncate ON audit;
+CREATE TRIGGER audit_no_truncate BEFORE TRUNCATE ON audit FOR EACH STATEMENT EXECUTE FUNCTION audit_guard();

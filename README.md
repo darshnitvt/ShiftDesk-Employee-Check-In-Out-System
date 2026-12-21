@@ -69,8 +69,9 @@ Employees have no shared password. A manager creates each sign-in (**Staff → t
 `data/all-logins.csv`. To give all employees one shared demo password, run `npm run demo:passwords <password>`; it skips anyone who already chose
 their own. Keep that file private and delete it when you are done. Everyone chooses their own password at first sign-in.
 
-> **Change these passwords straight away.** Until you do, ShiftDesk shows a warning banner, and the owner's
-> dashboard lists every account that still uses its initial password.
+> **These passwords are public.** Each account must choose its own at first sign-in, before anything else works. For a demo on your own
+> computer, `SHIFTDESK_DEMO_PASSWORDS=1` lets accounts keep them (with a warning banner); it is ignored in production.
+> The owner's dashboard lists every account that still uses its initial password.
 
 | Property | City | Time zone | Owner | Manager |
 |---|---|---|---|---|
@@ -184,6 +185,13 @@ The hotel manager runs the employees' payroll; the owner runs the managers'. All
    "held back" payroll for the same period, which is authorized and paid once the question is answered. Authorizing locks the payroll and submits the payments, scheduled for pay day.
 5. **Paid.** When the payment arrives, the salary slip is ready, the person is notified, and the payment and bank references stay in the history. The slip keeps the hotel, manager and approver details from the day it was authorized. Failed payments can be sent again with **Pay the rest**.
 
+**The owner's approval.** So that nobody can invent an employee and pay them alone, a hotel's owner (with their password):
+- approves every new or changed bank account of an employee, whoever entered it, before pay goes to it (**People & rates → Manage pay**). Accounts saved before this rule existed stay usable;
+- authorizes payments made outside payroll. A manager can prepare them, and can send a failed payroll payment again;
+- authorizes a payroll in which someone would get more than the hotel's limit (**Pay rules**, $5,000 per person unless the owner changes it).
+
+What waits for the owner shows in their notifications. A hotel without an owner cannot pay new accounts.
+
 - **People & rates**: regular and overtime hourly rates with a start date and history, allowances, bonuses and deductions, tax details and the bank account.
 - **Reports**: authorized payroll over up to 24 months by pay period, by person and, for owners, by hotel (one or all): hours, gross, taxes, deductions, net and what is paid, with CSV, Excel and PDF export.
 - **Pay rules** per hotel: weekly, every two weeks, twice a month or monthly for each group; pay day; overtime limits; paid breaks and paid leave.
@@ -249,8 +257,8 @@ the API runs as one function (`api/index.js`), sessions, sign-in locks and 2-ste
 - **Back up regularly**:
   - **System Health & Backups** makes and downloads copies on demand; `npm run db:backup` does the same from the command line.
   - `npm run db:restore -- <file> --replace` saves the current data first, then puts the backup in place.
-  - **Keep the secret key safe** (`SHIFTDESK_SECRET_KEY_HEX`, or `data/secret.key` in development). It decrypts the 2-step secrets and the employee documents;
-    without it, everyone with 2-step on needs a reset and the documents can't be opened. It is not inside the backups.
+  - **Keep the secret key safe** (`SHIFTDESK_SECRET_KEY_HEX`, or `data/secret.key` in development). It decrypts **the backups**, the 2-step secrets and the employee documents.
+    Without it, no encrypted backup can be restored. It is not inside the backups: keep a copy in a password manager. Older, unencrypted `.json.gz` backups can still be restored.
   - Backups hold the list of employee documents, not the files. The files are in the private storage bucket (`documents/`), or `data/documents` locally.
 - Run it under a process manager, such as systemd, pm2 or a Windows service, so it restarts automatically.
 
@@ -258,7 +266,7 @@ the API runs as one function (`api/index.js`), sessions, sign-in locks and 2-ste
 - **Passwords:**
   - Hashed with **scrypt** and a per-user salt.
   - A temporary password must be changed at first sign-in.
-  - Accounts still on their initial password are flagged.
+  - Accounts still on a published demo password must change it before anything else works.
 - **Sessions:** random tokens, stored hashed, in **HttpOnly, SameSite=Strict** cookies that expire after 8 hours (adjustable in Platform Settings).
   **My Profile → Where you're signed in** lists each device and can sign out one or all others. HSTS is sent when served over HTTPS.
 - **Access control:**
@@ -266,8 +274,9 @@ the API runs as one function (`api/index.js`), sessions, sign-in locks and 2-ste
   - Pay is visible only to the person, their hotel's manager (employees only), the hotel's owner, and the Super Admin (view only).
 - **2-step verification:** optional, or required by the owner for every manager, using an authenticator app (see above).
 - **Sign-in lockout:** 5 failed attempts within 15 minutes (wrong passwords or wrong codes) lock sign-in for that username from that address for 15 minutes.
+  40 failed attempts from one address, whatever the usernames, lock that address. Each try is counted before it is checked, so sending many at once doesn't help.
   Old failures stop counting after 15 minutes, and the server clears the record of them automatically.
-- **Re-entering your password:** changing your password or turning 2-step off also locks for 15 minutes after 5 wrong current passwords.
+- **Re-entering your password:** needed for money, bank accounts, backup downloads, recovery codes, turning 2-step off and changing the password. They share one lock: 15 minutes after 5 wrong tries.
 - **Forced password change:** after an owner or admin sets someone's password, the server refuses every request except changing it (or signing out) until they choose their own.
 - **Browser protections:**
   - A strict **Content-Security-Policy**, `X-Frame-Options: DENY`, `nosniff` and `no-referrer`.
@@ -281,12 +290,18 @@ the API runs as one function (`api/index.js`), sessions, sign-in locks and 2-ste
   - CSV exports guard against formula injection.
 - **Employee documents:** checked by their content (not the file name), encrypted (AES-256-GCM) before they are stored, and opened only through the server by the employee or their manager.
 - **Payroll:** authorizing, paying and changing a bank account need the password again. An authorized payroll is locked. Provider webhooks must be signed, and each event is handled once.
-- **Audit trail:** every change is recorded.
+- **Two people for risky payments:** the owner approves employees' bank accounts, payments outside payroll and pay above the limit (see Payroll).
+- **Backups:** encrypted (AES-256-GCM) with the secret key, and downloaded only with the password.
+- **Database:**
+  - The connection is encrypted and the server's certificate is checked: Supabase's certificate is built in (`src/supabase-ca.js`), `DATABASE_CA` replaces it, and other servers need a public certificate or `?sslmode=no-verify` in the address.
+  - Row level security is on for every table, so Supabase's public Data API shows nothing.
+- **Audit trail:** every change is recorded. The database refuses to change or remove entries; only restoring a backup replaces them.
 
 ## Project layout
 ```
 server.js          HTTP server, router, auth, API endpoints, notification engine
 src/db.js          PostgreSQL connection, transactions, settings, password hashing, initial data
+src/supabase-ca.js Supabase's public certificate, to check the database connection
 src/schema.sql     the database tables (applied by npm run db:migrate; safe to run again)
 src/documents.js   employee documents: types, checks, encryption and storage
 src/payroll.js     pay calculation: pay periods, state pay schedules, overtime, breaks, leave
@@ -320,7 +335,7 @@ npm run test:smoke  # end-to-end: starts a private server with a fresh demo data
 The smoke test signs in as every role and goes through every module over the API: sign-in and lockout, role separation,
 owners and billing, backups, managers, staff, departments, shifts, check-in, tasks, breaks, leave, corrections, shared
 employees, reports, the audit log and 2-step verification. `tests/serverless.test.js` checks the serverless behaviour: two server instances sharing one database (sessions, lockout, 2-step
-tickets), the scheduled job, backup and restore, and importing an old SQLite file. `tests/employee.test.js` covers the employee panel and the sample-data script. `tests/payroll.test.js` and `tests/payouts.test.js` cover a full month of payroll, taxes,
+tickets), the scheduled job, backup and restore, and importing an old SQLite file. `tests/employee.test.js` covers the employee panel and the sample-data script. `tests/security.test.js` tries what an attacker would: password guessing, broken addresses, demo passwords, backups and direct database access. `tests/payroll.test.js` and `tests/payouts.test.js` cover a full month of payroll, taxes,
 reviews, authorization, webhooks and failed payments. Tests never touch your own database. Run `npm test`
 before every commit.
 

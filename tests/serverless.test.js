@@ -92,7 +92,7 @@ describe('Scheduled job, backups and restore', () => {
   it('makes an automatic backup, then skips the next one within the hour', async () => {
     const r1 = await new Client(srv.base).get('/api/cron/maintenance', { authorization: `Bearer ${CRON_SECRET}` });
     assert.equal(r1.status, 200, JSON.stringify(r1.data));
-    assert.match(r1.data.backup, /^shiftdesk-auto-.*\.json\.gz$/);
+    assert.match(r1.data.backup, /^shiftdesk-auto-.*\.json\.gz\.enc$/);
     const r2 = await new Client(srv.base).get('/api/cron/maintenance', { authorization: `Bearer ${CRON_SECRET}` });
     assert.equal(r2.status, 200); assert.equal(r2.data.backup, undefined);
     const h = await admin.get('/api/admin/health');
@@ -100,9 +100,9 @@ describe('Scheduled job, backups and restore', () => {
   });
 
   it('a downloaded backup restores into an empty database with every row', async () => {
-    const res = await fetch(`${srv.base}/api/admin/backup`, { headers: { cookie: admin.cookie } });
+    const res = await fetch(`${srv.base}/api/admin/backups/download`, { method: 'POST', headers: { cookie: admin.cookie, 'content-type': 'application/json' }, body: JSON.stringify({ password: ADMIN[1] }) });
     assert.equal(res.status, 200);
-    const file = tmpFile('copy.json.gz');
+    const file = tmpFile('copy.json.gz.enc');
     fs.writeFileSync(file, Buffer.from(await res.arrayBuffer()));
     const counts = (await admin.get('/api/admin/health')).data.database.tables;
 
@@ -110,6 +110,7 @@ describe('Scheduled job, backups and restore', () => {
     try {
       const env = { DATABASE_URL: db2.url, SHIFTDESK_DATA_DIR: srv.dataDir };
       await runScript('migrate.js', ['--no-seed'], env);
+      await assert.rejects(runScript('restore.js', [file], { ...env, SHIFTDESK_SECRET_KEY_HEX: 'ab'.repeat(32) }), /another secret key/); // nobody else can open it
       const out = await runScript('restore.js', [file], env);
       assert.match(out, /Restored \d+ rows/);
       // restoring again without --replace is refused: nothing is overwritten

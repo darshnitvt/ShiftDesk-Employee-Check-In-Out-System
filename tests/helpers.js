@@ -36,7 +36,7 @@ function testEnv(extra) {
   for (const k of ['DATABASE_URL_DIRECT', 'DATABASE_CA', 'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_BACKUP_BUCKET', 'VERCEL', 'VERCEL_ENV',
     'SHIFTDESK_SECRET_KEY', 'SHIFTDESK_SECRET_KEY_HEX', 'NODE_OPTIONS']) delete env[k];
   // one connection: PGlite is a single-connection database
-  return { ...env, NODE_ENV: 'test', TRUST_PROXY: '', PG_POOL_MAX: '1', CRON_SECRET, SHIFTDESK_NO_MAINTENANCE: '1', ...extra };
+  return { ...env, NODE_ENV: 'test', TRUST_PROXY: '', PG_POOL_MAX: '1', CRON_SECRET, SHIFTDESK_NO_MAINTENANCE: '1', SHIFTDESK_DEMO_PASSWORDS: '1', ...extra };
 }
 /** Runs a script from scripts/ against a database. Resolves with its output; rejects if it fails. */
 export function runScript(script, args, env) {
@@ -122,6 +122,14 @@ export class Client {
     if (r.status !== 200 || !r.data.user) throw new Error(`Sign-in failed for ${username}: ${r.status} ${JSON.stringify(r.data)}`);
     return r.data.user;
   }
+}
+
+/** The hotel's owner approves the bank account an employee's pay goes to. */
+export async function approveAccount(owner, staffId, password = 'Owner@123') {
+  const p = (await owner.get('/api/payroll/payees')).data.find((x) => x.id === staffId);
+  const r = await owner.post(`/api/payroll/payees/${staffId}/bank-account/approve`, { account_id: p?.account?.id, password });
+  if (r.status !== 200) throw new Error(`Bank account not approved: ${r.status} ${JSON.stringify(r.data)}`);
+  return r.data;
 }
 
 /** Today's local date (YYYY-MM-DD) and the time `minutesAgo` minutes ago (HH:MM) in a time zone. */

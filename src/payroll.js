@@ -38,6 +38,7 @@ export const DEFAULT_POLICY = {
   week_starts: 0,                // 0 = Sunday
   paid_leave_types: ['Annual', 'Sick'],
   leave_hours_per_day: 8,
+  manager_pay_limit: 5000,       // dollars: a manager cannot authorize more than this for one person at a time; the owner does (set by the owner)
 };
 
 // ------------------------------------------------------------------ state pay frequency
@@ -108,6 +109,7 @@ export function cleanPolicy(body, current = DEFAULT_POLICY, { owner = false } = 
     v[k] = [...new Set(body[k])]; return null;
   };
   if ((body.manager_payday !== undefined || body.manager_frequency !== undefined || body.manager_pay_lag_days !== undefined) && !owner) return { error: "Only the owner sets when managers are paid" };
+  if (body.manager_pay_limit !== undefined && !owner) return { error: 'Only the owner sets how much a manager can authorize' };
   for (const k of ['employee_frequency', 'manager_frequency']) {
     if (body[k] === undefined) continue;
     if (!FREQUENCIES.includes(body[k])) return { error: 'Choose weekly, every two weeks, twice a month or monthly' };
@@ -126,6 +128,7 @@ export function cleanPolicy(body, current = DEFAULT_POLICY, { owner = false } = 
     || int('overtime_daily_hours', 0, 24, 'Daily overtime limit') || int('week_starts', 0, 6, 'First day of the workweek')
     || int('leave_hours_per_day', 0, 24, 'Paid leave hours per day')
     || int('employee_pay_lag_days', 1, 20, 'Days until employees are paid') || int('manager_pay_lag_days', 1, 20, 'Days until managers are paid')
+    || int('manager_pay_limit', 0, 50000, 'The most a manager can authorize for one person')
     || list('paid_breaks', BREAK_REASONS, 'Paid breaks') || list('paid_leave_types', LEAVE_TYPES.filter((t) => t !== 'Unpaid'), 'Paid leave');
   return err ? { error: err } : { value: v };
 }

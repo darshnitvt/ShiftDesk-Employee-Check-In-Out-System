@@ -4,6 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { fileURLToPath } from 'node:url';
+import { SUPABASE_CA } from './supabase-ca.js';
 import { addDays, todayIn, toMin, zonedToUtc, localParts, lateMinutes, weekdayOf } from './time.js';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -18,7 +19,11 @@ export const IS_PRODUCTION = process.env.NODE_ENV === 'production' || IS_SERVERL
 pg.types.setTypeParser(20, (v) => (v === null ? null : Number(v)));   // int8 / bigint
 pg.types.setTypeParser(1700, (v) => (v === null ? null : Number(v))); // numeric
 
-/** Connection settings from DATABASE_URL. Supabase needs TLS; DATABASE_CA (the Supabase CA certificate) turns on certificate checks. */
+/**
+ * Connection settings from DATABASE_URL. The connection is encrypted and the server's certificate is checked, so the password is only sent
+ * to the real database: with DATABASE_CA when set, Supabase's own certificate for Supabase, and the usual public ones for other servers.
+ * ?sslmode=no-verify in the address skips the check (for a private server with its own certificate).
+ */
 export function poolConfig(url = process.env.DATABASE_URL, max) {
   if (!url) throw new Error('DATABASE_URL is not set. Copy .env.example to .env and fill it in (see docs/DEPLOY_VERCEL.md).');
   const u = new URL(url);
@@ -26,7 +31,9 @@ export function poolConfig(url = process.env.DATABASE_URL, max) {
   u.searchParams.delete('sslmode'); // `pg` would otherwise override the ssl settings below
   const local = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(u.hostname);
   const ca = process.env.DATABASE_CA?.replace(/\\n/g, '\n');
-  const ssl = local || mode === 'disable' ? false : ca ? { ca, rejectUnauthorized: true } : { rejectUnauthorized: false };
+  const supabase = /\.supabase\.(com|co)$/.test(u.hostname) ? SUPABASE_CA : null;
+  const ssl = local || mode === 'disable' ? false : mode === 'no-verify' ? { rejectUnauthorized: false }
+    : { rejectUnauthorized: true, ...(ca || supabase ? { ca: ca || supabase } : {}) };
   return {
     connectionString: u.toString(), ssl,
     // a page runs several queries at the same time (see par); a small pool per instance still keeps Supabase's connection count low
@@ -617,6 +624,7 @@ async function runUpgrades() {
   });
   await upgrade('upgrade_designations', async () => { for (const p of await db.prepare('SELECT id FROM properties').all()) await createDefaultDesignations(p.id); });
   await upgrade('upgrade_audit_property', async () => {
+    await db.exec("SET LOCAL shiftdesk.audit_maintenance='on'"); // the one change ever made to old entries: which hotel they belong to
     await db.exec('UPDATE audit SET property_id=(SELECT property_id FROM users u WHERE u.id=audit.user_id) WHERE property_id IS NULL');
   });
   await upgrade('upgrade_encrypt_2fa', async () => {

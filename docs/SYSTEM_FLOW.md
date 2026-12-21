@@ -268,6 +268,7 @@ flowchart TD
 
 - Review requests close the day before pay day, unless the payroll was ready too late for that.
 - Someone without a checked bank account is not paid with the others. Their payment is submitted once the account is ready.
+- The hotel's owner approves each employee's new or changed bank account before pay goes to it, authorizes payments outside payroll, and authorizes a payroll with pay above the hotel's limit per person.
 - How often people are paid is set per hotel. A schedule less frequent than the hotel's state allows shows a warning.
 
 ---

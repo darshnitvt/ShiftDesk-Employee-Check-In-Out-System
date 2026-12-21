@@ -35,6 +35,10 @@ function recordError(where, err) {
     .catch((e) => console.error('Could not record the error:', e.message));
 }
 const SECURE_COOKIE = IS_PRODUCTION;
+/** Demo accounts start with published passwords, so they must choose their own before anything else works. For tests and local demos
+ *  only, SHIFTDESK_DEMO_PASSWORDS=1 lets them keep the demo password; it is ignored in production. */
+const DEMO_PASSWORDS_OK = !IS_PRODUCTION && process.env.SHIFTDESK_DEMO_PASSWORDS === '1';
+const mustChangePassword = (u) => !!u.must_change_password || (!!u.default_password && !DEMO_PASSWORDS_OK);
 // Behind nginx/Caddy every request comes from the proxy's address. With TRUST_PROXY=1 the visitor's real address is taken
 // from the last X-Forwarded-For entry (the one the proxy itself added, so a visitor cannot fake it). Off by default:
 // without a proxy that header could be typed by anyone.
@@ -184,7 +188,7 @@ async function publicUser(u) {
     company: u.company || '', address: u.address || '',
     permissions: rules ? rules.permissions?.[u.role] ?? {} : null,
     owner_name: p?.owner_name ?? null,
-    must_change_password: !!u.must_change_password, default_password: !!u.default_password,
+    must_change_password: mustChangePassword(u), default_password: !!u.default_password,
     two_factor: !!u.totp_enabled, two_factor_since: u.totp_enabled ? u.totp_enabled_at : null, must_setup_2fa,
     recovery_codes_left: codes?.c ?? 0 };
 }
@@ -246,20 +250,27 @@ function stripPay(user, row) { if (!seesPay(user)) delete row.hourly_rate; retur
 // instance sees the same count; rows whose lock has ended and whose failures are too old are removed by the daily job.
 const LOCK_MS = 15 * 60 * 1000;
 const MAX_FAILS = 5;
-async function checkLock(key) {
-  const a = await db.prepare('SELECT locked_until FROM login_attempts WHERE key=?').get(key);
-  if (a && a.locked_until > Date.now()) fail(429, `Too many failed attempts. Try again in ${Math.ceil((a.locked_until - Date.now()) / 60000)} min.`);
-}
-async function registerFail(key) {
+/** Failed sign-ins from one address, whatever the username. Higher, because everyone at a hotel shares one address. */
+const MAX_ADDRESS_FAILS = 40;
+/**
+ * Counts a try BEFORE the password or code is checked, in one statement, so many tries sent at the same moment cannot all slip past
+ * the limit. The last allowed try locks the key. A right answer takes its try back (giveBack) or clears the key (clearFails).
+ */
+async function takeTry(key, max = MAX_FAILS) {
   const now = Date.now();
-  // one statement, so two failures at the same moment are both counted; failures older than 15 minutes no longer count
-  await db.prepare(`INSERT INTO login_attempts (key, count, first_at, locked_until) VALUES (?, 1, ?, 0)
+  // a lock that has ended, or tries older than 15 minutes, start a new count
+  const fresh = '(login_attempts.locked_until > 0 OR excluded.first_at - login_attempts.first_at > ?)';
+  const ok = await db.prepare(`INSERT INTO login_attempts (key, count, first_at, locked_until) VALUES (?, 1, ?, 0)
     ON CONFLICT (key) DO UPDATE SET
-      count = CASE WHEN login_attempts.locked_until <= excluded.first_at AND excluded.first_at - login_attempts.first_at > ? THEN 1 ELSE login_attempts.count + 1 END,
-      first_at = CASE WHEN login_attempts.locked_until <= excluded.first_at AND excluded.first_at - login_attempts.first_at > ? THEN excluded.first_at ELSE login_attempts.first_at END`)
-    .run(key, now, LOCK_MS, LOCK_MS);
-  await db.prepare('UPDATE login_attempts SET locked_until=?, count=0, first_at=? WHERE key=? AND count>=?').run(now + LOCK_MS, now, key, MAX_FAILS);
+      count = CASE WHEN ${fresh} THEN 1 ELSE login_attempts.count + 1 END,
+      first_at = CASE WHEN ${fresh} THEN excluded.first_at ELSE login_attempts.first_at END,
+      locked_until = CASE WHEN NOT ${fresh} AND login_attempts.count + 1 >= ? THEN excluded.first_at + ? ELSE 0 END
+    WHERE login_attempts.locked_until <= excluded.first_at RETURNING count`).get(key, now, LOCK_MS, LOCK_MS, LOCK_MS, max, LOCK_MS);
+  if (ok) return;
+  const a = await db.prepare('SELECT locked_until FROM login_attempts WHERE key=?').get(key);
+  fail(429, `Too many failed attempts. Try again in ${Math.max(1, Math.ceil(((a?.locked_until ?? now) - now) / 60000))} min.`);
 }
+const giveBack = (key) => db.prepare('UPDATE login_attempts SET count=GREATEST(count-1, 0), locked_until=0 WHERE key=?').run(key);
 const clearFails = (key) => db.prepare('DELETE FROM login_attempts WHERE key=?').run(key);
 /** Drops entries whose lock has ended and whose failures are too old to count. */
 const pruneAttempts = (now = Date.now()) => db.prepare('DELETE FROM login_attempts WHERE locked_until <= ? AND first_at < ?').run(now, now - LOCK_MS);
@@ -315,13 +326,15 @@ route('POST', '/api/auth/login', null, async ({ body, ip, res, req }) => {
   const password = typeof body.password === 'string' ? body.password.slice(0, 200) : '';
   if (!username || !password) fail(400, 'Username and password are required');
   const key = `${ip}|${username}`;
-  const [, user] = await par([() => checkLock(key), () => db.prepare('SELECT * FROM users WHERE username=?').get(username)]);
+  const from = ip ? `address|${ip}` : null; // stops one address from trying one password on many usernames
+  if (from) await takeTry(from, MAX_ADDRESS_FAILS);
+  const [, user] = await par([() => takeTry(key), () => db.prepare('SELECT * FROM users WHERE username=?').get(username)]);
   const ok = verifyPassword(password, user?.password_hash ?? DUMMY_HASH);
   if (!user || !ok || !user.active) {
-    await registerFail(key);
     await audit(user?.id, 'auth.login_failed', username, ip);
     fail(401, 'Invalid username or password');
   }
+  await par([() => giveBack(key), () => (from ? giveBack(from) : null)]);
   if (user.property_id && !(await db.prepare('SELECT active FROM properties WHERE id=?').get(user.property_id))?.active) {
     await audit(user.id, 'auth.login_blocked', 'property deactivated', ip);
     fail(403, 'This property has been deactivated. Contact the owner.');
@@ -360,6 +373,8 @@ async function finishLogin(res, user, ip, how, req) {
 
 // ------------------------------------------------- 2-step verification (TOTP)
 // Step 2 of a 2-step sign-in waits in the pending_2fa table (ticket stored hashed, 5 minutes, 5 tries).
+/** Ends a 2-step sign-in that is waiting for its code: whenever a password or 2-step set-up changes, it has to start again. */
+const dropPending = (userId) => db.prepare('DELETE FROM pending_2fa WHERE user_id=?').run(userId);
 const dropTicket = (h) => db.prepare('DELETE FROM pending_2fa WHERE ticket_hash=?').run(h);
 /** All a manager can reach while the owner requires 2-step verification and it is not set up yet. */
 const SETUP_2FA_ALLOWED = new Set(['GET /api/me', 'GET /api/meta', 'POST /api/me/2fa/setup', 'POST /api/me/2fa/enable', 'POST /api/me/password', 'POST /api/auth/logout', 'GET /api/notifications']);
@@ -370,7 +385,7 @@ route('POST', '/api/auth/2fa', null, async ({ body, ip, res, req }) => {
   const h = sha256(String(body.ticket ?? ''));
   const t = await db.prepare('SELECT user_id, lock_key, expires_at, tries FROM pending_2fa WHERE ticket_hash=?').get(h);
   if (!t || t.expires_at < Date.now()) { await dropTicket(h); fail(401, 'Your sign-in timed out. Enter your username and password again.'); }
-  await checkLock(t.lock_key);
+  await takeTry(t.lock_key);
   const user = await db.prepare('SELECT * FROM users WHERE id=?').get(t.user_id);
   if (!user?.active || !user.totp_enabled) { await dropTicket(h); fail(401, 'Please sign in again.'); }
   // a 6-digit code from the app, or one of the one-time recovery codes (e.g. a lost phone)
@@ -378,7 +393,6 @@ route('POST', '/api/auth/2fa', null, async ({ body, ip, res, req }) => {
   const step = recovery ? user.totp_last_step : verifyTotp(user.totp_secret, body.code, user.totp_last_step);
   if (step == null) {
     const tries = (await db.prepare('UPDATE pending_2fa SET tries=tries+1 WHERE ticket_hash=? RETURNING tries').get(h))?.tries ?? MAX_CODE_TRIES;
-    await registerFail(t.lock_key);
     await audit(user.id, 'auth.2fa_failed', `attempt ${tries}`, ip);
     if (tries >= MAX_CODE_TRIES) { await dropTicket(h); fail(401, 'Too many wrong codes. Enter your username and password again.'); }
     fail(401, 'That code is not right. Enter the current 6-digit code from your authenticator app, or an unused recovery code.');
@@ -419,10 +433,7 @@ const clearTwoFactor = async (id) => {
 
 route('POST', '/api/me/2fa/recovery-codes', ANY, async ({ user, body, ip }) => {
   if (!user.totp_enabled) fail(400, 'Turn on 2-step verification first');
-  if (!verifyPassword(String(body.password ?? ''), user.password_hash)) fail(400, 'Your password is incorrect');
-  const step = verifyTotp(user.totp_secret, body.code, user.totp_last_step);
-  if (step == null) fail(400, 'That code is not right. Enter the current 6-digit code from your authenticator app.');
-  await db.prepare('UPDATE users SET totp_last_step=? WHERE id=?').run(step, user.id);
+  await reauth(user, body);
   const codes = await newRecoveryCodes(user.id);
   await audit(user.id, 'user.recovery_codes_created', '10 new codes; the old ones no longer work', ip);
   return { codes };
@@ -469,12 +480,7 @@ route('POST', '/api/me/2fa/enable', ANY, async ({ user, body, ip }) => {
 route('POST', '/api/me/2fa/disable', ANY, async ({ user, body, ip }) => {
   if (!user.totp_enabled) fail(400, '2-step verification is already off');
   if (await mustSetup2fa({ ...user, totp_enabled: 0 })) fail(403, `2-step verification is required for every ${user.role === 'superadmin' ? 'super admin' : user.role}, so it cannot be turned off.`);
-  const key = `reauth|${user.id}`;
-  await checkLock(key);
-  if (!verifyPassword(String(body.password ?? ''), user.password_hash)) { await registerFail(key); fail(400, 'Your password is incorrect'); }
-  const step = verifyTotp(user.totp_secret, body.code, user.totp_last_step);
-  if (step == null) { await registerFail(key); fail(400, 'That code is not right. Enter the current 6-digit code from your authenticator app.'); }
-  await clearFails(key);
+  await reauth(user, body);
   await clearTwoFactor(user.id);
   await audit(user.id, 'user.2fa_disabled', 'self', ip);
   return { user: await publicUser({ ...user, totp_enabled: 0 }) };
@@ -513,16 +519,17 @@ route('GET', '/api/me/activity', ANY, async ({ user }) => await db.prepare(`SELE
 route('POST', '/api/me/password', ANY, async ({ user, body, ip }) => {
   // Someone who got hold of a signed-in session cannot guess the password here without limit.
   const key = `reauth|${user.id}`;
-  await checkLock(key);
+  await takeTry(key);
   if (!verifyPassword(String(body.current ?? ''), user.password_hash)) {
-    await registerFail(key);
     await audit(user.id, 'auth.reauth_failed', 'change password', ip);
     fail(400, 'Current password is incorrect');
   }
   await clearFails(key);
   if (!passwordOk(body.next)) fail(400, PASSWORD_RULE);
+  if (body.next === body.current) fail(400, 'Choose a password that is different from the current one');
   await db.prepare('UPDATE users SET password_hash=?, must_change_password=0, default_password=0 WHERE id=?').run(hashPassword(body.next), user.id);
   await db.prepare('DELETE FROM sessions WHERE user_id=? AND token_hash<>?').run(user.id, user.token_hash);
+  await dropPending(user.id);
   await audit(user.id, 'user.password_changed', 'self', ip);
   return { ok: true };
 });
@@ -747,7 +754,7 @@ route('POST', '/api/users', MULTI, async ({ user, body, ip }) => {
   const id = await tx(async () => {
     const now = new Date().toISOString();
     const uid = Number((await db.prepare('INSERT INTO users (name,email,password_hash,role,property_id,must_change_password,created_at) VALUES (?,?,?,?,?,?,?)')
-      .run(v.name, v.email, hashPassword(body.password), v.role, v.property_id, asBool(body.must_change_password), now)).lastInsertRowid);
+      .run(v.name, v.email, hashPassword(body.password), v.role, v.property_id, 1, now)).lastInsertRowid);
     if (v.role === 'manager') {
       await db.prepare('INSERT INTO staff (property_id,user_id,name,position,email,phone,shift_start,shift_end,work_days,hire_date,department_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(v.property_id, uid, v.name, 'Property Manager', v.email, str(body.phone, 40), shiftStart, shiftEnd, '1,2,3,4,5', now.slice(0, 10), await managementDept(v.property_id), now);
@@ -786,6 +793,7 @@ route('POST', '/api/users/:id/reset-password', MULTI, async ({ user, body, param
   if (!passwordOk(body.password)) fail(400, PASSWORD_RULE);
   await db.prepare('UPDATE users SET password_hash=?, must_change_password=1, default_password=0 WHERE id=?').run(hashPassword(body.password), target.id);
   await db.prepare('DELETE FROM sessions WHERE user_id=?').run(target.id);
+  await dropPending(target.id);
   await audit(user.id, 'user.password_reset', `#${target.id} ${target.username}`, ip);
   return { ok: true };
 });
@@ -795,6 +803,7 @@ route('POST', '/api/users/:id/reset-2fa', MULTI, async ({ user, params, ip }) =>
   if (!target.totp_enabled) fail(400, '2-step verification is not on for this account');
   await clearTwoFactor(target.id);
   await db.prepare('DELETE FROM sessions WHERE user_id=?').run(target.id);
+  await dropPending(target.id);
   await audit(user.id, 'user.2fa_reset', `#${target.id} ${target.username}`, ip);
   return { ok: true };
 });
@@ -1254,7 +1263,7 @@ route('PUT', '/api/staff/:id/account', MANAGER, async ({ user, body, params, ip 
   if (body.reset_2fa) { await clearTwoFactor(acc.id); await log('user.2fa_reset'); }
   // whatever changed, the next request needs a new sign-in
   await db.prepare('DELETE FROM sessions WHERE user_id=?').run(acc.id);
-  await db.prepare('DELETE FROM pending_2fa WHERE user_id=?').run(acc.id);
+  await dropPending(acc.id);
   return { ok: true };
 });
 
@@ -2912,20 +2921,22 @@ route('POST', '/api/admin/backups', ADMIN, async ({ user, ip }) => {
   return { name };
 });
 function sendFile(res, name, buf) {
-  res.writeHead(200, { 'Content-Type': 'application/gzip', 'Content-Disposition': `attachment; filename="${name}"`, 'Content-Length': buf.length, 'Cache-Control': 'no-store' });
+  res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': `attachment; filename="${name}"`, 'Content-Length': buf.length, 'Cache-Control': 'no-store' });
   res.end(buf);
 }
-route('GET', '/api/admin/backups/file', ADMIN, async ({ user, query, res, ip }) => {
-  const name = String(query.get('name') || '');
-  if (!BACKUP_NAME.test(name) || !(await listBackups()).some((b) => b.name === name)) fail(404, 'Backup not found');
+/** A backup holds everyone's data, so downloading one asks for the password again. Without a name: makes a fresh backup, keeps it, and downloads it. */
+route('POST', '/api/admin/backups/download', ADMIN, async ({ user, body, res, ip }) => {
+  const name = String(body.name ?? '');
+  if (name && (!BACKUP_NAME.test(name) || !(await listBackups()).some((b) => b.name === name))) fail(404, 'Backup not found');
+  await reauth(user, body);
+  if (!name) {
+    const fresh = await backupNow('manual');
+    await audit(user.id, 'system.backup', fresh.name, ip);
+    await audit(user.id, 'system.backup_downloaded', fresh.name, ip);
+    return sendFile(res, fresh.name, fresh.buf);
+  }
   const buf = await readBackup(name);
   await audit(user.id, 'system.backup_downloaded', name, ip);
-  sendFile(res, name, buf);
-});
-/** "Download a fresh copy": makes a backup now, keeps it, and downloads it. */
-route('GET', '/api/admin/backup', ADMIN, async ({ user, res, ip }) => {
-  const { name, buf } = await backupNow('manual');
-  await audit(user.id, 'system.backup', name, ip);
   sendFile(res, name, buf);
 });
 
@@ -2968,12 +2979,21 @@ route('GET', '/api/cron/maintenance', null, async ({ req }) => {
 // The super admin can see every payout but never prepares, authorizes or changes one. Employees and managers see their own.
 // Money moves only through src/payouts.js (the demo provider, or RazorpayX in test mode).
 let payrollReady = false;
-async function needPayroll() {
-  if (payrollReady) return;
-  if (!(await db.prepare("SELECT to_regclass('public.tax_profiles') AS t").get())?.t) fail(503, 'The database is not up to date for payroll yet. Run "npm run db:migrate".');
-  if (!(await db.prepare("SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='payroll_runs' AND column_name='part'").get())) fail(503, 'The database is not up to date for payroll yet. Run "npm run db:migrate".');
-  payrollReady = true;
+/** True when the newest payroll table and column are there (npm run db:migrate was run for this version). */
+async function payrollUpToDate() {
+  payrollReady ||= !!(await db.prepare("SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='payee_accounts' AND column_name='needs_owner'").get());
+  return payrollReady;
 }
+async function needPayroll() { if (!await payrollUpToDate()) fail(503, 'The database is not up to date for payroll yet. Run "npm run db:migrate".'); }
+/**
+ * Two people for the risky steps, so nobody can invent an employee and pay them alone. The hotel's owner:
+ *  - approves an employee's new or changed bank account before pay goes to it (whoever entered it),
+ *  - authorizes payments made outside payroll, and pay above the hotel's limit per person (manager_pay_limit in the pay rules).
+ * A manager's own pay is authorized by the owner anyway.
+ */
+const accountNeedsOwner = (user, s) => (s.payee_role === 'employee' && !isOwnerUser(user) ? 1 : 0);
+const WAITS_FOR_OWNER = 'the owner has not approved the bank account yet';
+const payLimitCents = async (pid) => (await payrollRules(pid)).manager_pay_limit * 100;
 const PERIOD = /^\d{4}-(0[1-9]|1[0-2])$/; // a calendar month
 const prevPeriod = (p) => { const [y, m] = p.split('-').map(Number); return m === 1 ? `${y - 1}-12` : `${y}-${String(m - 1).padStart(2, '0')}`; };
 /** A pay period (or month) in words: "November 2026", "Nov 1 – 15, 2026". */
@@ -2986,12 +3006,13 @@ const needProvider = () => { const c = payoutConfig(); if (!c.ready) fail(503, c
 /** Password (and the 2-step code, when it is on) again before money or bank details change. */
 async function reauth(user, body) {
   const key = `reauth|${user.id}`;
-  await checkLock(key);
-  if (!verifyPassword(String(body.password ?? ''), user.password_hash)) { await registerFail(key); fail(400, 'Your password is incorrect'); }
+  await takeTry(key);
+  if (!verifyPassword(String(body.password ?? ''), user.password_hash)) fail(400, 'Your password is incorrect');
   if (user.totp_enabled) {
     const step = verifyTotp(user.totp_secret, body.code, user.totp_last_step);
-    if (step == null) { await registerFail(key); fail(400, 'That code is not right. Enter the current 6-digit code from your authenticator app.'); }
-    await db.prepare('UPDATE users SET totp_last_step=? WHERE id=?').run(step, user.id);
+    if (step == null) { fail(400, 'That code is not right. Enter the current 6-digit code from your authenticator app.'); }
+    // a code works once, also when two requests arrive at the same moment
+    if (!(await db.prepare('UPDATE users SET totp_last_step=? WHERE id=? AND totp_last_step<?').run(step, user.id, step)).changes) fail(400, 'That code has just been used. Wait for the next code in your authenticator app.');
   }
   await clearFails(key);
 }
@@ -3020,14 +3041,18 @@ async function selfPayee(user) {
 const currentAccount = (staffId) => db.prepare('SELECT * FROM payee_accounts WHERE staff_id=? AND active=1').get(staffId);
 const accountOut = (a) => (a ? { id: a.id, provider: a.provider, holder_name: a.holder_name, bank_code: a.bank_code, account_last4: a.account_last4,
   status: a.status, status_note: a.status_note, registered_name: a.registered_name, verified_at: a.verified_at, created_at: a.created_at,
-  provider_changed: a.provider !== payoutConfig().provider } : null);
+  needs_owner: !!a.needs_owner, provider_changed: a.provider !== payoutConfig().provider } : null);
 
 async function setAccountStatus(a, r, ip = '') {
   const now = new Date().toISOString();
+  // changed on the provider's own pages (Stripe): an approved employee account needs the owner's approval again
+  const moved = !!a.account_last4 && ((!!r.account_last4 && r.account_last4 !== a.account_last4) || (!!r.bank_code && r.bank_code !== a.bank_code))
+    && !(await db.prepare("SELECT 1 FROM staff s JOIN users u ON u.id=s.user_id WHERE s.id=? AND u.role='manager'").get(a.staff_id));
   await db.prepare(`UPDATE payee_accounts SET status=?, registered_name=COALESCE(?, registered_name), status_note=?, verified_at=?,
-    account_last4=COALESCE(?, account_last4), bank_code=COALESCE(?, bank_code), holder_name=COALESCE(?, holder_name) WHERE id=?`)
+    account_last4=COALESCE(?, account_last4), bank_code=COALESCE(?, bank_code), holder_name=COALESCE(?, holder_name), needs_owner=CASE WHEN ?=1 THEN 1 ELSE needs_owner END WHERE id=?`)
     .run(r.status, r.registered_name ?? null, String(r.note ?? '').slice(0, 200), r.status === 'verified' ? a.verified_at || now : null,
-      r.account_last4 ?? null, r.bank_code ?? null, r.holder_name ?? null, a.id);
+      r.account_last4 ?? null, r.bank_code ?? null, r.holder_name ?? null, moved ? 1 : 0, a.id);
+  if (moved) await audit(null, 'payroll.bank_account_changed', `Account ending ${a.account_last4} is now ${r.account_last4 ?? a.account_last4}: the owner has to approve it again`, ip, (await db.prepare('SELECT property_id FROM staff WHERE id=?').get(a.staff_id)).property_id);
   if (r.status !== a.status && (r.status === 'verified' || r.status === 'failed')) {
     const s = await db.prepare('SELECT name, property_id FROM staff WHERE id=?').get(a.staff_id);
     await audit(null, `payroll.bank_account_${r.status}`, `${s.name}: account ending ${a.account_last4}${r.note ? ` (${r.note})` : ''}`, ip, s.property_id);
@@ -3061,8 +3086,8 @@ async function saveBankAccount(user, s, body, ip) {
   const now = new Date().toISOString();
   await tx(async () => {
     await db.prepare('UPDATE payee_accounts SET active=0, replaced_at=? WHERE staff_id=? AND active=1').run(now, s.id);
-    await db.prepare(`INSERT INTO payee_accounts (staff_id, provider, holder_name, bank_code, account_last4, contact_id, fund_account_id, status, created_by, created_at)
-      VALUES (?,?,?,?,?,?,?,'unverified',?,?)`).run(s.id, cfg.provider, v.holder_name, v.bank_code, v.account_last4, r.contact_id, r.fund_account_id, user.id, now);
+    await db.prepare(`INSERT INTO payee_accounts (staff_id, provider, holder_name, bank_code, account_last4, contact_id, fund_account_id, status, needs_owner, created_by, created_at)
+      VALUES (?,?,?,?,?,?,?,'unverified',?,?,?)`).run(s.id, cfg.provider, v.holder_name, v.bank_code, v.account_last4, r.contact_id, r.fund_account_id, accountNeedsOwner(user, s), user.id, now);
   });
   await audit(user.id, 'payroll.bank_account_saved', `${s.name}: account ending ${v.account_last4}${user.id === s.user_id ? ' (own)' : ''}`, ip, s.property_id);
   if (user.id !== s.user_id) {
@@ -3090,8 +3115,8 @@ async function connectLink(user, s, body, ip, req, back) {
   try { r = await startOnboarding({ account_id: a?.fund_account_id ?? null, name: s.name, email: s.email, reference: `staff-${s.id}`,
     return_url: `${base}/#/${back}`, refresh_url: `${base}/#/${back}` }); } catch (e) { providerFail(e); }
   if (!a) {
-    await db.prepare(`INSERT INTO payee_accounts (staff_id, provider, holder_name, bank_code, account_last4, fund_account_id, status, status_note, created_by, created_at)
-      VALUES (?,?,?,'','',?,'unverified','The Stripe set-up is not finished',?,?)`).run(s.id, cfg.provider, s.name, r.fund_account_id, user.id, new Date().toISOString());
+    await db.prepare(`INSERT INTO payee_accounts (staff_id, provider, holder_name, bank_code, account_last4, fund_account_id, status, status_note, needs_owner, created_by, created_at)
+      VALUES (?,?,?,'','',?,'unverified','The Stripe set-up is not finished',?,?,?)`).run(s.id, cfg.provider, s.name, r.fund_account_id, accountNeedsOwner(user, s), user.id, new Date().toISOString());
     await audit(user.id, 'payroll.stripe_account_created', `${s.name}${user.id === s.user_id ? ' (own)' : ''}`, ip, s.property_id);
   }
   if (user.id !== s.user_id) await notifyStaff(s.id, { type: 'payroll', title: 'Your pay account set-up was started', link: '#/pay', roles: ['employee', 'manager'],
@@ -3101,9 +3126,12 @@ async function connectLink(user, s, body, ip, req, back) {
 
 /** Payments worth asking the provider about: due already, or never confirmed by the provider. */
 const PAY_DUE = '(p.pay_date IS NULL OR p.pay_date<=? OR p.provider_payout_id IS NULL)';
-const PAYOUT_COLS = `p.id, p.property_id, p.staff_id, p.payee_role, p.period, p.purpose, p.note, p.amount_cents, p.currency, p.provider, p.provider_amount, p.provider_currency,
+/** Whether a payment comes from an authorized payroll: made for a salary slip, or sent again after such a payment failed. */
+const FROM_PAYROLL = `(WITH RECURSIVE chain AS (SELECT p.payslip_id, p.retry_of UNION ALL SELECT x.payslip_id, x.retry_of FROM payouts x JOIN chain c ON x.id=c.retry_of)
+  SELECT bool_or(payslip_id IS NOT NULL) FROM chain) AS from_payroll`;
+const PAYOUT_COLS = `${FROM_PAYROLL}, p.id, p.property_id, p.staff_id, p.payee_role, p.period, p.purpose, p.note, p.amount_cents, p.currency, p.provider, p.provider_amount, p.provider_currency,
   p.status, p.pay_date, p.provider_status, p.provider_payout_id, p.provider_meta, p.utr, p.failure_reason, p.retry_of, p.created_at, p.authorized_at, p.cancelled_at, p.completed_at, p.updated_at,
-  s.name AS staff_name, s.position, pr.name AS property_name, a.holder_name, a.bank_code, a.account_last4, a.active AS account_current, a.status AS account_status,
+  s.name AS staff_name, s.position, pr.name AS property_name, a.holder_name, a.bank_code, a.account_last4, a.active AS account_current, a.status AS account_status, a.needs_owner AS account_needs_owner,
   cb.name AS created_by_name, ab.name AS authorized_by_name, xb.name AS cancelled_by_name,
   (SELECT r.id FROM payouts r WHERE r.retry_of=p.id ORDER BY r.id DESC LIMIT 1) AS retried_as`;
 const PAYOUT_FROM = `FROM payouts p JOIN staff s ON s.id=p.staff_id JOIN properties pr ON pr.id=p.property_id JOIN payee_accounts a ON a.id=p.account_id
@@ -3118,7 +3146,8 @@ async function payoutScope(user) {
 const canHandle = (user, p) => (isOwnerUser(user) ? true : user.role === 'manager' && p.payee_role === 'employee' && p.property_id === user.property_id);
 function payoutOut(user, p) {
   const o = { ...p, reference: payoutRef(p.id), amount: p.amount_cents / 100, retried_as: p.retried_as ? payoutRef(p.retried_as) : null,
-    retry_of: p.retry_of ? payoutRef(p.retry_of) : null, account_current: !!p.account_current, can_handle: canHandle(user, p) };
+    retry_of: p.retry_of ? payoutRef(p.retry_of) : null, account_current: !!p.account_current, can_handle: canHandle(user, p),
+    account_needs_owner: !!p.account_needs_owner, can_authorize: canHandle(user, p) && (isOwnerUser(user) || p.from_payroll) };
   if (!isAdminUser(user) && !canHandle(user, p)) delete o.provider_payout_id;
   return o;
 }
@@ -3207,7 +3236,7 @@ route('GET', '/api/payroll/payees', MGMT, async ({ user, query }) => {
   await needPayroll();
   const pids = await propsFromQuery(user, query);
   const rows = await db.prepare(`SELECT s.id, s.name, s.position, s.property_id, p.name AS property_name, s.active, s.employment_status, u.role AS account_role,
-      a.id AS account_id, a.provider, a.holder_name, a.bank_code, a.account_last4, a.status AS account_status, a.status_note, a.registered_name, a.verified_at, a.created_at AS account_created_at
+      a.id AS account_id, a.provider, a.holder_name, a.bank_code, a.account_last4, a.status AS account_status, a.status_note, a.registered_name, a.verified_at, a.needs_owner, a.created_at AS account_created_at
     FROM staff s JOIN properties p ON p.id=s.property_id LEFT JOIN users u ON u.id=s.user_id LEFT JOIN payee_accounts a ON a.staff_id=s.id AND a.active=1
     WHERE s.property_id IN ${inList(pids)}${user.role === 'manager' ? " AND (u.role IS NULL OR u.role<>'manager')" : ''}
     ORDER BY p.name, (u.role='manager') DESC NULLS LAST, s.active DESC, s.name`).all(...pids);
@@ -3220,11 +3249,27 @@ route('GET', '/api/payroll/payees', MGMT, async ({ user, query }) => {
   return rows.map((r) => ({ id: r.id, name: r.name, position: r.position, property_id: r.property_id, property_name: r.property_name, active: r.active, ...rateFor(r.id),
     employment_status: r.employment_status, payee_role: r.account_role === 'manager' ? 'manager' : 'employee',
     account: r.account_id ? accountOut({ id: r.account_id, provider: r.provider, holder_name: r.holder_name, bank_code: r.bank_code, account_last4: r.account_last4,
-      status: r.account_status, status_note: r.status_note, registered_name: r.registered_name, verified_at: r.verified_at, created_at: r.account_created_at }) : null }));
+      status: r.account_status, status_note: r.status_note, registered_name: r.registered_name, verified_at: r.verified_at, needs_owner: r.needs_owner, created_at: r.account_created_at }) : null }));
 });
 route('PUT', '/api/payroll/payees/:id/bank-account', MGMT, async ({ user, body, params, ip }) => await saveBankAccount(user, await payeeFor(user, params.id), body, ip));
 route('POST', '/api/payroll/payees/:id/bank-account/connect', MGMT, async ({ user, body, params, ip, req }) => await connectLink(user, await payeeFor(user, params.id), body, ip, req, 'payroll'));
 route('POST', '/api/payroll/payees/:id/bank-account/verify', MGMT, async ({ user, params, ip }) => { await needPayroll(); return await verifyAccount(await payeeFor(user, params.id), ip); });
+/** The owner approves the account an employee's pay goes to. account_id: the one shown on the screen, in case it was changed since. */
+route('POST', '/api/payroll/payees/:id/bank-account/approve', OWNER, async ({ user, body, params, ip }) => {
+  await needPayroll();
+  const s = await payeeFor(user, params.id); const a = await currentAccount(s.id);
+  if (!a) fail(404, 'No bank account is saved yet');
+  if (a.id !== Number(body.account_id)) fail(409, 'The bank account was changed a moment ago. Look at it again first.');
+  if (!a.needs_owner) fail(409, 'This bank account is already approved');
+  if (a.status !== 'verified') fail(409, 'The bank account has not passed the bank check yet');
+  await reauth(user, body);
+  // checked again in the same statement: only the account that was shown is approved
+  if (!(await db.prepare("UPDATE payee_accounts SET needs_owner=0, approved_by=?, approved_at=? WHERE id=? AND active=1 AND status='verified' AND account_last4=? AND bank_code=?")
+    .run(user.id, new Date().toISOString(), a.id, a.account_last4, a.bank_code)).changes) fail(409, 'The bank account was changed a moment ago. Look at it again first.');
+  await audit(user.id, 'payroll.bank_account_approved', `${s.name}: account ending ${a.account_last4}`, ip, s.property_id);
+  await notifyStaff(s.id, { type: 'payroll', title: 'Your bank account for pay is approved', link: '#/pay', roles: ['employee', 'manager'], message: `Your pay goes to the account ending ${a.account_last4}.` });
+  return accountOut(await currentAccount(s.id));
+});
 
 /** Payouts this person may see, newest first, with totals. Filters: property_id, status, period (YYYY-MM). */
 route('GET', '/api/payouts', ['superadmin', 'owner', 'manager'], async ({ user, query }) => {
@@ -3269,6 +3314,7 @@ async function preparePayout(user, body, ip, retryOf = null) {
   if (!a) fail(400, `${s.name} has no bank account saved yet`);
   if (a.provider !== cfg.provider) fail(400, `${s.name}'s bank account was saved with another payment provider. Enter it again.`);
   if (a.status !== 'verified') fail(400, `${s.name}'s bank account has not passed the bank check yet`);
+  if (a.needs_owner) fail(409, `${s.name} cannot be paid yet: ${WAITS_FOR_OWNER}`);
   const now = new Date().toISOString();
   let id;
   try {
@@ -3292,6 +3338,12 @@ route('POST', '/api/payouts/:id/authorize', MGMT, async ({ user, body, params, i
   if (p.provider !== payoutConfig().provider) fail(409, 'This payout was prepared for another payment provider. Cancel it and prepare a new one.');
   if (!p.account_current) fail(409, 'The bank account changed after this payout was prepared. Cancel it and prepare a new one.');
   if (p.account_status !== 'verified') fail(409, 'The bank account has not passed the bank check');
+  if (p.account_needs_owner) fail(409, `This cannot be paid yet: ${WAITS_FOR_OWNER}`);
+  if (!isOwnerUser(user)) {
+    if (!p.from_payroll) fail(403, 'Payments outside payroll are authorized by the owner');
+    const limit = await payLimitCents(p.property_id);
+    if (p.amount_cents > limit) fail(403, `Payments above ${usdText(limit)} are authorized by the owner`);
+  }
   await reauth(user, body);
   const now = new Date().toISOString();
   const claimed = await db.prepare("UPDATE payouts SET status='processing', authorized_by=?, authorized_at=?, updated_at=? WHERE id=? AND status='awaiting_authorization'")
@@ -3937,6 +3989,12 @@ route('POST', '/api/payroll/runs/:id/authorize', MGMT, async ({ user, body, para
   const left = c.left_over;
   if (left) fail(409, `Review every statement first: ${left} ${left === 1 ? 'is' : 'are'} not approved yet`);
   if (c.held === c.people) fail(409, 'Answer the open questions first');
+  if (!isOwnerUser(user)) {
+    const limit = await payLimitCents(run.property_id);
+    const over = await db.prepare(`SELECT s.name FROM payslips ps JOIN staff s ON s.id=ps.staff_id WHERE ps.run_id=? AND ps.current=1 AND ps.net_cents>?
+      AND NOT EXISTS (SELECT 1 FROM payslip_disputes x WHERE x.run_id=ps.run_id AND x.staff_id=ps.staff_id AND x.status='open') ORDER BY s.name`).all(run.id, limit);
+    if (over.length) fail(403, `The owner authorizes this payroll: ${over.map((x) => x.name).join(', ')} would get more than ${usdText(limit)}`);
+  }
   await reauth(user, body);
   const rules = await payrollRules(run.property_id); const today = todayIn(run.timezone);
   const planned = payoutDate(run.period, payTiming(rules, run.grp));
@@ -3998,6 +4056,7 @@ async function sendRunPayments(runId, byUserId, { retryFailed = false, early = f
     if (s.last_status && !(retryFailed && ['failed', 'reversed'].includes(s.last_status))) continue;
     const a = await currentAccount(s.staff_id);
     if (!a || a.status !== 'verified' || a.provider !== cfg.provider) { out.skipped.push({ name: s.name, reason: a ? 'bank account not checked yet' : 'no bank account saved' }); continue; }
+    if (a.needs_owner) { out.skipped.push({ name: s.name, reason: WAITS_FOR_OWNER }); continue; }
     const now = new Date().toISOString();
     let id;
     try {
@@ -4287,9 +4346,9 @@ route('GET', '/api/payroll/overview', ADMIN, async ({ query }) => {
 
 /** Bell items for payers: open disputes they need to answer. */
 async function payrollNotices(user, pids) {
-  if (!pids.length || !(await db.prepare("SELECT to_regclass('public.tax_profiles') AS t").get())?.t) return [];
+  if (!pids.length || !await payrollUpToDate()) return [];
   const grp = isOwnerUser(user) ? 'manager' : 'employee';
-  const [disputes, runs, failed, approved] = await par([
+  const [disputes, runs, failed, approved, forOwner] = await par([
     () => db.prepare(`SELECT x.id, x.run_id, x.created_at, x.message, s.name, r.period, r.grp, p.id AS pid, p.name AS pname FROM payslip_disputes x JOIN staff s ON s.id=x.staff_id
       JOIN payroll_runs r ON r.id=x.run_id JOIN properties p ON p.id=r.property_id WHERE x.status='open' AND r.property_id IN ${inList(pids)} AND r.grp=?`).all(...pids, grp),
     // payrolls waiting for this payer: calculated but not sent, or sent and ready to approve
@@ -4308,6 +4367,7 @@ async function payrollNotices(user, pids) {
         (SELECT COALESCE(SUM(net_cents),0) FROM payslips ps WHERE ps.run_id=r.id AND ps.current=1) AS net
       FROM payroll_runs r JOIN properties p ON p.id=r.property_id JOIN users u ON u.id=r.approved_by WHERE r.property_id IN ${inList(pids)} AND r.grp='employee'
       AND r.status='approved' AND u.role='manager' AND r.approved_at > ?`).all(...pids, new Date(Date.now() - 7 * 86400000).toISOString()) : []),
+    () => (isOwnerUser(user) ? waitingForOwner(pids) : []),
   ]);
   const out = disputes.map((x) => ({ id: `dispute:${x.id}`, severity: 'warning', type: 'payroll_dispute', at: x.created_at, property_id: x.pid, property_name: x.pname, link: `#/payroll/${x.run_id}`,
     title: `${x.name} has a question about their ${periodText(x.period)} pay`, message: `"${x.message.slice(0, 140)}" · answer it under Payroll` }));
@@ -4327,7 +4387,29 @@ async function payrollNotices(user, pids) {
     title: `Payment to ${f.name} ${f.status === 'failed' ? 'failed' : 'came back'}`, message: `${usdText(f.amount_cents)} for ${periodText(f.period)}${f.failure_reason ? `: ${f.failure_reason}` : ''}. Check the bank account and pay again.` });
   for (const r of approved) out.push({ id: `payroll-approved:${r.id}`, severity: 'info', type: 'payroll_approved', at: r.approved_at, property_id: r.pid, property_name: r.pname, link: `#/payroll/${r.id}`,
     title: `Employees' payroll authorized: ${periodText(r.period)}`, message: `${r.by_name} authorized ${usdText(r.net)} net. Pay day ${dayText(r.payout_date)}.` });
-  return out;
+  return [...out, ...forOwner];
+}
+/** Bell items for an owner: bank accounts, extra or large payments, and payrolls with pay above the limit, that only they can release. */
+async function waitingForOwner(pids) {
+  const [accounts, payments, runs] = await par([
+    () => db.prepare(`SELECT a.id, a.account_last4, a.created_at, s.name, u.name AS by_name, p.id AS pid, p.name AS pname FROM payee_accounts a JOIN staff s ON s.id=a.staff_id JOIN properties p ON p.id=s.property_id
+      LEFT JOIN users u ON u.id=a.created_by WHERE s.property_id IN ${inList(pids)} AND a.active=1 AND a.needs_owner=1 AND a.status='verified'`).all(...pids),
+    () => db.prepare(`SELECT po.id, po.amount_cents, po.period, po.note, po.created_at, s.name, u.name AS by_name, p.id AS pid, p.name AS pname, ${FROM_PAYROLL.replaceAll('p.', 'po.')} FROM payouts po JOIN staff s ON s.id=po.staff_id
+      JOIN properties p ON p.id=po.property_id LEFT JOIN users u ON u.id=po.created_by WHERE po.property_id IN ${inList(pids)} AND po.payee_role='employee' AND po.status='awaiting_authorization'`).all(...pids),
+    () => db.prepare(`SELECT r.id, r.period, r.part, r.published_at, p.id AS pid, p.name AS pname, q.top FROM payroll_runs r JOIN properties p ON p.id=r.property_id JOIN LATERAL
+      (SELECT MAX(ps.net_cents) AS top, COUNT(*) FILTER (WHERE ps.review<>'approved') AS left_over FROM payslips ps WHERE ps.run_id=r.id AND ps.current=1
+        AND NOT EXISTS (SELECT 1 FROM payslip_disputes x WHERE x.run_id=r.id AND x.staff_id=ps.staff_id AND x.status='open')) q ON TRUE
+      WHERE r.property_id IN ${inList(pids)} AND r.grp='employee' AND r.status='review' AND q.left_over=0 AND q.top IS NOT NULL`).all(...pids)]);
+  const limits = new Map();
+  for (const pid of new Set([...payments, ...runs].map((x) => x.pid))) limits.set(pid, await payLimitCents(pid));
+  const row = (x, id, at, title, message, link = '#/payroll') => ({ id, severity: 'warning', type: 'payroll_ready', at, property_id: x.pid, property_name: x.pname, link, title, message });
+  return [
+    ...accounts.map((a) => row(a, `account-approve:${a.id}`, a.created_at, `Approve ${a.name}'s bank account`, `Account ending ${a.account_last4}${a.by_name ? `, entered by ${a.by_name}` : ''}. No pay goes to it until you approve it under Payroll, People & rates.`, '#/payroll?tab=people')),
+    ...payments.filter((x) => !x.from_payroll || x.amount_cents > limits.get(x.pid)).map((x) => row(x, `payout-approve:${x.id}`, x.created_at, `${usdText(x.amount_cents)} to ${x.name} waits for you`,
+      `${x.by_name ?? 'A manager'} prepared it for ${periodText(x.period)}${x.note ? `: "${x.note.slice(0, 120)}"` : ''}. Authorize or cancel it under Payroll, Payments.`, '#/payroll?tab=payments')),
+    ...runs.filter((x) => x.top > limits.get(x.pid)).map((x) => row(x, `payroll-over:${x.id}`, x.published_at, `Employees' payroll for ${runLabel(x)} needs you`,
+      `Someone would get more than ${usdText(limits.get(x.pid))}, so only you can authorize it.`, `#/payroll/${x.id}`)),
+  ];
 }
 /** Stored notifications for the managers of a hotel (they pay its employees). */
 async function notifyPayers(pid, grp, { title, message = '', severity = 'info', link = '#/payroll' }) {
@@ -4488,7 +4570,7 @@ async function handleApi(req, res, url) {
     if (Array.isArray(r.roles) && !r.roles.includes(user.role)) fail(403, 'Your role does not have access to that');
     if (user && await mustSetup2fa(user) && !SETUP_2FA_ALLOWED.has(`${req.method} ${url.pathname}`)) fail(403, 'Set up 2-step verification to continue');
     // a password set by someone else must be replaced before anything else works (checked here, not just in the browser)
-    if (user && user.must_change_password && !PASSWORD_CHANGE_ALLOWED.has(`${req.method} ${url.pathname}`)) fail(403, 'Choose your own password to continue');
+    if (user && mustChangePassword(user) && !PASSWORD_CHANGE_ALLOWED.has(`${req.method} ${url.pathname}`)) fail(403, 'Choose your own password to continue');
     const body = req.method === 'GET' ? {} : r.raw ? await readRaw(req, r.bodyLimit) : await readBody(req, r.bodyLimit);
     const run = () => r.handler({ req, res, url, query: url.searchParams, params, body, user, ip });
     const [result] = await Promise.all([req.method === 'GET' ? readOnce(run) : run(), user ? touchSession(user) : null]);
@@ -4525,7 +4607,8 @@ export function handler(req, res) {
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k, v);
   // behind HTTPS in production: browsers must always use HTTPS for this site
   if (SECURE_COOKIE) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-  const url = new URL(req.url, 'http://localhost');
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); } catch { res.writeHead(400, { 'Content-Type': 'text/plain' }); return res.end('Bad request'); } // e.g. "//": must never stop the server
   if (url.pathname.startsWith('/api/')) return handleApi(req, res, url);
   return serveStatic(req, res, url);
 }
