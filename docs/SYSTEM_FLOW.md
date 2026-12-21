@@ -257,7 +257,7 @@ flowchart TD
     F --> G{Manager reviews<br/>each statement}
     G -->|Return for correction| H[Fix attendance, rate or item,<br/>then recalculate]
     H -->|figures changed| E
-    G -->|Approve| I{All approved and<br/>no open question?}
+    G -->|Approve| I{Everyone without an<br/>open question approved?}
     I -->|No| G
     I -->|Yes| J["Authorize Payroll<br/>with the password"]
     J --> K[Payroll locked, payments submitted<br/>for pay day]
@@ -324,6 +324,7 @@ ShiftDesk keeps the billing records; it does not charge cards.
 | Compare hotels: hours, punctuality, workforce | Reports & Analytics |
 | Set managers' rates, review and authorize their payroll | Payroll |
 | Choose how often managers are paid and their pay day | Payroll → Pay rules |
+| Report on authorized payroll across hotels | Payroll → Reports |
 
 ### Hotel Manager
 | Use case | Where |
@@ -347,6 +348,7 @@ ShiftDesk keeps the billing records; it does not charge cards.
 | Set hourly rates, allowances and deductions | Payroll → People & rates |
 | Check, correct, approve and authorize the employees' payroll | Payroll → Pay runs |
 | Follow payments and send failed ones again | Payroll → Payments, Pay runs |
+| Report on authorized payroll by pay period and person | Payroll → Reports |
 | Set the employees' pay schedule, overtime, paid breaks and leave | Payroll → Pay rules |
 | See their own pay | My pay |
 
@@ -383,9 +385,9 @@ ShiftDesk keeps the billing records; it does not charge cards.
 | The owner decides what employees may do | Self check-in, leave applications and attendance history can each be switched off under Settings. |
 | Pay is private | Only the person, their hotel's manager (employees only), the owner and the Super Admin (view only) can see it. |
 | Nobody runs their own payroll | The manager pays the employees; the owner pays the managers. |
-| No payment without a full review | Authorize Payroll needs every statement approved, no open question, and the payer's password. |
+| No payment without a full review | Authorize Payroll needs every statement approved and the payer's password. Someone with an open question is held back and paid after the answer; the others don't wait. |
 | No rate, no bulk approval | People who worked without an hourly rate have to be reviewed one by one. |
-| An authorized payroll is locked | It can't be recalculated. Rates can't be changed for days it covers. |
+| An authorized payroll is locked | It can't be recalculated, and its salary slips never change. Rates can't be changed for days it covers. |
 | Test payments only | Payments are simulated and taxes are estimates until a payroll provider is connected. |
 | Sign-in lock | 5 wrong passwords or codes lock that sign-in for 15 minutes. Wrong current passwords when changing a password are limited the same way. |
 | Temporary passwords | Must be changed before anything else works. |

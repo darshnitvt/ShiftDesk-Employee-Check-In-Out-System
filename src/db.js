@@ -242,8 +242,6 @@ const DEFAULTS = {
   // check-in and check-out only within the hotel's permitted radius
   require_location: true,
   break_limits: { Lunch: 30, 'Tea/Coffee': 15, Emergency: 30, Medical: 30, Personal: 20, Other: 15 },
-  // breaks that count as paid working time; every other break is deducted from paid hours
-  paid_breaks: ['Tea/Coffee'],
   require_2fa_managers: false,
   require_2fa_employees: false,
   require_2fa_owners: false,
@@ -252,7 +250,7 @@ const DEFAULTS = {
   permissions: defaultPermissions(),
 };
 /** The rules each owner sets for their own hotels. Anything an owner hasn't set falls back to the platform default. */
-export const RULE_KEYS = ['grace_minutes', 'overtime_hours', 'no_show_minutes', 'missing_checkout_minutes', 'early_checkin_minutes', 'require_location', 'break_limits', 'paid_breaks', 'permissions'];
+export const RULE_KEYS = ['grace_minutes', 'overtime_hours', 'no_show_minutes', 'missing_checkout_minutes', 'early_checkin_minutes', 'require_location', 'break_limits', 'permissions']; // which breaks are paid is a pay rule of each hotel (payroll_settings)
 // Settings are read on almost every request, so each server instance keeps them for a few seconds. Saving clears the copy at once;
 // another instance sees the change within CACHE_MS. Nothing is cached inside a transaction.
 const CACHE_MS = 5000;
@@ -289,7 +287,6 @@ function applyRaw(s, raw) {
     if (k === 'break_limits') {
       try { for (const [r, m] of Object.entries(JSON.parse(v))) if (BREAK_REASONS.includes(r)) s.break_limits[r] = m; } catch { /* keep defaults */ }
     }
-    else if (k === 'paid_breaks') { try { const a = JSON.parse(v); if (Array.isArray(a)) s.paid_breaks = a.filter((r) => BREAK_REASONS.includes(r)); } catch { /* keep defaults */ } }
     else if (k === 'permissions') {
       try { const p = JSON.parse(v); for (const role of Object.keys(s.permissions)) for (const key of Object.keys(s.permissions[role])) if (typeof p?.[role]?.[key] === 'boolean') s.permissions[role][key] = p[role][key]; } catch { /* keep defaults */ }
     }

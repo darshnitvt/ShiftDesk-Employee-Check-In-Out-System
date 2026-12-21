@@ -1675,8 +1675,8 @@ async function viewReports(el) {
           <td><div class="row"><span class="num hrs">${d.coverage == null ? '-' : `${d.coverage}%`}</span><span class="meter"><span class="meter-fill" data-w="${d.coverage || 0}"></span></span></div></td>
           <td class="right num">${d.late}</td><td class="right num">${h(d.hours)}</td></tr>`).join('')}</tbody></table>` }),
     breaks: () => ({ title: 'Breaks by category',
-      headers: ['Category', 'Allowed (min)', 'Counted as work time', 'Breaks taken', 'Total minutes', 'Average minutes', 'Over the allowance', 'Minutes over'],
-      rows: data.breaks.map((b) => [b.reason, b.allowed, b.paid ? 'Yes' : 'No', b.count, b.minutes, b.count ? Math.round(b.minutes / b.count) : 0, b.over, b.overMinutes]) }),
+      headers: ['Category', 'Allowed (min)', 'Counted as work time', 'Breaks taken', 'Total minutes', 'Minutes counted as work', 'Average minutes', 'Over the allowance', 'Minutes over'],
+      rows: data.breaks.map((b) => [b.reason, b.allowed, b.paid ? 'Yes' : data.rules.short_break_paid_minutes ? `Up to ${data.rules.short_break_paid_minutes} min` : 'No', b.count, b.minutes, b.paidMinutes, b.count ? Math.round(b.minutes / b.count) : 0, b.over, b.overMinutes]) }),
     leave: () => ({ title: 'Leave in this period',
       headers: ['Employee', 'Department', 'Type', 'From', 'To', 'Days in period', 'Status', 'Reason'],
       rows: data.leave.map((l) => [l.staff_name, l.department || '', l.type, l.start_date, l.end_date, l.days, l.status === 'pending' ? 'Waiting for decision' : 'Approved', l.reason || '']) }),
@@ -1692,7 +1692,7 @@ async function viewReports(el) {
   const load = async () => {
     data = await api('GET', `/api/reports${qs(st)}`);
     const t = data.totals;
-    $('#rp-rules').textContent = `Overtime after ${data.rules.overtime_hours}h a shift · breaks counted as work time: ${data.rules.paid_breaks.join(', ') || 'none'} · set by your owner`;
+    $('#rp-rules').textContent = `Overtime after ${data.rules.overtime_hours}h a shift · breaks counted as work time: ${data.rules.paid_breaks.join(', ') || 'none'}${data.rules.short_break_paid_minutes ? `, and any break up to ${data.rules.short_break_paid_minutes} min` : ''} · from Payroll > Pay rules`;
     $('#rp-tiles').innerHTML = [
       tile('Counted hours', fHours(t.paidHours || 0), `${fHours(t.hours || 0)} worked, with break rules applied · ${fYmd(data.from)} – ${fYmd(data.to)}`, null, 'timer'),
       tile('Overtime', fHours(t.overtimeHours || 0), `After ${data.rules.overtime_hours}h in one shift`, t.overtimeHours ? 'warning' : null, 'clock'),
@@ -2374,8 +2374,8 @@ async function viewOwnerSettings(el) {
           <div class="switch-row"><div class="grow"><b>Only at the hotel</b><p class="hint">Check-in and check-out need the device's location, within the permitted distance of the hotel. Set each hotel's location and distance under My Hotels &gt; Edit hotel.</p></div>${toggle('require_location', s.require_location, 'Check in and out only at the hotel')}</div></div></div>
         <div class="card"><div class="card-head"><div class="grow"><h3>${icon('coffee', 'h-ic')}Break allowances</h3><div class="sub">Alerts fire 5 minutes before a break ends and when it runs over</div></div></div><div class="card-pad form-grid">
           ${S.meta.breakReasons.map((r) => numField(`break_${r}`, r, s.break_limits[r] ?? 15, 5, 120, '')).join('')}</div></div>
-        <div class="card"><div class="card-head"><div class="grow"><h3>${icon('clock', 'h-ic')}Breaks counted as work time</h3><div class="sub">Switched on: the break counts as work time in reports. Switched off: it is taken off the hours.</div></div></div>
-          <div class="card-pad sec-stack">${S.meta.breakReasons.map((r) => `<div class="switch-row"><div class="grow"><b>${esc(r)}</b></div>${toggle(`paid.${r}`, (s.paid_breaks || []).includes(r), `${r} break counts as work time`, `paid-${r.replace(/\W/g, '')}`)}</div>`).join('')}</div></div>
+        <div class="card"><div class="card-head"><div class="grow"><h3>${icon('clock', 'h-ic')}Breaks counted as work time</h3><div class="sub">Used for pay and reports at all your hotels. Each hotel's Payroll &gt; Pay rules show the same setting and can differ from the others.</div></div></div>
+          <div class="card-pad sec-stack">${S.meta.breakReasons.map((r) => `<div class="switch-row"><div class="grow"><b>${esc(r)}</b>${d.paid_breaks_some.includes(r) ? '<p class="hint">Paid at some of your hotels only. Switch it on to pay it at all of them.</p>' : ''}</div>${toggle(`paid.${r}`, (s.paid_breaks || []).includes(r), `${r} break counts as work time`, `paid-${r.replace(/\W/g, '')}`)}</div>`).join('')}</div></div>
         ${permCard('manager', 'What managers may do', 'Daily operations at their own hotel', 'shield')}
         ${permCard('employee', 'What employees may do', 'In the Employee Portal, for their own record only', 'user')}
       </div>
@@ -2401,6 +2401,7 @@ async function viewOwnerSettings(el) {
 async function viewHotelSettings(el) {
   const p = S.props.find((x) => x.id === S.me.property_id) || {};
   const s = S.settings;
+  const pay = (await api('GET', '/api/payroll/settings')).rules;
   const row = (ic, k, v) => `<div class="dl-row"><span class="dl-ic">${icon(ic)}</span><div><dt>${k}</dt><dd>${v}</dd></div></div>`;
   const perms = S.meta.permissions?.manager || [];
   const canEdit = !!S.me.permissions?.property_edit;
@@ -2427,8 +2428,8 @@ async function viewHotelSettings(el) {
       </dl></div>
       <div class="card"><div class="card-head"><div class="grow"><h3>${icon('shield', 'h-ic')}What you may do</h3><div class="sub">Permissions the owner gave managers</div></div></div>
         <div class="card-pad sec-stack">${perms.map(([key, label, description]) => `<div class="switch-row"><div class="grow"><b>${esc(label)}</b><p class="hint">${esc(description)}</p></div>${S.me.permissions?.[key] ? pill('on_duty', 'Allowed') : '<span class="pill inactive">Off</span>'}</div>`).join('')}</div></div>
-      <div class="card"><div class="card-head"><div class="grow"><h3>${icon('coffee', 'h-ic')}Breaks counted as work time</h3><div class="sub">Set by the owner, used in reports</div></div></div><dl class="dl">
-        ${S.meta.breakReasons.map((r) => row('coffee', esc(r), (s.paid_breaks || []).includes(r) ? 'Counted as work' : 'Not counted')).join('')}
+      <div class="card"><div class="card-head"><div class="grow"><h3>${icon('coffee', 'h-ic')}Breaks counted as work time</h3><div class="sub">From the hotel's pay rules, used for pay and reports</div></div></div><dl class="dl">
+        ${S.meta.breakReasons.map((r) => row('coffee', esc(r), pay.paid_breaks.includes(r) ? 'Counted as work' : pay.short_break_paid_minutes ? `Counted up to ${pay.short_break_paid_minutes} min` : 'Not counted')).join('')}
       </dl></div>
     </div>`;
   if (canEdit) $('#hs-edit').onclick = () => openModal({
@@ -3007,7 +3008,7 @@ async function viewBreaks(el) {
             <td>${r.paid ? '<span class="pill brand">Counts as work</span>' : '<span class="pill inactive">Not counted</span>'}</td>
             <td>${!r.needs_review ? '<span class="faint">-</span>' : r.review ? `<span class="s">${icon('check', 'pill-ic')}${esc(r.review.reviewed_by_name || 'Reviewed')}${r.review.note ? ` · “${esc(r.review.note)}”` : ''}</span>` : pill('on_break', 'To review')}</td></tr>`).join('')}</tbody></table>`
     : emptyState('No breaks in this period', 'coffee')}</div></div>
-      <div class="card"><div class="card-head"><div class="grow"><h3>Break allowances</h3><div class="sub">Set by your owner</div></div></div><ul class="sec-list pad">${S.meta.breakReasons.map((r) => `<li>${icon('coffee')}<span class="grow">${esc(r)}${S.meta.noteRequired.includes(r) ? ' <span class="faint">(details required)</span>' : ''}${S.meta.reviewBreaks.includes(r) ? ' <span class="faint">(reviewed afterwards)</span>' : ''}</span>${(d.paid_breaks || []).includes(r) ? '<span class="pill brand">Counts as work</span>' : '<span class="pill inactive">Not counted</span>'}<b class="num">${d.limits[r] ?? 15} min</b></li>`).join('')}</ul></div>`;
+      <div class="card"><div class="card-head"><div class="grow"><h3>Break allowances</h3><div class="sub">Set by your owner</div></div></div><ul class="sec-list pad">${S.meta.breakReasons.map((r) => `<li>${icon('coffee')}<span class="grow">${esc(r)}${S.meta.noteRequired.includes(r) ? ' <span class="faint">(details required)</span>' : ''}${S.meta.reviewBreaks.includes(r) ? ' <span class="faint">(reviewed afterwards)</span>' : ''}</span>${(d.paid_breaks || []).includes(r) ? '<span class="pill brand">Counts as work</span>' : `<span class="pill inactive">${d.short_break_paid_minutes ? `Counts up to ${d.short_break_paid_minutes} min` : 'Not counted'}</span>`}<b class="num">${d.limits[r] ?? 15} min</b></li>`).join('')}</ul></div>`;
     bindExport('br-exp', () => ({ name: `breaks_${from}_to_${today}`, title: 'Break log', sub: `${S.me.property_name} · ${from} to ${today}`,
       headers: ['Employee', 'Category', 'Note', 'Started', 'Ended', 'Minutes', 'Allowed', 'Over', 'Status', 'Counted as work time', 'Reviewed by'],
       rows: d.rows.map((r) => [r.staff_name, r.reason, r.note, fDateTime(r.start, tz), r.end ? fTime(r.end, tz) : '', r.minutes, r.allowed, r.over, r.status, r.paid ? 'Yes' : 'No', r.needs_review ? (r.review?.reviewed_by_name || 'Not yet') : '']) }));
@@ -3871,7 +3872,7 @@ async function viewPayroll(el) {
   let tab = params.get('tab') || sessionStorage.getItem('sd-pay-tab') || 'runs';
   let pid = isOwner() ? Number(S.prop || S.props[0]?.id) : S.me.property_id;
   if (isOwner() && !S.props.some((p) => p.id === pid)) pid = S.props[0]?.id;
-  const tabs = [['runs', 'Pay runs'], ['people', 'People & rates'], ['payments', 'Payments'], ['rules', 'Pay rules']];
+  const tabs = [['runs', 'Pay runs'], ['people', 'People & rates'], ['payments', 'Payments'], ['report', 'Reports'], ['rules', 'Pay rules']];
   const draw = async () => {
     el.innerHTML = `${pageHead({ title: 'Payroll', sub: isOwner() ? "Your managers' pay, and everything about pay at your hotels. All amounts in US dollars." : "Your employees' pay: rates, payroll for each pay period, payments and pay rules. All amounts in US dollars.",
       actions: isOwner() && S.props.length > 1 ? `<select class="select" id="pr-prop" aria-label="Hotel">${propertyOptions(pid, { all: false })}</select>` : '' })}
@@ -3884,6 +3885,7 @@ async function viewPayroll(el) {
       if (tab === 'runs') await payrollRunsTab(body, pid);
       else if (tab === 'people') await payrollPeopleTab(body, pid);
       else if (tab === 'payments') await payrollPaymentsTab(body, pid);
+      else if (tab === 'report') await payrollReportTab(body, pid);
       else await payrollRulesTab(body, pid);
     } catch (e) { body.innerHTML = `<div class="card">${emptyState(e.message, 'alert')}</div>`; }
   };
@@ -3899,7 +3901,8 @@ async function payrollRunsTab(box, pid) {
       const P = lists[i]; const sc = P.schedule;
       if (!P.periods.some((x) => x.period === pick[g])) pick[g] = (P.periods.find((x) => x.ended) || P.periods[0])?.period;
       const sel = P.periods.find((x) => x.period === pick[g]);
-      const r = all.find((x) => x.grp === g && x.period === pick[g]);
+      const r = all.find((x) => x.grp === g && x.period === pick[g] && x.part === 1);
+      const later = all.filter((x) => x.grp === g && x.period === pick[g] && x.part > 1);
       const mine = g === 'manager' || !isOwner();
       return `<div class="card pay-run-card"><div class="card-head"><div class="grow"><h3>${GROUP_LABEL[g]}</h3><div class="sub">Paid ${esc(sc.frequency_text.toLowerCase())} · ${mine ? 'you run this payroll' : 'run by the hotel manager; you can also run it'}</div></div>${r ? runPill(r) : pill('', 'Not started')}</div>
         ${scheduleWarning(sc.problem)}
@@ -3908,6 +3911,7 @@ async function payrollRunsTab(box, pid) {
           <div><span>Approved</span><b>${r.status === 'approved' ? r.people : r.reviewed} of ${r.people}</b></div>${r.requested && r.status === 'review' ? `<div><span>Review requests</span><b>${r.requested}</b></div>` : ''}${r.open_disputes ? `<div><span>Open questions</span><b class="text-bad">${r.open_disputes}</b></div>` : ''}
           ${r.warnings ? `<div><span>Warnings</span><b class="text-warn">${r.warnings}</b></div>` : ''}${r.payout_date ? `<div><span>Pay day</span><b>${esc(fYmd(r.payout_date))}</b></div>` : ''}
           ${r.status === 'approved' ? `<div><span>Paid</span><b>${r.paid} of ${r.people}</b></div>` : ''}</div>
+          ${later.map((x) => `<p class="hint"><a href="#/payroll/${x.id}">Held back for a question</a>: ${peopleText(x.people)}, ${money(x.net)} net · ${RUN_STATUS_TEXT[x.status]}</p>`).join('')}
           <div class="row row-end"><a class="btn btn-primary" href="#/payroll/${r.id}">Open</a></div>`
         : sel ? `<p class="muted">Nothing calculated for ${esc(sel.label)} yet.${sel.ended ? '' : ' The period is still running: you can calculate it to see the pay so far.'}</p>
           <div class="row row-end"><button class="btn btn-primary" data-calc="${g}">${icon('refresh')}<span>Calculate</span></button></div>` : ''}</div>`;
@@ -3935,25 +3939,29 @@ async function viewPayrollRun(el, id) {
     const r = await api('GET', `/api/payroll/runs/${id}`);
     setCrumbs(isAdmin() ? [['Payroll', '#/payroll'], [`${r.property_name} · ${monthText(r.period)}`]] : [[isMulti() ? '' : S.me.property_name], ['Payroll', '#/payroll'], [`${GROUP_LABEL[r.grp]} · ${monthText(r.period)}`]]);
     const act = r.can_act; const open = r.disputes.filter((d) => d.status === 'open');
-    const inReview = r.status === 'review'; const allApproved = inReview && r.slips.length > 0 && r.reviewed === r.people;
+    // someone with an open question is held back when the payroll is authorized; the others don't wait for them
+    const heldBack = r.status === 'review' ? r.slips.filter((s) => s.open_question) : []; const ready = r.slips.filter((s) => !heldBack.includes(s));
+    const inReview = r.status === 'review'; const allApproved = inReview && ready.length > 0 && ready.every((s) => s.review === 'approved');
     const step = r.status === 'draft' ? 1 : inReview ? (allApproved ? 4 : r.requested || r.reviewed || r.returned ? 3 : 2) : r.paid_at ? 6 : 5;
     const steps = ['Calculated', 'Staff check', 'Your review', 'Authorize', 'Paid'].map((t, i) => `<li class="${step > i + 1 ? 'done' : step === i + 1 ? 'now' : ''}"><span>${i + 1}</span>${t}</li>`).join('');
     const canBulk = inReview && r.month_ended && r.slips.some((s) => ['none', 'requested'].includes(s.review) && !s.open_question && !noRate(s));
-    const unrated = inReview ? r.slips.filter((s) => s.review !== 'approved' && noRate(s)).length : 0;
-    const blockers = !inReview ? [] : [!r.month_ended && `${monthText(r.period)} has not ended yet`, open.length && `${plural(open.length, 'open question')} to answer`, unrated && `${peopleText(unrated)} worked without an hourly rate: set it and recalculate`, r.returned && `${plural(r.returned, 'statement')} returned: correct and recalculate`,
-      !allApproved && `${r.people - r.reviewed} of ${r.people} statements to approve`].filter(Boolean);
+    const unrated = inReview ? ready.filter((s) => s.review !== 'approved' && noRate(s)).length : 0;
+    const blockers = !inReview ? [] : [!r.month_ended && `${monthText(r.period)} has not ended yet`, heldBack.length > 0 && !ready.length && `${plural(open.length, 'open question')} to answer`, unrated && `${peopleText(unrated)} worked without an hourly rate: set it and recalculate`, ready.some((s) => s.review === 'returned') && `${plural(ready.filter((s) => s.review === 'returned').length, 'statement')} returned: correct and recalculate`,
+      ready.length > 0 && !allApproved && `${ready.filter((s) => s.review !== 'approved').length} of ${ready.length} statements to approve`].filter(Boolean);
     const unpaid = r.slips.filter((s) => s.net > 0 && (!s.payout_status || ['failed', 'reversed'].includes(s.payout_status)));
     const recalc = `<button class="btn" id="run-calc">${icon('refresh')}<span>Recalculate</span></button>`;
     const actions = !act ? '' : r.status === 'draft' ? `${recalc}<button class="btn btn-primary" id="run-publish">${icon('mail')}<span>Send to staff for review</span></button>`
       : inReview ? `${recalc}${canBulk ? `<button class="btn" id="run-all">${icon('check')}<span>Approve all without questions</span></button>` : ''}<button class="btn btn-primary" id="run-authorize" ${blockers.length ? 'disabled' : ''}>${icon('lock')}<span>Authorize Payroll</span></button>`
       : unpaid.length ? `<button class="btn btn-primary" id="run-pay">${icon('card')}<span>Pay the rest</span></button>` : '';
     const total = r.slips.reduce((a, s) => ({ taxes: a.taxes + s.taxes, other: a.other + s.deductions }), { taxes: 0, other: 0 });
-    el.innerHTML = `<a class="back-row" href="#/payroll">${icon('back')}Payroll</a>${pageHead({ eyebrow: r.property_name, title: `${GROUP_LABEL[r.grp]} payroll · ${monthText(r.period)}`,
+    el.innerHTML = `<a class="back-row" href="#/payroll">${icon('back')}Payroll</a>${pageHead({ eyebrow: r.property_name, title: `${GROUP_LABEL[r.grp]} payroll · ${r.period_label}`,
       sub: `Version ${r.version}${r.calculated_at ? ` · calculated ${esc(timeAgo(r.calculated_at))}` : ''}${r.approved_at ? ` · authorized by ${esc(r.approved_by)} ${esc(timeAgo(r.approved_at))}` : ` · pay day ${esc(fYmd(r.pay_date))}`}`, actions })}
       <ol class="pay-steps">${steps}</ol>
       ${r.schedule_problem ? scheduleWarning(r.schedule_problem, GROUP_LABEL[r.grp].toLowerCase()) : ''}
       ${blockers.length ? `<div class="note-box">${icon('alert')}<div><b>Not ready to authorize</b><div class="hint">${blockers.map(esc).join(' · ')}</div></div></div>` : ''}
-      ${allApproved && !blockers.length ? `<div class="note-box ok">${icon('check')}<div><b>Every statement is approved</b><div class="hint">${act ? 'Authorize the payroll to submit the payments.' : 'Waiting for the payer to authorize it.'}</div></div></div>` : ''}
+      ${allApproved && !blockers.length ? `<div class="note-box ok">${icon('check')}<div><b>${heldBack.length ? 'Ready to authorize for everyone without an open question' : 'Every statement is approved'}</b><div class="hint">${act ? 'Authorize the payroll to submit the payments.' : 'Waiting for the payer to authorize it.'}</div></div></div>` : ''}
+      ${heldBack.length && ready.length ? `<div class="note-box">${icon('alert')}<div><b>${peopleText(heldBack.length)} with an open question</b><div class="hint">${heldBack.map((s) => esc(s.name)).join(', ')}. Answer it and approve the statement to pay ${heldBack.length === 1 ? 'this person' : 'them'} with the others. Otherwise only their pay is held back when you authorize.</div></div></div>` : ''}
+      ${r.other_parts.length ? `<div class="note-box">${icon('users')}<div><b>${r.part > 1 ? 'Held back from the main payroll because of an open question' : 'Some people were held back because of an open question'}</b><div class="hint">${r.other_parts.map((x) => `<a href="#/payroll/${x.id}">${esc(x.period_label)}</a>: ${peopleText(x.people)}, ${RUN_STATUS_TEXT[x.status]}`).join(' · ')}</div></div></div>` : ''}
       ${r.status === 'approved' ? `<div class="note-box ok">${icon('check')}<div><b>${r.paid_at ? `Paid ${esc(timeAgo(r.paid_at))}` : `Pay day: ${esc(fYmd(r.payout_date, { weekday: 'long', month: 'long', day: 'numeric' }))}`}</b><div class="hint">${r.paid_at ? 'Everyone with net pay has been paid.' : `${r.paying ? `${plural(r.paying, 'payment')} submitted to ${esc(r.provider.label)}. ` : ''}${unpaid.length ? `${peopleText(unpaid.length)} without a payment: check the bank account; it is submitted once the account is ready.` : ''}`} This payroll is locked.</div></div></div>` : ''}
       <div class="tiles">${tile('Gross pay', money(r.gross), peopleText(r.people), null, 'dollar')}
         ${tile('Taxes withheld', money(total.taxes), `${money(total.other)} other deductions`, null, 'note')}
@@ -3986,10 +3994,11 @@ async function viewPayrollRun(el, id) {
         async () => { await api('POST', `/api/payroll/runs/${id}/review-all`); toast('Approved'); await draw(); }, false); });
     const skippedText = (x) => (x.skipped.length ? `, ${x.skipped.length} not sent: ${x.skipped.map((s) => `${s.name} (${s.reason})`).join(', ')}` : '');
     const early = r.pay_date > ymdIn(new Date(), homeTz());
-    $('#run-authorize')?.addEventListener('click', () => passwordModal({ title: 'Authorize Payroll', submit: `Authorize ${money(r.net)}`,
-      sub: `${monthText(r.period)} · ${peopleText(r.people)} · ${money(r.gross)} gross, ${money(total.taxes)} taxes, ${money(r.net)} net. The payments are submitted to ${esc(r.provider.label)} and the payroll is locked.`,
+    const sumOf = (k) => ready.reduce((a, s) => a + s[k], 0);
+    $('#run-authorize')?.addEventListener('click', () => passwordModal({ title: 'Authorize Payroll', submit: `Authorize ${money(sumOf('net'))}`,
+      sub: `${esc(r.period_label)} · ${peopleText(ready.length)} · ${money(sumOf('gross'))} gross, ${money(sumOf('taxes'))} taxes, ${money(sumOf('net'))} net. The payments are submitted to ${esc(r.provider.label)} and the payroll is locked.${heldBack.length ? ` Held back until their question is answered: ${heldBack.map((s) => esc(s.name)).join(', ')}.` : ''}`,
       extra: early ? `<div class="field"><span class="label">Pay by ACH direct deposit</span><label class="check"><input type="radio" name="when" value="payday" checked> On the pay day, ${esc(fYmd(r.pay_date))}</label><label class="check"><input type="radio" name="when" value="now"> As soon as possible</label></div>` : '',
-      onSubmit: async (body, f) => { const x = await api('POST', `/api/payroll/runs/${id}/authorize`, { ...body, when: early ? f.elements.when.value : 'payday' }); toast(`Payroll authorized: ${plural(x.result.sent, 'payment')} submitted${skippedText(x.result)}`, x.result.skipped.length ? 'error' : 'ok'); await draw(); } }));
+      onSubmit: async (body, f) => { const x = await api('POST', `/api/payroll/runs/${id}/authorize`, { ...body, when: early ? f.elements.when.value : 'payday' }); toast(`Payroll authorized: ${plural(x.result.sent, 'payment')} submitted${skippedText(x.result)}${x.result.held.length ? `. Held back: ${x.result.held.join(', ')}` : ''}`, x.result.skipped.length ? 'error' : 'ok'); await draw(); } }));
     $('#run-pay')?.addEventListener('click', () => passwordModal({ title: 'Pay the rest', submit: `Pay ${money(unpaid.reduce((a, s) => a + s.net, 0))}`,
       sub: `Submits the net pay of ${peopleText(unpaid.length)} without a payment, or whose payment failed. People without a checked bank account are skipped.`,
       onSubmit: async (body) => { const x = await api('POST', `/api/payroll/runs/${id}/pay`, body); toast(`${plural(x.result.sent, 'payment')} submitted${skippedText(x.result)}`, x.result.skipped.length ? 'error' : 'ok'); await draw(); } }));
@@ -4202,6 +4211,56 @@ async function oneOffPaymentModal(pid, done) {
     onSubmit: async (f, close) => { await api('POST', '/api/payouts', { staff_id: Number(f.elements.staff_id.value), amount: f.elements.amount.value, period: f.elements.period.value, purpose: 'adjustment', note: val(f, 'note') }); close(); toast('Prepared: select Authorize to send it'); await done(); } });
 }
 
+/** Authorized payroll over several months: by pay period, person and (for owners) hotel. */
+async function payrollReportTab(box, pid) {
+  const now = monthOf();
+  const st = { from: `${now.slice(0, 4)}-01`, to: now, grp: '', all: isOwner() && S.props.length > 1 };
+  const TABS = [['periods', 'By pay period'], ['people', 'By person'], ...(isOwner() ? [['hotels', 'By hotel']] : [])];
+  let tab = 'periods'; let d = null;
+  const several = () => st.all;
+  // each view: the first columns; the money columns are the same everywhere
+  const views = {
+    periods: () => ({ title: 'Payroll by pay period', rows: d.periods, cols: [['Pay period', (x) => x.period_label], ...(several() ? [['Hotel', (x) => x.property_name]] : []), ...(isOwner() ? [['Group', (x) => GROUP_LABEL[x.grp]]] : []), ['Pay day', (x) => x.payout_date || ''], ['People', (x) => x.people, 1]] }),
+    people: () => ({ title: 'Payroll by person', rows: d.people, cols: [['Person', (x) => x.name], ['Position', (x) => x.position || ''], ...(several() ? [['Hotel', (x) => x.property_name]] : []), ...(isOwner() ? [['Group', (x) => GROUP_LABEL[x.grp]]] : []), ['Pay periods', (x) => x.pay_periods, 1]] }),
+    hotels: () => ({ title: 'Payroll by hotel', rows: d.hotels, cols: [['Hotel', (x) => x.property_name], ['Group', (x) => GROUP_LABEL[x.grp]], ['Payrolls', (x) => x.pay_periods, 1], ['People', (x) => x.people, 1]] }),
+  };
+  const SUMS = [['Regular hours', 'regular_minutes'], ['Overtime hours', 'overtime_minutes'], ['Gross', 'gross'], ['Taxes', 'taxes'], ['Other deductions', 'deductions'], ['Net', 'net'], ['Paid', 'paid'], ['Not paid yet', 'unpaid']];
+  const isTime = (k) => k.endsWith('_minutes');
+  const range = () => (st.from === st.to ? monthText(st.from) : `${monthText(st.from)} – ${monthText(st.to)}`);
+  const where = () => (several() ? 'All hotels' : propById(pid)?.name || S.me.property_name);
+  box.innerHTML = `<div class="filters">
+      <div class="field"><label for="py-from">From</label><input class="input input-sm" type="month" id="py-from" value="${st.from}" max="${now}"></div>
+      <div class="field"><label for="py-to">To</label><input class="input input-sm" type="month" id="py-to" value="${st.to}" max="${now}"></div>
+      ${isOwner() ? `<div class="field"><label for="py-grp">Group</label><select class="select" id="py-grp"><option value="">Employees and managers</option><option value="employee">Employees</option><option value="manager">Managers</option></select></div>` : ''}
+      ${isOwner() && S.props.length > 1 ? `<div class="field"><label for="py-hotels">Hotels</label><select class="select" id="py-hotels"><option value="all">All hotels</option><option value="one">${esc(propById(pid)?.name || 'This hotel')}</option></select></div>` : ''}
+      <span class="grow"></span>${exportButtons('py-exp')}</div>
+    <div class="error-box hidden" id="py-err" role="alert"></div><div id="py-body">${skeleton()}</div>`;
+  const draw = () => {
+    const v = views[tab](); const t = d.totals; const body = $('#py-body', box);
+    body.innerHTML = `<div class="tiles">${tile('Gross pay', money(t.gross), `${peopleText(t.people)} · ${plural(t.pay_periods, 'payroll')}`, null, 'dollar')}${tile('Taxes and deductions', money(t.taxes + t.deductions), `${money(t.taxes)} taxes · ${money(t.deductions)} other`, null)}
+        ${tile('Net pay', money(t.net), `${money(t.paid)} paid${t.unpaid > 0 ? ` · ${money(t.unpaid)} not paid yet` : ''}`, null, 'card')}${tile('Hours', hrsOf(t.regular_minutes + t.overtime_minutes), `${hrsOf(t.overtime_minutes)} overtime`, null, 'clock')}</div>
+      ${d.pending.length ? `<div class="banner info card-gap">${icon('clock')}<span><b>${plural(d.pending.length, 'payroll')} not included:</b> not authorized yet. ${d.pending.slice(0, 6).map((r) => `<a href="#/payroll/${r.id}">${esc(r.period_label)}${several() ? `, ${esc(r.property_name)}` : ''} (${GROUP_LABEL[r.grp].toLowerCase()})</a>`).join(' · ')}${d.pending.length > 6 ? ` and ${d.pending.length - 6} more` : ''}</span></div>` : ''}
+      <div class="card card-gap"><div class="card-head wrap"><div class="seg" role="tablist" aria-label="Payroll report">${TABS.map(([k, l]) => `<button class="seg-btn" role="tab" data-rep="${k}" aria-pressed="${k === tab}">${l}</button>`).join('')}</div><span class="grow"></span>
+        <span class="hint">Authorized payrolls only. A pay period counts in the month it starts. One-off payments are under Payments.</span></div>
+        <div class="table-wrap">${v.rows.length ? `<table class="table"><thead><tr>${v.cols.map(([h, , r]) => `<th class="${r ? 'right' : ''}">${h}</th>`).join('')}${SUMS.map(([h]) => `<th class="right">${h}</th>`).join('')}</tr></thead><tbody>
+        ${v.rows.map((x) => `<tr>${v.cols.map(([, f, r], i) => `<td class="${r ? 'right num' : ''}">${i ? esc(f(x)) : x.run_id ? `<a href="#/payroll/${x.run_id}"><b>${esc(f(x))}</b></a>` : `<b>${esc(f(x))}</b>`}</td>`).join('')}${SUMS.map(([, k]) => `<td class="right nowrap">${isTime(k) ? hrsOf(x[k]) : money(x[k])}</td>`).join('')}</tr>`).join('')}</tbody></table>`
+        : emptyState('No authorized payroll in these months', 'dollar', 'Payrolls appear here once they are authorized.')}</div></div>`;
+    $$('[data-rep]', body).forEach((b) => b.addEventListener('click', () => { tab = b.dataset.rep; draw(); }));
+  };
+  const load = async () => {
+    const err = $('#py-err', box); err.classList.add('hidden');
+    try { d = await api('GET', `/api/payroll/report${qs({ from: st.from, to: st.to, grp: st.grp, property_id: several() ? '' : pid })}`); draw(); }
+    catch (e) { d = null; $('#py-body', box).innerHTML = ''; err.textContent = e.message; err.classList.remove('hidden'); }
+  };
+  for (const k of ['from', 'to']) $(`#py-${k}`, box).addEventListener('change', (e) => { if (e.target.value) { st[k] = e.target.value; load(); } });
+  $('#py-grp', box)?.addEventListener('change', (e) => { st.grp = e.target.value; load(); });
+  $('#py-hotels', box)?.addEventListener('change', (e) => { st.all = e.target.value === 'all'; load(); });
+  bindExport('py-exp', () => { if (!d) return null; const v = views[tab]();
+    return { name: `payroll-report-${tab}-${st.from}-to-${st.to}`, title: v.title, sub: `${where()} · ${range()} · authorized payrolls`, headers: [...v.cols.map(([h]) => h), ...SUMS.map(([h]) => h)],
+      rows: v.rows.map((x) => [...v.cols.map(([, f]) => f(x)), ...SUMS.map(([, k]) => (isTime(k) ? x[k] / 60 : x[k]).toFixed(2))]) }; });
+  await load();
+}
+
 async function payrollRulesTab(box, pid) {
   const d = await api('GET', `/api/payroll/settings${qs({ property_id: pid })}`);
   const r = d.rules;
@@ -4225,7 +4284,7 @@ async function payrollRulesTab(box, pid) {
       ${group('manager', 'Managers', !d.can_edit_manager_payday)}
       <p class="hint full">State rules: ${esc(d.source)}. Paying more often is always allowed. Check current state law, especially for exemptions and state approvals.</p>
       <div class="field full"><h4>Hours, breaks and leave</h4></div>
-      <div class="field full"><span class="label">Paid break types</span>${checks('paid_breaks', d.break_types, r.paid_breaks)}<span class="hint">Other breaks are taken off the paid hours.</span></div>
+      <div class="field full"><span class="label">Paid break types</span>${checks('paid_breaks', d.break_types, r.paid_breaks)}<span class="hint">Other breaks are taken off the paid hours. Attendance reports use the same rule.</span></div>
       <div class="field"><label for="ru-short">Breaks up to this many minutes are always paid</label><input class="input" id="ru-short" name="short_break_paid_minutes" type="number" min="0" max="60" value="${r.short_break_paid_minutes}"><span class="hint">US federal rule: rest breaks of 5 to 20 minutes are paid. 0 = off.</span></div>
       <div class="field"><label for="ru-week">Overtime after (hours per week)</label><input class="input" id="ru-week" name="overtime_weekly_hours" type="number" min="1" max="80" value="${r.overtime_weekly_hours}"><span class="hint">40 under the US federal rule.</span></div>
       <div class="field"><label for="ru-day">Overtime after (hours per day)</label><input class="input" id="ru-day" name="overtime_daily_hours" type="number" min="0" max="24" value="${r.overtime_daily_hours}"><span class="hint">0 = no daily limit. Some states (e.g. California) use 8.</span></div>
