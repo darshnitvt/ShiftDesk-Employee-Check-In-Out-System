@@ -1,4 +1,4 @@
-// npm run db:backup [-- path/to/save.json.gz]
+// npm run db:backup [-- path/to/save.json.gz.enc]
 // Makes a backup now and stores it with the others (Supabase Storage, or data/backups on a computer).
 // With a path, a copy is also written there.
 import fs from 'node:fs';

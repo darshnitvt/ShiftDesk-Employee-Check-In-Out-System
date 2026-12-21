@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import pg from 'pg';
-import { startServer, startDatabase, runScript, Client } from './helpers.js';
+import { startServer, startDatabase, runScript, Client, approveAccount } from './helpers.js';
 import { calculatePay, payoutDate, usHolidays, parsePeriod, periodFor, periodLabel, frequencyProblem, stateFrom, itemIn, applyTaxes, reviewWindow } from '../src/payroll.js';
 import { estimateTaxes } from '../src/payroll-tax.js';
 import { CRON_SECRET } from './helpers.js';
@@ -40,7 +40,7 @@ before(async () => {
   ok(r, 'add staff'); S.tess = r.data.id;
   const a = await mgr.post(`/api/staff/${S.tess}/account`, { password: TEMP }); ok(a, 'sign-in');
   await emp.login(a.data.username, TEMP); ok(await emp.post('/api/me/password', { current: TEMP, next: PW }), 'own password');
-  ok(await emp.put('/api/me/bank-account', { holder_name: 'Tess Walker', account_number: '123456781234', bank_code: '021000021', password: PW }), 'bank account');
+  ok(await emp.put('/api/me/bank-account', { holder_name: 'Tess Walker', account_number: '123456781234', bank_code: '021000021', password: PW }), 'bank account'); await approveAccount(owner, S.tess);
   // six 9-hour days (30-minute lunch, 10-minute coffee) from the 8th of last month, and one check-in without a check-out on the 20th
   for (let i = 0; i < 6; i++) {
     const d = `${LAST}-${String(8 + i).padStart(2, '0')}`; const t = (h, m = 0) => new Date(Date.parse(`${d}T14:00:00Z`) + (h * 60 + m) * 60000).toISOString();
@@ -412,6 +412,7 @@ describe('pay schedules by state', () => {
     for (const p of people) ok(await other.post(`/api/payroll/people/${p.id}/rates`, { hourly: 20, overtime: 30, effective_from: addDays(run.period_start, -30) }), 'rate');
     await sql('DELETE FROM payslips WHERE run_id=$1', [run.id]); await sql('DELETE FROM payroll_runs WHERE id=$1', [run.id]);
     ok(await other.put(`/api/payroll/payees/${people[0].id}/bank-account`, { holder_name: people[0].name, account_number: '445566778', bank_code: '021000021', password: 'Manager@123' }), 'bank account');
+    await approveAccount(owner, people[0].id);
     ok(await other.put('/api/payroll/settings', { employee_pay_lag_days: 20 }), 'a pay day after today');
     await new Client(srv.base).get('/api/cron/maintenance', { authorization: `Bearer ${CRON_SECRET}` });
     const x = (await other.get('/api/payroll/runs')).data.find((q) => q.grp === 'employee' && q.period === run.period);
@@ -426,6 +427,9 @@ describe('pay schedules by state', () => {
     // someone who adds a bank account later is submitted by the daily job
     const next = a.data.slips.find((s) => s.net > 0 && s.staff_id !== people[0].id);
     ok(await other.put(`/api/payroll/payees/${next.staff_id}/bank-account`, { holder_name: next.name, account_number: '998877665', bank_code: '021000021', password: 'Manager@123' }), 'second account');
+    const waiting = async () => (await other.get(`/api/payroll/runs/${x.id}`)).data.slips.find((s) => s.staff_id === next.staff_id);
+    await new Client(srv.base).get('/api/cron/maintenance', { authorization: `Bearer ${CRON_SECRET}` }); assert.equal((await waiting()).payout_status, null, 'nothing is sent before the owner approves the account');
+    await approveAccount(owner, next.staff_id);
     await new Client(srv.base).get('/api/cron/maintenance', { authorization: `Bearer ${CRON_SECRET}` });
     assert.equal((await other.get(`/api/payroll/runs/${x.id}`)).data.slips.find((s) => s.staff_id === next.staff_id).payout_scheduled, a.data.payout_date);
   });
@@ -464,7 +468,11 @@ describe('pay schedules by state', () => {
     held = (await other.post(`/api/payroll/runs/${heldId}/calculate`)).data; assert.equal(held.slips.length, 1); assert.equal(held.slips[0].gross, who.gross + 25); assert.equal(held.version, 2);
     const rep = (await other.get(`/api/payroll/report?from=${older.first.slice(0, 7)}&to=${older.first.slice(0, 7)}`)).data; assert.ok(rep.pending.some((x) => x.id === heldId && /held back/.test(x.period_label)));
     ok(await other.post(`/api/payroll/payslips/${held.slips[0].id}/review`, { decision: 'approve', note: 'Added the missing overtime.' }), 'answer and approve');
-    if (held.slips[0].account_status !== 'verified') ok(await other.put(`/api/payroll/payees/${who.staff_id}/bank-account`, { holder_name: who.name, account_number: '445566779', bank_code: '021000021', ...PASS }), 'bank account');
+    if (held.slips[0].account_status !== 'verified') { ok(await other.put(`/api/payroll/payees/${who.staff_id}/bank-account`, { holder_name: who.name, account_number: '445566779', bank_code: '021000021', ...PASS }), 'bank account'); await approveAccount(owner, who.staff_id); }
+    // pay above the hotel's limit: only the owner can authorize it, and only the owner sets the limit
+    is(await other.put('/api/payroll/settings', { manager_pay_limit: 50000 }), 400, 'the manager raises the limit'); const lim = (n) => owner.put('/api/payroll/settings', { property_id: held.property_id, manager_pay_limit: n });
+    ok(await lim(1), 'owner lowers it'); const no = await other.post(`/api/payroll/runs/${heldId}/authorize`, PASS); is(no, 403, 'above the limit'); assert.match(no.data.error, new RegExp(who.name));
+    assert.match(JSON.stringify((await owner.get('/api/notifications')).data), /only you can authorize it/); ok(await lim(5000), 'back');
     const b = await other.post(`/api/payroll/runs/${heldId}/authorize`, PASS); ok(b, 'authorize the held one'); assert.equal(b.data.status, 'approved'); assert.equal(b.data.result.sent, 1); assert.deepEqual(b.data.result.held, []);
     const paid = await sql("SELECT amount_cents FROM payouts WHERE staff_id=$1 AND period=$2 AND purpose='salary'", [who.staff_id, older.period]);
     assert.equal(paid.length, 1, 'paid once'); assert.equal(paid[0].amount_cents, Math.round(b.data.net * 100)); assert.equal((await mine()).length, 1);

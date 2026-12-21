@@ -173,6 +173,7 @@ should use Pro.
   `npm run demo:passwords <password>` then gives every employee who hasn't chosen their own password the same demo password.
 - **Restoring a backup:** in Supabase, go to **Storage > backups**, then run
   `npm run db:restore -- <backup name> --replace` on your computer. It saves a copy of the current data first.
+  Backups are encrypted: the `SHIFTDESK_SECRET_KEY_HEX` in your `.env` must be the one the site uses.
 - **Supabase's own backups:** paid Supabase plans also keep daily database backups (see **Database > Backups**).
   ShiftDesk's backups are in addition to those.
 - **Changing the database password:** update `DATABASE_URL` in Vercel and in `.env`, then redeploy.
