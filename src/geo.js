@@ -1,4 +1,4 @@
-// Is a phone or computer at the hotel? Distances on the earth's surface, and the checks on a position sent by the browser.
+// Is a phone or computer at the hotel? Distances on the earth's surface, and the punches on a position sent by the browser.
 export const RADIUS_MIN = 50;
 export const RADIUS_MAX = 2000;
 

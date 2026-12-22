@@ -86,8 +86,8 @@ describe('tasks', () => {
 });
 
 describe('own attendance', () => {
-  it('follows check in, break, check out, once per shift', async () => {
-    is(await mgr.post(`/api/staff/${S.id}/punch`, { type: 'in' }), 403, 'the manager cannot check them in');
+  it('follows punch in, break, punch out, once per shift', async () => {
+    is(await mgr.post(`/api/staff/${S.id}/punch`, { type: 'in' }), 403, 'the manager cannot punch them in');
     is(await emp.post('/api/me/punch', { type: 'out' }), 409, 'out before in');
     is(await emp.post('/api/me/punch', { type: 'constructor' }), 400, 'nonsense');
     const two = await Promise.all([emp.post('/api/me/punch', { type: 'in' }), emp.post('/api/me/punch', { type: 'in' })]);
@@ -99,7 +99,7 @@ describe('own attendance', () => {
     ok(await emp.post('/api/me/punch', { type: 'break_end' }), 'end break');
     ok(await emp.post('/api/me/punch', { type: 'out', note: 'Done' }), 'out');
     const again = await emp.post('/api/me/punch', { type: 'in' });
-    is(again, 409, 'second check-in'); assert.match(again.data.error, /^You have already checked in/);
+    is(again, 409, 'second punch-in'); assert.match(again.data.error, /^You have already punched in/);
     const d = (await emp.get('/api/me/today')).data;
     assert.equal(d.staff.shift_done, true); assert.equal(d.events.length, 4);
   });

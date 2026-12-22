@@ -93,7 +93,7 @@ Also run `npm test`. It uses its own embedded database, not Supabase, and should
 
 1. Commit and push the changes to GitHub. Check that `git status` does **not** list `.env` or anything in `data/`.
    Both are in `.gitignore`.
-2. On vercel.com, select **Add New > Project** and import the `ShiftDesk-Employee-Check-In-Out-System` repository.
+2. On vercel.com, select **Add New > Project** and import the `ShiftDesk-Employee-Punch-In-Out-System` repository.
 3. On the configuration screen:
    - **Framework Preset:** Other.
    - **Root Directory:** leave it as it is (the repository root).
@@ -134,7 +134,7 @@ with a message that names it. Add the variable, then select **Redeploy**.
 Open the `https://….vercel.app` address and check each item:
 
 - [ ] The sign-in page loads, and you can sign in as the super admin, an owner and a manager.
-- [ ] At the hotel and during their shift, an employee can check in, start and end a break, and check out on their own dashboard. The manager sees it under **Live attendance**. A second check-in for the same shift is refused.
+- [ ] At the hotel and during their shift, an employee can punch in, start and end a break, and punch out on their own dashboard. The manager sees it under **Live attendance**. A second punch-in for the same shift is refused.
 - [ ] Reports, leave, corrections and the audit log open.
 - [ ] Someone with 2-step verification can sign in with their authenticator code. This proves the secret key is right.
 - [ ] Five wrong passwords lock that username for 15 minutes.
@@ -165,8 +165,8 @@ should use Pro.
   the same database as the live site if the variables are enabled for **Preview**.
 - **Deploying a change:** push to GitHub and Vercel deploys it automatically. If the change adds tables or columns, run
   `npm run db:migrate` locally first. It only adds what is missing and never deletes data.
-- **Hotel locations:** check-in only works near the hotel. The owner sets each position under **My Hotels > the hotel > Edit hotel** (stand at the hotel and
-  select **Use my current location**, or paste it from a map). Until then, nobody at that hotel can check in or out. The demo hotels already have one.
+- **Hotel locations:** punch-in only works near the hotel. The owner sets each position under **My Hotels > the hotel > Edit hotel** (stand at the hotel and
+  select **Use my current location**, or paste it from a map). Until then, nobody at that hotel can punch in or out. The demo hotels already have one.
 - **Sample data (optional):** `npm run demo:data` makes a backup, then adds a sign-in for every employee, plus sample attendance, leave,
   documents, shift messages and announcements. It only adds, but it writes to the database in your `.env`, and there is no undo command other than restoring that
   backup. Don't run it once real attendance is being recorded. Every account is listed in `data\all-logins.csv`: keep it private.

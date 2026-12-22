@@ -1,7 +1,7 @@
 // npm run demo:data
 // Sample data for the whole system, on top of what db:migrate puts into an empty database. It only ADDS: nothing that already exists is changed or removed.
 //   - a sign-in for every active employee who has none, each with its own random temporary password
-//   - attendance for the days since each person's last recorded shift (up to yesterday; today stays empty so people can check in)
+//   - attendance for the days since each person's last recorded shift (up to yesterday; today stays empty so people can punch in)
 //   - leave, documents and notifications for employees who have none, and contact details where they are blank
 //   - a shift message for every employee (from the manager) and every manager (from the owner)
 //   - tasks from the manager for employees who have none
@@ -154,7 +154,7 @@ async function addShiftMessage(s, from, rules) {
   if (await db.prepare("SELECT 1 FROM staff_notifications WHERE staff_id=? AND type IN ('shift_notice','shift_changed') LIMIT 1").get(s.id)) return 0;
   const days = String(s.work_days).split(',').map(Number).sort((a, b) => (a + 6) % 7 - (b + 6) % 7).map((d) => ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d]);
   await db.prepare("INSERT INTO staff_notifications (staff_id, type, severity, title, message, link, created_at) VALUES (?,'shift_notice','info',?,?,?,?)").run(s.id, `Your shift, from ${from}`,
-    `${t12(s.shift_start)} to ${t12(s.shift_end)}${s.split_start ? ` and ${t12(s.split_start)} to ${t12(s.split_end)}` : ''}, ${days.length === 7 ? 'every day' : days.join(', ')}. Check-in opens ${rules.early_checkin_minutes} min before the start. ${pick(['Please be on time.', 'Let me know early if you need a change.', 'Thank you for your work this week.'])}`,
+    `${t12(s.shift_start)} to ${t12(s.shift_end)}${s.split_start ? ` and ${t12(s.split_start)} to ${t12(s.split_end)}` : ''}, ${days.length === 7 ? 'every day' : days.join(', ')}. Punch-in opens ${rules.early_checkin_minutes} min before the start. ${pick(['Please be on time.', 'Let me know early if you need a change.', 'Thank you for your work this week.'])}`,
     s.role === 'manager' ? '#/mytime' : '#/shifts', iso(Date.now() - rand(2, 30) * 3600000));
   return 1;
 }
@@ -168,18 +168,18 @@ async function addCompanyData() {
     n.announcements++;
   };
   const admin = await db.prepare("SELECT id FROM users WHERE role='superadmin' AND active=1 ORDER BY id LIMIT 1").get();
-  if (admin) await add('Check-in now works at the hotel only', 'Staff can check in and out only during their shift and within the permitted distance of the hotel. Please check the location of each hotel under My Hotels.', 'owners', '', admin.id);
+  if (admin) await add('Punch-in now works at the hotel only', 'Staff can punch in and out only during their shift and within the permitted distance of the hotel. Please check the location of each hotel under My Hotels.', 'owners', '', admin.id);
   for (const o of await db.prepare("SELECT id FROM users WHERE role='owner' AND active=1 ORDER BY id").all()) {
     const hotels = (await db.prepare('SELECT id FROM properties WHERE owner_id=? AND active=1 ORDER BY id').all(o.id)).map((p) => p.id);
     if (!hotels.length) continue;
-    await add('Please allow location access on your phone', 'Check-in and check-out now confirm that you are at the hotel. Ask your team to allow location for ShiftDesk before their next shift.', 'managers', hotels.join(','), o.id);
+    await add('Please allow location access on your phone', 'Punch-in and punch-out now confirm that you are at the hotel. Ask your team to allow location for ShiftDesk before their next shift.', 'managers', hotels.join(','), o.id);
     const marks = hotels.map(() => '?').join(',');
     if (await db.prepare(`SELECT 1 FROM correction_requests WHERE status='pending' AND property_id IN (${marks}) LIMIT 1`).get(...hotels)) continue;
     const e = await db.prepare(`SELECT e.id, e.staff_id, e.property_id, e.at, s.user_id FROM events e JOIN staff s ON s.id=e.staff_id JOIN users u ON u.id=s.user_id AND u.role='manager' AND u.active=1
       WHERE e.type='in' AND e.property_id IN (${marks}) AND e.at<? ORDER BY e.at DESC LIMIT 1`).get(...hotels, iso(Date.now() - DAY));
     if (!e) continue;
     await db.prepare('INSERT INTO correction_requests (event_id, staff_id, property_id, requested_by, current_at, requested_at, reason, created_at) VALUES (?,?,?,?,?,?,?,?)')
-      .run(e.id, e.staff_id, e.property_id, e.user_id, e.at, iso(Date.parse(e.at) - 4 * 60000), 'I was helping a guest and checked in a few minutes late', iso(Date.now() - rand(2, 20) * 3600000));
+      .run(e.id, e.staff_id, e.property_id, e.user_id, e.at, iso(Date.parse(e.at) - 4 * 60000), 'I was helping a guest and punched in a few minutes late', iso(Date.now() - rand(2, 20) * 3600000));
     n.corrections++;
   }
   return n;

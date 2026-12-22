@@ -110,7 +110,7 @@ Dates and times stay as ISO text, exactly as stored today, so time-zone logic, r
   - the backup and restore round trip;
   - the SQLite → Postgres import, with the counts compared.
 - A full import of your current `data/shiftdesk.db` into a test Postgres, then the app run against it and every page checked.
-- After deploying: a short checklist run on the live URL (sign in as each role, check-in/break/out, leave, correction, report export, backup).
+- After deploying: a short checklist run on the live URL (sign in as each role, punch-in/break/out, leave, correction, report export, backup).
 
 ## 7. Things that change for users
 - Nothing visible, except that backup files are `.json.gz` instead of `.db`.

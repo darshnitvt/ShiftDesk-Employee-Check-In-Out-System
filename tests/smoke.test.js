@@ -109,7 +109,7 @@ describe('3. Who can see what (role separation)', () => {
   });
   it('keeps owners out of daily operations and platform admin', async () => {
     for (const p of ['/api/dashboard', '/api/roster', '/api/events', '/api/leave', '/api/breaks', '/api/owners', '/api/billing', '/api/admin/health', '/api/platform']) is(await richard.get(p), 403, `owner ${p}`);
-    is(await richard.post('/api/staff/1/punch', { type: 'in' }), 403, 'owner cannot check people in');
+    is(await richard.post('/api/staff/1/punch', { type: 'in' }), 403, 'owner cannot punch people in');
   });
   it('keeps managers out of owner and admin pages', async () => {
     for (const p of ['/api/owners', '/api/billing', '/api/admin/health', '/api/overview', '/api/owner/managers', '/api/users', '/api/analytics', '/api/platform']) is(await olivia.get(p), 403, `manager ${p}`);
@@ -285,23 +285,23 @@ describe('7. Hotel manager: time clock, breaks, leave and corrections', () => {
     const make = async (id) => { const r = await olivia.post(`/api/staff/${id}/account`, { password: 'Temp1234x' }); ok(r, 'sign-in'); const c = new Client(srv.base, AT_SEASIDE); await c.login(r.data.username, 'Temp1234x'); ok(await c.post('/api/me/password', { current: 'Temp1234x', next: 'OwnPass123' }), 'password'); return c; };
     sam = await make(S.sam); riley = await make(S.riley);
   });
-  it('cannot check employees in: they do it themselves', async () => {
+  it('cannot punch employees in: they do it themselves', async () => {
     for (const type of ['in', 'out', 'break_start']) is(await olivia.post(`/api/staff/${S.sam}/punch`, { type, reason_type: 'Lunch' }), 403, type);
   });
-  it('records a full shift: check in, lunch break, check out', async () => {
-    ok(await sam.post('/api/me/punch', { type: 'in' }), 'check in');
-    is(await sam.post('/api/me/punch', { type: 'in' }), 409, 'already checked in');
+  it('records a full shift: punch in, lunch break, punch out', async () => {
+    ok(await sam.post('/api/me/punch', { type: 'in' }), 'punch in');
+    is(await sam.post('/api/me/punch', { type: 'in' }), 409, 'already punched in');
     is(await sam.post('/api/me/punch', { type: 'break_start' }), 400, 'break needs a reason');
     is(await sam.post('/api/me/punch', { type: 'break_start', reason_type: 'Other' }), 400, '"Other" needs a note');
     ok(await sam.post('/api/me/punch', { type: 'break_start', reason_type: 'Lunch' }), 'lunch');
     const board = await olivia.get('/api/staff'); assert.equal(board.data.find((s) => s.id === S.sam).status, 'on_break');
     ok(await sam.post('/api/me/punch', { type: 'break_end' }), 'end break');
     ok(await sam.post('/api/me/punch', { type: 'break_start', reason_type: 'Medical', note: 'Smoke test' }), 'medical break');
-    ok(await sam.post('/api/me/punch', { type: 'out' }), 'check out (ends the break)');
+    ok(await sam.post('/api/me/punch', { type: 'out' }), 'punch out (ends the break)');
   });
-  it('allows only one check-in per shift', async () => {
+  it('allows only one punch-in per shift', async () => {
     const r = await sam.post('/api/me/punch', { type: 'in' });
-    is(r, 409, 'second check-in'); assert.match(r.data.error, /already checked in and out/);
+    is(r, 409, 'second punch-in'); assert.match(r.data.error, /already punched in and out/);
     const board = await olivia.get('/api/staff'); assert.equal(board.data.find((s) => s.id === S.sam).shift_done, true);
   });
   it('lists breaks and reviews the medical one', async () => {
@@ -357,10 +357,10 @@ describe('7. Hotel manager: time clock, breaks, leave and corrections', () => {
   it('shares an employee with another hotel of the same owner', async () => {
     ok(await richard.post('/api/owner/assignments', { staff_id: S.riley, property_id: S.jamesProp, position: 'Relief Agent' }), 'share');
     const atJames = await james.get('/api/staff'); assert.ok(atJames.data.some((s) => s.id === S.riley), 'shows on the other hotel\'s board');
-    ok(await riley.post('/api/me/punch', { type: 'in', property_id: S.jamesProp, location: AT_LIBERTY }), 'other hotel checks them in');
-    is(await riley.post('/api/me/punch', { type: 'out' }), 403, 'check-out is at the hotel they checked in at');
+    ok(await riley.post('/api/me/punch', { type: 'in', property_id: S.jamesProp, location: AT_LIBERTY }), 'other hotel punches them in');
+    is(await riley.post('/api/me/punch', { type: 'out' }), 403, 'punch-out is at the hotel they punched in at');
     is(await james.put(`/api/staff/${S.riley}`, { name: 'Hacked', shift_start: '09:00', shift_end: '17:00', work_days: '1' }), 403, 'other hotel cannot edit the record');
-    ok(await riley.post('/api/me/punch', { type: 'out', location: AT_LIBERTY }), 'other hotel checks them out');
+    ok(await riley.post('/api/me/punch', { type: 'out', location: AT_LIBERTY }), 'other hotel punches them out');
     const asg = (await richard.get('/api/staff')).data.find((s) => s.id === S.riley).assignments[0];
     ok(await richard.del(`/api/owner/assignments/${asg.id}`), 'stop sharing');
     is(await priya.post('/api/owner/assignments', { staff_id: S.riley, property_id: S.marcusProp }), 403, "another owner can't share it");

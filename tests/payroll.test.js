@@ -41,7 +41,7 @@ before(async () => {
   const a = await mgr.post(`/api/staff/${S.tess}/account`, { password: TEMP }); ok(a, 'sign-in');
   await emp.login(a.data.username, TEMP); ok(await emp.post('/api/me/password', { current: TEMP, next: PW }), 'own password');
   ok(await emp.put('/api/me/bank-account', { holder_name: 'Tess Walker', account_number: '123456781234', bank_code: '021000021', password: PW }), 'bank account'); await approveAccount(owner, S.tess);
-  // six 9-hour days (30-minute lunch, 10-minute coffee) from the 8th of last month, and one check-in without a check-out on the 20th
+  // six 9-hour days (30-minute lunch, 10-minute coffee) from the 8th of last month, and one punch-in without a punch-out on the 20th
   for (let i = 0; i < 6; i++) {
     const d = `${LAST}-${String(8 + i).padStart(2, '0')}`; const t = (h, m = 0) => new Date(Date.parse(`${d}T14:00:00Z`) + (h * 60 + m) * 60000).toISOString();
     for (const [type, at, reason] of [['in', t(0)], ['break_start', t(4), 'Lunch'], ['break_end', t(4, 30)], ['break_start', t(6), 'Tea/Coffee'], ['break_end', t(6, 10)], ['out', t(9)]]) {
@@ -137,7 +137,7 @@ describe('a month of payroll', () => {
     is(await emp.post(url, { file: { name: 'schedule.png', data: PNG } }), 400, 'a file without a question');
     is(await emp.post(url, { message: 'Wrong hours on the 20th', file: { name: 'x.exe', data: 'data:application/octet-stream;base64,TVqQAAMAAAAEAAAA' } }), 400, 'not a PDF or image');
     is(await mgr.post(url, {}), 403, 'the manager for the employee');
-    ok(await emp.post(url, { message: 'I worked on the 20th until 6 PM but forgot to check out.', file: { name: 'schedule.png', data: PNG } }), 'request with a question');
+    ok(await emp.post(url, { message: 'I worked on the 20th until 6 PM but forgot to punch out.', file: { name: 'schedule.png', data: PNG } }), 'request with a question');
     is(await emp.post(url, {}), 409, 'again with an open question');
     const bell = (await mgr.get('/api/notifications')).data;
     assert.ok(bell.some((n) => n.type === 'payroll_dispute'), 'the manager is told');

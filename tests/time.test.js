@@ -112,7 +112,7 @@ test('buildShifts: worked time excludes breaks', () => {
   assert.equal(s.breakList[0].ms, 30 * 60000);
 });
 
-test('buildShifts: checking out during a break ends the break', () => {
+test('buildShifts: punching out during a break ends the break', () => {
   const [s] = buildShifts([
     ev(1, 'in', '2026-12-10T14:00:00.000Z'),
     ev(1, 'break_start', '2026-12-10T21:30:00.000Z', { reason_type: 'Tea/Coffee' }),
@@ -153,7 +153,7 @@ test('buildShifts: several people are tracked separately; stray events are ignor
   assert.equal(shifts.find((x) => x.staff_id === 2).workedMs, 4 * 3600000);
 });
 
-test('buildShifts: a second check-in without a check-out closes the first shift', () => {
+test('buildShifts: a second punch-in without a punch-out closes the first shift', () => {
   const shifts = buildShifts([
     ev(1, 'in', '2026-12-10T14:00:00.000Z'),
     ev(1, 'in', '2026-12-10T16:00:00.000Z'),

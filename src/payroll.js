@@ -250,8 +250,8 @@ export function calculatePay({ period, staff, events, rates, leave = new Map(), 
   const byDay = new Map();
   for (const s of shifts) {
     const inMonth = s.date >= first; // inside the pay period
-    if (s.open) { if (inMonth) warnings.push({ date: s.date, code: 'open', text: 'Still checked in: this shift is not counted until it ends' }); continue; }
-    if (s.outAt == null) { if (inMonth) warnings.push({ date: s.date, code: 'missing_out', text: 'No check-out: this shift is not paid until the attendance is corrected' }); continue; }
+    if (s.open) { if (inMonth) warnings.push({ date: s.date, code: 'open', text: 'Still punched in: this shift is not counted until it ends' }); continue; }
+    if (s.outAt == null) { if (inMonth) warnings.push({ date: s.date, code: 'missing_out', text: 'No punch-out: this shift is not paid until the attendance is corrected' }); continue; }
     const total = Math.round((s.end - s.start) / 60000);
     const breaks = s.breakList.map((b) => {
       const minutes = Math.round(b.ms / 60000);

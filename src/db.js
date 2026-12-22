@@ -210,7 +210,7 @@ export const BREAK_REASONS = ['Lunch', 'Tea/Coffee', 'Emergency', 'Medical', 'Pe
 export const LEAVE_TYPES = ['Annual', 'Sick', 'Casual', 'Emergency', 'Unpaid', 'Other'];
 /** Breaks the manager reviews afterwards. They can be started straight away. */
 export const REVIEW_BREAKS = ['Emergency', 'Medical'];
-/** Employment status (SRS 3.1). Suspended and Inactive people cannot be checked in. */
+/** Employment status (SRS 3.1). Suspended and Inactive people cannot be punched in. */
 export const EMPLOYMENT_STATUSES = ['Active', 'Probation', 'Seasonal', 'Suspended', 'Inactive'];
 export const WORKING_STATUSES = ['Active', 'Probation', 'Seasonal'];
 
@@ -220,7 +220,7 @@ export const PERMISSIONS = {
     ['staff_manage', 'Add and edit staff', 'Create staff records and edit their details, contacts and positions'],
     ['shifts_manage', 'Manage shifts', 'Change shift times, split shifts and working days on the weekly roster'],
     ['tasks_manage', 'Assign tasks', 'Give tasks to employees at their hotel and follow whether they are done'],
-    ['attendance_correct', 'Correct attendance entries', 'Fix wrong check-in, break and check-out times (always written to the audit log)'],
+    ['attendance_correct', 'Correct attendance entries', 'Fix wrong punch-in, break and punch-out times (always written to the audit log)'],
     ['leave_approve', 'Approve leave', 'Record leave for staff and approve or reject leave waiting for a decision'],
     ['breaks_review', 'Review emergency and medical breaks', 'Mark emergency and medical breaks as reviewed after they happen'],
     ['departments_manage', 'Manage departments', 'Create, rename and remove departments and their job titles'],
@@ -244,9 +244,9 @@ const DEFAULTS = {
   overtime_hours: 8,
   no_show_minutes: 30,
   missing_checkout_minutes: 30,
-  // check-in opens this many minutes before the shift starts and closes when the shift ends
+  // punch-in opens this many minutes before the shift starts and closes when the shift ends
   early_checkin_minutes: 15,
-  // check-in and check-out only within the hotel's permitted radius
+  // punch-in and punch-out only within the hotel's permitted radius
   require_location: true,
   break_limits: { Lunch: 30, 'Tea/Coffee': 15, Emergency: 30, Medical: 30, Personal: 20, Other: 15 },
   require_2fa_managers: false,
@@ -466,7 +466,7 @@ async function seed() {
       const startMin = toMin(person.start);
       const dur = ((toMin(person.end) - startMin + 1440) % 1440) || 480;
       const workDays = person.days.split(',').map(Number);
-      // one person at a couple of properties forgot to check out yesterday
+      // one person at a couple of properties forgot to punch out yesterday
       const forgot = (pi === 0 || pi === 3) && idx === 2;
 
       for (let k = DAYS - 1; k >= 0; k--) {
@@ -680,12 +680,12 @@ async function seedDemoActivityV3() {
       .all(ava.id, iso(nowMs - 2 * 864e5))).map((r) => r.local_date);
     for (const d of days) await db.prepare('UPDATE events SET property_id=? WHERE staff_id=? AND local_date=?').run(seaside.id, ava.id, d);
   }
-  // Olivia (manager) asks Richard to fix her own check-in from two days ago
+  // Olivia (manager) asks Richard to fix her own punch-in from two days ago
   const olivia = await db.prepare("SELECT s.id, s.user_id FROM staff s JOIN users u ON u.id=s.user_id WHERE u.role='manager' AND s.property_id=? ORDER BY s.id LIMIT 1").get(seaside.id);
   if (olivia && !await db.prepare('SELECT 1 FROM correction_requests WHERE staff_id=?').get(olivia.id)) {
     const ev = await db.prepare("SELECT id, at FROM events WHERE staff_id=? AND type='in' AND at < ? ORDER BY at DESC LIMIT 1").get(olivia.id, iso(nowMs - 864e5));
     if (ev) await db.prepare(`INSERT INTO correction_requests (event_id, staff_id, property_id, requested_by, current_at, requested_at, reason, created_at) VALUES (?,?,?,?,?,?,?,?)`)
-      .run(ev.id, olivia.id, seaside.id, olivia.user_id, ev.at, iso(Date.parse(ev.at) - 20 * 60000), 'I arrived at 7:40 but the front desk tablet was offline, so I recorded my check-in late.', iso(nowMs - 5 * 3600000));
+      .run(ev.id, olivia.id, seaside.id, olivia.user_id, ev.at, iso(Date.parse(ev.at) - 20 * 60000), 'I arrived at 7:40 but the front desk tablet was offline, so I recorded my punch-in late.', iso(nowMs - 5 * 3600000));
   }
   // one medical break today at Seaside Grand that is still waiting for review
   const sam = await db.prepare("SELECT e.staff_id, e.at FROM events e WHERE e.property_id=? AND e.type='in' AND e.at > ? AND e.staff_id NOT IN (SELECT staff_id FROM events WHERE property_id=? AND at > ? AND type IN ('out','break_start')) ORDER BY e.at LIMIT 1")
@@ -750,7 +750,7 @@ async function seedDemoActivity() {
   const hrs = (h) => iso(nowMs - h * 3600000);
   if (!await db.prepare("SELECT 1 FROM announcements WHERE audience='managers'").get()) {
     await ann.run('Welcome to the owner portal', 'You can now see every hotel you own in one place: your managers, their attendance and your reports. Reply to support if anything looks wrong.', '', 'owners', 'normal', admin, hrs(80));
-    await ann.run('Scheduled maintenance: Sunday 2:00-3:00 AM ET', 'ShiftDesk will be unavailable for about an hour while we upgrade the servers. Ask your managers to record any check-ins on paper during that time.', '', 'owners', 'high', admin, hrs(26));
+    await ann.run('Scheduled maintenance: Sunday 2:00-3:00 AM ET', 'ShiftDesk will be unavailable for about an hour while we upgrade the servers. Ask your managers to record any punch-ins on paper during that time.', '', 'owners', 'high', admin, hrs(26));
     await ann.run('Reminder: your invoice is overdue', 'Last month\'s invoice is past its due date. Please arrange payment this week so your hotels stay on the Starter plan.', String(P), 'owners', 'high', admin, hrs(6));
     const ids = async (oid) => (await hotelsOf(oid)).map((h) => h.id);
     const one = async (oid, name) => String((await hotelsOf(oid)).find((h) => h.name === name)?.id ?? '');
@@ -784,7 +784,7 @@ async function seedDemoActivity() {
     log(mgr, 'leave.approved', `${c.name}: Vacation ${addDays(local, 14)} to ${addDays(local, 18)}`, nowMs - 3 * 864e5, ip);
     log(mgr, 'leave.rejected', `${d.name}: Personal ${addDays(local, 2)} to ${addDays(local, 2)} (We are short-staffed that day)`, nowMs - 30 * 3600000, ip);
     log(mgr, 'shift.updated', `${c.name}: 08:00-16:00 days 1,2,3,4,5`, nowMs - 4 * 864e5, ip);
-    // the manager's daily sign-ins and the check-ins they recorded over the last three days
+    // the manager's daily sign-ins and the punch-ins they recorded over the last three days
     for (let k = 6; k >= 0; k--) log(mgr, 'auth.login', '', nowMs - k * 864e5 - (8 + rnd()) * 3600000 + 6 * 3600000, ip);
     for (const e of await db.prepare(`SELECT e.type, e.at, e.reason_type, s.name FROM events e JOIN staff s ON s.id=e.staff_id
         WHERE e.property_id=? AND e.at>=? ORDER BY e.at`).all(p.id, iso(nowMs - 3 * 864e5))) {

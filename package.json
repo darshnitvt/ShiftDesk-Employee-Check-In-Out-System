@@ -1,7 +1,7 @@
 {
   "name": "shiftdesk",
   "version": "3.0.0",
-  "description": "Multi-property staff check-in / check-out system for hotels and motels",
+  "description": "Multi-property staff punch-in / punch-out system for hotels and motels",
   "type": "module",
   "main": "server.js",
   "engines": {

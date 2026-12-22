@@ -104,7 +104,7 @@
   <li>Technology and architecture<ol><li>Technology stack</li><li>Architecture</li><li>How a request is handled</li></ol></li>
   <li>Modules<ol><li>Super Admin modules</li><li>Owner modules</li><li>Hotel Manager modules</li><li>Shared modules</li><li>Module map</li></ol></li>
   <li>Use cases<ol><li>Super Admin</li><li>Owner</li><li>Hotel Manager</li><li>Employee</li></ol></li>
-  <li>Process flowcharts<ol><li>Sign-in</li><li>2-step verification setup</li><li>Password reset</li><li>Onboarding a hotel group</li><li>Setting up staff and shifts</li><li>Check-in</li><li>Breaks</li><li>Check-out</li><li>Live alerts</li><li>Leave</li><li>Attendance corrections</li><li>Sharing an employee</li><li>Billing cycle</li><li>Backup and restore</li></ol></li>
+  <li>Process flowcharts<ol><li>Sign-in</li><li>2-step verification setup</li><li>Password reset</li><li>Onboarding a hotel group</li><li>Setting up staff and shifts</li><li>Punch-in</li><li>Breaks</li><li>Punch-out</li><li>Live alerts</li><li>Leave</li><li>Attendance corrections</li><li>Sharing an employee</li><li>Billing cycle</li><li>Backup and restore</li></ol></li>
   <li>Business rules</li>
   <li>Settings and permissions</li>
   <li>Data model</li>
@@ -119,8 +119,8 @@
 <p>ShiftDesk records when hotel and motel staff start work, take breaks and finish work, across one or many hotels.
 It replaces paper sign-in sheets and spreadsheets with one system that:</p>
 <ul>
-  <li>records every check-in, break and check-out with the server's clock, so times can't be typed in by hand;</li>
-  <li>warns managers straight away about late arrivals, no-shows, long breaks, missed check-outs and overtime;</li>
+  <li>records every punch-in, break and punch-out with the server's clock, so times can't be typed in by hand;</li>
+  <li>warns managers straight away about late arrivals, no-shows, long breaks, missed punch-outs and overtime;</li>
   <li>keeps shifts, leave and departments in one place, and produces hours and punctuality reports;</li>
   <li>gives each hotel group's owner a view across all their hotels, and lets the platform operator bill each owner.</li>
 </ul>
@@ -138,7 +138,7 @@ team, reviewers and anyone taking over or extending the system.</p>
   <tr><td class="k">Shift</td><td>A staff member's scheduled working time, e.g. 07:00 to 15:00, on chosen days of the week.</td></tr>
   <tr><td class="k">Overnight shift</td><td>A shift that ends the next morning, e.g. 23:00 to 07:00. It belongs to the day it started.</td></tr>
   <tr><td class="k">Split shift</td><td>A working day in two parts, e.g. 07:00 to 11:00 and 16:00 to 20:00.</td></tr>
-  <tr><td class="k">Punch</td><td>One attendance entry: check-in, start of break, end of break or check-out.</td></tr>
+  <tr><td class="k">Punch</td><td>One attendance entry: punch-in, start of break, end of break or punch-out.</td></tr>
   <tr><td class="k">Grace period</td><td>Minutes after the shift start before an arrival counts as late (default 10).</td></tr>
   <tr><td class="k">Paid break</td><td>A break that counts as working time. Other breaks are taken off the hours worked.</td></tr>
   <tr><td class="k">Correction</td><td>A change to a recorded time. It always needs a reason, and the original time is kept.</td></tr>
@@ -175,7 +175,7 @@ flowchart TD
   classDef term fill:#0F766E,stroke:#0F766E,color:#fff
   classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
   classDef soft fill:#fff,stroke:#9DAEBE,color:#0F1B2A
-</pre></div><figcaption><b>Figure 1.</b> Who creates and looks after whom. A shared employee can also be checked in at another hotel of the same owner.</figcaption></figure>
+</pre></div><figcaption><b>Figure 1.</b> Who creates and looks after whom. A shared employee can also be punched in at another hotel of the same owner.</figcaption></figure>
 
 </div><div><h3>2.2 What each role can see</h3>
 <table>
@@ -196,7 +196,7 @@ flowchart TD
   <tr><td class="k">Super Admin</td><td>Yes</td><td>Runs the platform: creates owners, registers their hotels, bills owners, sets security policies, keeps the system healthy and backed up.</td><td><code>alex_admin@shiftdesk</code></td></tr>
   <tr><td class="k">Owner</td><td>Yes</td><td>Owns hotels: creates and follows managers, sets attendance rules and permissions, approves corrections to a manager's own times, shares employees between hotels.</td><td><code>richard_owner@shiftdesk</code></td></tr>
   <tr><td class="k">Hotel Manager</td><td>Yes</td><td>Runs one hotel day to day: time clock, breaks, shifts, leave, departments, staff records, corrections and reports.</td><td><code>olivia_manager_seasidegrandhotel@shiftdesk</code></td></tr>
-  <tr><td class="k">Employee</td><td>No</td><td>Works the shifts. Their manager checks them in and out and records breaks and leave.</td><td>none</td></tr>
+  <tr><td class="k">Employee</td><td>No</td><td>Works the shifts. Their manager punches them in and out and records breaks and leave.</td><td>none</td></tr>
 </table>
 
 <!-- ============================================================ 3 -->
@@ -299,7 +299,7 @@ flowchart TD
 <table>
   <tr><th style="width:44mm">Module</th><th>Definition</th></tr>
   <tr><td class="k">Dashboard</td><td>Today at the hotel: staff on duty and on break, scheduled versus present, who hasn't arrived, late arrivals, hours today, a 7-day chart, recent activity, people on leave, and live alerts.</td></tr>
-  <tr><td class="k">Time Clock</td><td>A card for every staff member with their status and the buttons available right now: Check in, Break, End break, Check out.</td></tr>
+  <tr><td class="k">Time Clock</td><td>A card for every staff member with their status and the buttons available right now: Punch in, Break, End break, Punch out.</td></tr>
   <tr><td class="k">Breaks</td><td>Who is on break now; the break log with allowance, time over and whether each break is paid; emergency and medical breaks to mark as reviewed.</td></tr>
   <tr><td class="k">Shifts</td><td>The weekly roster by department: scheduled days, leave and hours worked. Change anyone's shift times, working days and split shifts.</td></tr>
   <tr><td class="k">Leave</td><td>Record leave (Annual, Sick, Casual, Emergency, Unpaid, Other) as approved or waiting; approve, reject or cancel it.</td></tr>
@@ -382,7 +382,7 @@ flowchart LR
 <figure><div class="chart"><pre class="mermaid">
 flowchart LR
   A(("Hotel&lt;br/&gt;Manager")):::actor
-  A --- U1(["Check staff in and out"]):::uc
+  A --- U1(["Punch staff in and out"]):::uc
   A --- U2(["Record and end breaks"]):::uc
   A --- U3(["Act on live alerts"]):::uc
   A --- U4(["Review emergency and medical breaks"]):::uc
@@ -502,7 +502,7 @@ flowchart TD
   F --&gt; G["Saved and written&lt;br/&gt;to the audit log"]:::good
   G --&gt; H{{"Status Active, Probation&lt;br/&gt;or Seasonal?"}}:::dec
   H --&gt;|yes| I(["Appears on the time clock&lt;br/&gt;and roster"]):::term
-  H --&gt;|"Suspended or Inactive"| J["Kept on record but can't&lt;br/&gt;be checked in"]:::bad
+  H --&gt;|"Suspended or Inactive"| J["Kept on record but can't&lt;br/&gt;be punched in"]:::bad
   classDef term fill:#0F766E,stroke:#0F766E,color:#fff
   classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
   classDef dec fill:#FFF4DB,stroke:#B7791F,color:#0F1B2A
@@ -510,16 +510,16 @@ flowchart TD
   classDef good fill:#E6F6E9,stroke:#0AAC23,color:#0F1B2A
 </pre></div><figcaption><b>Figure 13.</b> Adding a staff member and their shift.</figcaption></figure>
 
-<h3>6.6 Check-in</h3>
+<h3>6.6 Punch-in</h3>
 <figure><div class="chart"><pre class="mermaid">
 flowchart TD
-  A(["Staff member arrives"]):::term --&gt; B["Manager taps Check in&lt;br/&gt;on the Time Clock"]:::step
-  B --&gt; C{{"Status allows&lt;br/&gt;checking in?"}}:::dec
+  A(["Staff member arrives"]):::term --&gt; B["Manager taps Punch in&lt;br/&gt;on the Time Clock"]:::step
+  B --&gt; C{{"Status allows&lt;br/&gt;punching in?"}}:::dec
   C --&gt;|no| C1["Refused: suspended or inactive"]:::bad
-  C --&gt;|yes| D{{"Already checked in&lt;br/&gt;somewhere?"}}:::dec
+  C --&gt;|yes| D{{"Already punched in&lt;br/&gt;somewhere?"}}:::dec
   D --&gt;|yes| D1["Refused: already on duty"]:::bad
-  D --&gt;|no| E{{"Already checked in and out&lt;br/&gt;for this shift?"}}:::dec
-  E --&gt;|yes| E1["Refused: shift complete;&lt;br/&gt;next check-in at the next shift"]:::bad
+  D --&gt;|no| E{{"Already punched in and out&lt;br/&gt;for this shift?"}}:::dec
+  E --&gt;|yes| E1["Refused: shift complete;&lt;br/&gt;next punch-in at the next shift"]:::bad
   E --&gt;|no| F["Time taken from the server clock"]:::step
   F --&gt; G{{"Later than shift start&lt;br/&gt;plus grace period?"}}:::dec
   G --&gt;|yes| H["Marked late, with minutes"]:::bad
@@ -531,7 +531,7 @@ flowchart TD
   classDef dec fill:#FFF4DB,stroke:#B7791F,color:#0F1B2A
   classDef bad fill:#FDE8E8,stroke:#DC3C3D,color:#0F1B2A
   classDef good fill:#E6F6E9,stroke:#0AAC23,color:#0F1B2A
-</pre></div><figcaption><b>Figure 14.</b> Checking someone in. For a split shift, lateness is measured against the nearer of the two start times.</figcaption></figure>
+</pre></div><figcaption><b>Figure 14.</b> Punching someone in. For a split shift, lateness is measured against the nearer of the two start times.</figcaption></figure>
 
 <h3>6.7 Breaks</h3>
 <figure><div class="chart"><pre class="mermaid">
@@ -555,34 +555,34 @@ flowchart TD
   classDef bad fill:#FDE8E8,stroke:#DC3C3D,color:#0F1B2A
 </pre></div><figcaption><b>Figure 15.</b> Recording a break. Reasons: Lunch, Tea/Coffee, Emergency, Medical, Personal, Other.</figcaption></figure>
 
-<h3>6.8 Check-out</h3>
+<h3>6.8 Punch-out</h3>
 <figure><div class="chart"><pre class="mermaid">
 flowchart TD
-  A(["On duty or on break"]):::term --&gt; B["Manager taps Check out"]:::step
-  B --&gt; C{{"Checked in at&lt;br/&gt;this hotel?"}}:::dec
-  C --&gt;|no| C1["Refused: only the hotel where they&lt;br/&gt;checked in can check them out"]:::bad
+  A(["On duty or on break"]):::term --&gt; B["Manager taps Punch out"]:::step
+  B --&gt; C{{"Punched in at&lt;br/&gt;this hotel?"}}:::dec
+  C --&gt;|no| C1["Refused: only the hotel where they&lt;br/&gt;punched in can punch them out"]:::bad
   C --&gt;|yes| D{{"On a break?"}}:::dec
-  D --&gt;|yes| E["Break ended automatically&lt;br/&gt;at the check-out time"]:::step
+  D --&gt;|yes| E["Break ended automatically&lt;br/&gt;at the punch-out time"]:::step
   D --&gt;|no| F
   E --&gt; F["Hours worked = time on duty&lt;br/&gt;minus unpaid breaks"]:::step
   F --&gt; G["Shift marked complete"]:::good
-  G --&gt; H(["Next check-in allowed at the next&lt;br/&gt;scheduled shift"]):::term
+  G --&gt; H(["Next punch-in allowed at the next&lt;br/&gt;scheduled shift"]):::term
   classDef term fill:#0F766E,stroke:#0F766E,color:#fff
   classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
   classDef dec fill:#FFF4DB,stroke:#B7791F,color:#0F1B2A
   classDef bad fill:#FDE8E8,stroke:#DC3C3D,color:#0F1B2A
   classDef good fill:#E6F6E9,stroke:#0AAC23,color:#0F1B2A
-</pre></div><figcaption><b>Figure 16.</b> Checking someone out. Overnight shifts count as the day they started.</figcaption></figure>
+</pre></div><figcaption><b>Figure 16.</b> Punching someone out. Overnight shifts count as the day they started.</figcaption></figure>
 
 <h3>6.9 Live alerts</h3>
 <figure><div class="chart"><pre class="mermaid">
 flowchart LR
   T(["Every 30 seconds&lt;br/&gt;the browser asks"]):::term --&gt; S["Server checks each staff&lt;br/&gt;member against the rules"]:::step
-  S --&gt; A1["Not checked in 30 min&lt;br/&gt;after shift start: no-show"]:::bad
-  S --&gt; A2["Checked in late"]:::bad
+  S --&gt; A1["Not punched in 30 min&lt;br/&gt;after shift start: no-show"]:::bad
+  S --&gt; A2["Punched in late"]:::bad
   S --&gt; A3["Break ends within 5 min&lt;br/&gt;or is overdue"]:::bad
   S --&gt; A4["Within 30 min of overtime,&lt;br/&gt;or in overtime"]:::bad
-  S --&gt; A5["Still on duty 30 min&lt;br/&gt;after shift end: missed check-out"]:::bad
+  S --&gt; A5["Still on duty 30 min&lt;br/&gt;after shift end: missed punch-out"]:::bad
   S --&gt; A6["Emergency or medical&lt;br/&gt;break to review"]:::bad
   S --&gt; A7["Leave waiting, correction&lt;br/&gt;request waiting"]:::bad
   S --&gt; A8["Announcements"]:::step
@@ -640,7 +640,7 @@ flowchart TD
   C --&gt;|yes| D["Employee also appears on&lt;br/&gt;Hotel B's time clock"]:::good
   D --&gt; E["Hotel B's manager checks&lt;br/&gt;them in and out there"]:::step
   E --&gt; F["Only their home hotel's manager&lt;br/&gt;can edit their record"]:::step
-  F --&gt; G["Owner stops sharing when done&lt;br/&gt;(not while checked in at Hotel B)"]:::step
+  F --&gt; G["Owner stops sharing when done&lt;br/&gt;(not while punched in at Hotel B)"]:::step
   G --&gt; H(["Past shifts at Hotel B are kept"]):::term
   classDef term fill:#0F766E,stroke:#0F766E,color:#fff
   classDef step fill:#E3F2F0,stroke:#0F766E,color:#0F1B2A
@@ -686,15 +686,15 @@ flowchart TD
 <h2><span class="num">7</span>Business rules</h2>
 <table>
   <tr><th style="width:48mm">Rule</th><th>What the system does</th></tr>
-  <tr><td class="k">Server clock only</td><td>Every check-in, break and check-out takes the server's time. Nobody types a time when punching.</td></tr>
-  <tr><td class="k">Allowed actions</td><td>Off duty: check in. On duty: break or check out. On break: end break or check out.</td></tr>
-  <tr><td class="k">One check-in per shift</td><td>After checking in and out, nobody can check in again until their next scheduled shift (or the second part of a split shift).</td></tr>
-  <tr><td class="k">Overnight shifts</td><td>Belong to the day they started, so a 07:00 check-out doesn't block that evening's 23:00 check-in.</td></tr>
+  <tr><td class="k">Server clock only</td><td>Every punch-in, break and punch-out takes the server's time. Nobody types a time when punching.</td></tr>
+  <tr><td class="k">Allowed actions</td><td>Off duty: punch in. On duty: break or punch out. On break: end break or punch out.</td></tr>
+  <tr><td class="k">One punch-in per shift</td><td>After punching in and out, nobody can punch in again until their next scheduled shift (or the second part of a split shift).</td></tr>
+  <tr><td class="k">Overnight shifts</td><td>Belong to the day they started, so a 07:00 punch-out doesn't block that evening's 23:00 punch-in.</td></tr>
   <tr><td class="k">Lateness</td><td>Late if more than the grace period after shift start and within 4 hours of it; further off is treated as an extra shift.</td></tr>
   <tr><td class="k">Hours worked</td><td>Time on duty minus breaks that aren't paid. A shift left open for more than 16 hours is flagged and capped at 16.</td></tr>
   <tr><td class="k">Break reasons</td><td>A reason is required. "Other" also needs a note. Emergency and Medical breaks are listed for review.</td></tr>
-  <tr><td class="k">Check-out during a break</td><td>The break ends automatically at the check-out time.</td></tr>
-  <tr><td class="k">Employment status</td><td>Only Active, Probation and Seasonal staff can be checked in. A person on duty must be checked out before being suspended or made inactive.</td></tr>
+  <tr><td class="k">Punch-out during a break</td><td>The break ends automatically at the punch-out time.</td></tr>
+  <tr><td class="k">Employment status</td><td>Only Active, Probation and Seasonal staff can be punched in. A person on duty must be punched out before being suspended or made inactive.</td></tr>
   <tr><td class="k">Split shifts</td><td>The second part must start after the first ends; the first part can't run overnight.</td></tr>
   <tr><td class="k">Leave</td><td>Real dates only; the last day on or after the first; at most 60 days at a time; no overlap with approved or waiting leave. Rejecting needs a reason.</td></tr>
   <tr><td class="k">Corrections</td><td>Need a reason; can't be in the future; must stay between the person's previous and next entries; the original time is kept.</td></tr>
@@ -715,8 +715,8 @@ flowchart TD
   <tr><th>Setting</th><th style="width:28mm">Default</th><th style="width:28mm">Allowed</th><th>Effect</th></tr>
   <tr><td class="k">Grace period</td><td>10 min</td><td>0 to 120 min</td><td>How late someone can arrive before being marked late.</td></tr>
   <tr><td class="k">Overtime threshold</td><td>8 hours</td><td>4 to 16 hours</td><td>When the overtime alert starts (a warning comes 30 minutes before).</td></tr>
-  <tr><td class="k">No-show alert</td><td>30 min</td><td>5 to 240 min</td><td>How long after shift start to raise "hasn't checked in".</td></tr>
-  <tr><td class="k">Missed check-out alert</td><td>30 min</td><td>5 to 480 min</td><td>How long after shift end to raise "hasn't checked out".</td></tr>
+  <tr><td class="k">No-show alert</td><td>30 min</td><td>5 to 240 min</td><td>How long after shift start to raise "hasn't punched in".</td></tr>
+  <tr><td class="k">Missed punch-out alert</td><td>30 min</td><td>5 to 480 min</td><td>How long after shift end to raise "hasn't punched out".</td></tr>
   <tr><td class="k">Break allowances</td><td colspan="2">Lunch 30, Tea/Coffee 15, Emergency 30, Medical 30, Personal 20, Other 15 min (each 5 to 120)</td><td>When a break counts as overdue.</td></tr>
   <tr><td class="k">Paid breaks</td><td colspan="2">Tea/Coffee</td><td>Breaks counted as working time; others are taken off hours.</td></tr>
 </table>
@@ -733,7 +733,7 @@ flowchart TD
   <tr><th style="width:56mm">Permission</th><th style="width:16mm">Default</th><th>Allows the manager to</th></tr>
   <tr><td class="k">Add and edit staff</td><td>On</td><td>Create staff records and edit details, contacts, job titles and photos.</td></tr>
   <tr><td class="k">Manage shifts</td><td>On</td><td>Change shift times, split shifts and working days.</td></tr>
-  <tr><td class="k">Correct attendance entries</td><td>On</td><td>Fix wrong check-in, break and check-out times (always audited).</td></tr>
+  <tr><td class="k">Correct attendance entries</td><td>On</td><td>Fix wrong punch-in, break and punch-out times (always audited).</td></tr>
   <tr><td class="k">Approve leave</td><td>On</td><td>Record leave and approve, reject or cancel it.</td></tr>
   <tr><td class="k">Review emergency and medical breaks</td><td>On</td><td>Mark those breaks as reviewed.</td></tr>
   <tr><td class="k">Manage departments</td><td>On</td><td>Create, rename and remove departments and job titles.</td></tr>
@@ -822,7 +822,7 @@ erDiagram
   <tr><th style="width:44mm">Suite</th><th style="width:18mm">Tests</th><th>What it checks</th></tr>
   <tr><td class="k">Time maths</td><td>16</td><td>Dates across months and leap years; time zones including daylight-saving days and Arizona; day, overnight and split shifts; lateness and the grace period; hours worked with breaks; open and stale shifts.</td></tr>
   <tr><td class="k">2-step codes</td><td>7</td><td>Base32 encoding; the official RFC 6238 test values; clock drift; replayed codes; malformed input.</td></tr>
-  <tr><td class="k">End-to-end smoke test</td><td>46</td><td>Starts a private server with fresh demo data and goes through every role and module: pages and browser protections; sign-in, lockout and sessions; role separation; owners, billing and backups; managers; staff, departments and shifts; time clock and one check-in per shift; breaks; leave; corrections; shared employees; reports; audit log; 2-step verification; password safety; and no server errors.</td></tr>
+  <tr><td class="k">End-to-end smoke test</td><td>46</td><td>Starts a private server with fresh demo data and goes through every role and module: pages and browser protections; sign-in, lockout and sessions; role separation; owners, billing and backups; managers; staff, departments and shifts; time clock and one punch-in per shift; breaks; leave; corrections; shared employees; reports; audit log; 2-step verification; password safety; and no server errors.</td></tr>
 </table>
 
 </main>

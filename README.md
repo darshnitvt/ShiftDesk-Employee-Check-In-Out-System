@@ -8,7 +8,7 @@ only sees the level directly below it:
 | **Super Admin** | Runs the platform: creates **owners**, sees each owner's hotels, subscription and invoices, bills owners, sends announcements to owners and reads what owners did. **Never sees staff records or attendance**: those belong to the owner. The one exception is a view-only payroll overview. |
 | **Owner** | Owns one or more hotels. Sees each hotel and who manages it, follows each manager's hours and attendance, approves corrections to a manager's own times, sees a simple list of employees (names and roles only) and can share an employee with another of their hotels, sets the rules and permissions for their hotels and sends announcements to their managers. Runs the managers' payroll and can also handle the employees'. No billing. |
 | **Hotel Manager** | Runs daily operations at their own hotel: attendance, shifts, breaks, leave, departments, staff and the employees' payroll. Reads the owner's announcements and hotel rules, and has their own attendance and audit log. |
-| **Employee** | Sees and records only their own work: checks in and out, takes breaks, follows their hours and shifts, applies for leave, checks their pay and gets their salary slips, and keeps their contact details, photo and documents up to date. |
+| **Employee** | Sees and records only their own work: punches in and out, takes breaks, follows their hours and shifts, applies for leave, checks their pay and gets their salary slips, and keeps their contact details, photo and documents up to date. |
 
 An employee needs a sign-in, which their manager creates on the staff page. Managers can still record everything for
 people without one.
@@ -112,27 +112,27 @@ shifts, breaks, leave, departments, reports). Payroll can be viewed but not chan
 ### Owner panel
 - **Dashboard**: all of the owner's hotels today: attendance, late arrivals, hours worked today and this week, alerts about managers and manager activity.
 - **My Hotels**: each hotel on its own. Open a hotel to see who manages it (working now, hours today and this week, on-time rate), today's figures, departments, a 7-day hours chart and a simple employee list.
-- **Managers**: every manager with their hotel, whether they are working now, and hours today, this week and over 30 days. Select a manager for their check-ins, check-outs, hours chart and full history. Create manager accounts, edit them, reset passwords and 2-step verification.
+- **Managers**: every manager with their hotel, whether they are working now, and hours today, this week and over 30 days. Select a manager for their punch-ins, punch-outs, hours chart and full history. Create manager accounts, edit them, reset passwords and 2-step verification.
   **Set shift** and **Notify shift** give a manager their working hours and tell them about it.
-- **Hotel location**: under **My Hotels → Edit hotel**, the position and the permitted distance for check-in and check-out.
+- **Hotel location**: under **My Hotels → Edit hotel**, the position and the permitted distance for punch-in and punch-out.
 - **Payroll**: the managers' pay, and everything about pay at their hotels (see [Payroll](#payroll)).
 - **All Employees**: names, job titles, departments, hotels and employment status. Contact details and attendance stay with the manager.
-  **Share** lets someone also work at another of the owner's hotels: they can check in there too, but only their own manager can edit them.
-- **Manager attendance**: which manager worked at which hotel, when they checked in and out, breaks and hours, with CSV, Excel and PDF export.
+  **Share** lets someone also work at another of the owner's hotels: they can punch in there too, but only their own manager can edit them.
+- **Manager attendance**: which manager worked at which hotel, when they punched in and out, breaks and hours, with CSV, Excel and PDF export.
   **Correction requests** from managers about their own times are approved or rejected here.
 - **Reports & Analytics**: hotel comparison, hours, punctuality, workforce by department and role, and usage.
 - **Notifications & Announcements**: an inbox of messages from the platform, and announcements sent to the managers of all or chosen hotels.
 - **Audit Logs**: what the managers at their hotels did, with the hotel for each entry.
 - **Settings**: attendance rules (late grace, overtime, alerts), break allowances, which breaks are paid (the same setting as in each hotel's pay rules), what managers may do (including whether they may edit the hotel's phone and address) and what employees may do (apply for leave, see their history), for all of the owner's hotels.
-- Owners don't run daily operations (they can't check people in or approve leave) and have no billing. An owner can never see another owner's hotels, managers or employees; the server checks this on every request.
+- Owners don't run daily operations (they can't punch people in or approve leave) and have no billing. An owner can never see another owner's hotels, managers or employees; the server checks this on every request.
 
 ### Hotel Manager
-- **Dashboard** with live alerts: breaks ending or overdue, no-shows, missed check-outs, approaching overtime,
+- **Dashboard** with live alerts: breaks ending or overdue, no-shows, missed punch-outs, approaching overtime,
   emergency/medical breaks to review and leave waiting for a decision.
-- **Live attendance**: who is on duty, on break or off now (view only). Employees record their own check-ins, breaks and check-outs; the manager records only their own. Every punch uses the server clock.
+- **Live attendance**: who is on duty, on break or off now (view only). Employees record their own punch-ins, breaks and punch-outs; the manager records only their own. Every punch uses the server clock.
 - **Tasks**: give work to one or more employees with a due date and priority, and see when it is done. They are notified.
-- **One check-in per shift**: once someone has checked in and out, their shift is complete and they cannot check in again until their next scheduled shift. Overnight shifts count as the day they started.
-- **Only during the shift, only at the hotel**: check-in opens 15 minutes before the allotted shift and closes when it ends. Check-in and check-out need the device's GPS position
+- **One punch-in per shift**: once someone has punched in and out, their shift is complete and they cannot punch in again until their next scheduled shift. Overnight shifts count as the day they started.
+- **Only during the shift, only at the hotel**: punch-in opens 15 minutes before the allotted shift and closes when it ends. Punch-in and punch-out need the device's GPS position
   within the hotel's permitted radius (200 m by default). This applies to employees and to the manager's own attendance. Only the distance is stored.
 - **Breaks**: who is on break now, the break log with allowances (whether each break counts as work time, from the pay rules), and emergency/medical breaks to mark as reviewed.
 - **Shifts**: the weekly roster by department; change anyone's shift times, working days and department. **Split shifts** (two parts in one day, e.g. 7–11 AM and 4–8 PM) are supported.
@@ -150,12 +150,12 @@ shifts, breaks, leave, departments, reports). Payroll can be viewed but not chan
 - **Attendance logs** with corrections that need a reason (the original time is kept). A manager can't correct their own entries: they **ask the owner**, who approves or rejects.
 - **Reports**: today, this week, this month or the last 30 days, by employee (hours worked, counted hours, overtime, breaks, late and early, absences, leave), by department, by day, breaks and leave. Every report exports to CSV, Excel or PDF.
 - **Payroll**: the employees' rates, pay runs, payments and pay rules (see [Payroll](#payroll)). **My pay** shows the manager's own pay, which the owner handles.
-- **My attendance**: the manager's own check-ins, check-outs, hours and history.
+- **My attendance**: the manager's own punch-ins, punch-outs, hours and history.
 - **My audit log**: everything the manager did.
 - **Announcements** (read-only) from the owner, and **Hotel settings**: the hotel's details and the rules the owner set (read-only).
 
 ### Employee
-- **Dashboard**: check in, take a break, end it and check out, with today's shift, the next shift, hours this week and the latest notifications. The rules: server time only, one check-in per shift, only during the allotted shift and only at the hotel.
+- **Dashboard**: punch in, take a break, end it and punch out, with today's shift, the next shift, hours this week and the latest notifications. The rules: server time only, one punch-in per shift, only during the allotted shift and only at the hotel.
 - **My attendance**: hours, on-time rate, absences, a chart and every shift over 7 to 90 days, with CSV, Excel and PDF export. Only a manager can correct a time.
 - **My tasks**: work from the manager, with due dates. Tick a task when it is done, with an optional note.
 - **My shifts**: the weekly schedule.
@@ -333,7 +333,7 @@ npm run test:smoke  # end-to-end: starts a private server with a fresh demo data
 ```
 
 The smoke test signs in as every role and goes through every module over the API: sign-in and lockout, role separation,
-owners and billing, backups, managers, staff, departments, shifts, check-in, tasks, breaks, leave, corrections, shared
+owners and billing, backups, managers, staff, departments, shifts, punch-in, tasks, breaks, leave, corrections, shared
 employees, reports, the audit log and 2-step verification. `tests/serverless.test.js` checks the serverless behaviour: two server instances sharing one database (sessions, lockout, 2-step
 tickets), the scheduled job, backup and restore, and importing an old SQLite file. `tests/employee.test.js` covers the employee panel and the sample-data script. `tests/security.test.js` tries what an attacker would: password guessing, broken addresses, demo passwords, backups and direct database access. `tests/payroll.test.js` and `tests/payouts.test.js` cover a full month of payroll, taxes,
 reviews, authorization, webhooks and failed payments. Tests never touch your own database. Run `npm test`
@@ -370,8 +370,8 @@ Prose keeps proportional figures, because Manrope's tabular "1" is very wide and
 | Brand soft | `#E3F2F0` | `rgba(45,184,169,.14)` | Selected states |
 | **Accent (brass)** | `#B7791F` | `#E0A84E` | Hospitality warmth, highlights |
 | Chart series / today | `#008C7E` / `#B7791F` | `#14998B` / `#CC8F33` | Validated for contrast + colour-blind safety |
-| Status: good | `#0AAC23` | `#0AAC23` | On duty, check in |
+| Status: good | `#0AAC23` | `#0AAC23` | On duty, punch in |
 | Status: warning | `#FBB315` | `#FBB315` | On break |
-| Status: critical | `#DC3C3D` | `#DC3C3D` | Late, check out |
+| Status: critical | `#DC3C3D` | `#DC3C3D` | Late, punch out |
 
 Status colours always appear with a dot or icon **and** a text label, never colour alone.

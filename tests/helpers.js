@@ -108,7 +108,7 @@ export class Client {
   }
 
   get(url, headers) { return this.req('GET', url, undefined, headers); }
-  /** Check-ins and check-outs carry this browser's position, like the real page does (a test can pass its own location). */
+  /** Punch-ins and punch-outs carry this browser's position, like the real page does (a test can pass its own location). */
   post(url, body, headers) {
     const at = url.endsWith('/punch') && this.location ? { location: this.location } : {};
     return this.req('POST', url, { ...at, ...body }, headers);

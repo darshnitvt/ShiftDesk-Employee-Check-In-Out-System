@@ -1,4 +1,4 @@
-// Check-in and check-out only at the hotel and only during the allotted shift; who sets and announces whose shift.
+// Punch-in and punch-out only at the hotel and only during the allotted shift; who sets and announces whose shift.
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { startServer, Client, localNow, AT_SEASIDE, AT_LIBERTY } from './helpers.js';
@@ -41,7 +41,7 @@ describe('distances', () => {
   });
 });
 
-describe('check-in at the hotel only', () => {
+describe('punch-in at the hotel only', () => {
   it('is refused without a position, with a vague one, and from anywhere else', async () => {
     is(await me('in'), 400, 'no position'); is(await me('in', { lat: 'x' }), 400, 'nonsense');
     is(await me('in', { ...AT_SEASIDE, accuracy: 3000 }), 400, 'vague');
@@ -52,11 +52,11 @@ describe('check-in at the hotel only', () => {
     assert.doesNotMatch(JSON.stringify(rows), /40\.754/, 'the position itself is not stored');
     assert.equal((await emp.get('/api/me/today')).data.staff.status, 'off');
   });
-  it('works inside the radius, for check-out too; breaks need no position', async () => {
+  it('works inside the radius, for punch-out too; breaks need no position', async () => {
     const r = await me('in', north(150)); ok(r, 'in'); assert.ok(Math.abs(r.data.distance_m - 150) <= 2);
     ok(await emp.post('/api/me/punch', { type: 'break_start', reason_type: 'Lunch' }), 'break');
     ok(await me('break_end'), 'end break');
-    is(await me('out', AT_LIBERTY), 403, 'check-out elsewhere'); is(await me('out'), 400, 'check-out without a position');
+    is(await me('out', AT_LIBERTY), 403, 'punch-out elsewhere'); is(await me('out'), 400, 'punch-out without a position');
     ok(await me('out', AT_SEASIDE), 'out');
     const ev = (await mgr.get(`/api/events?staff_id=${S.id}`)).data.find((e) => e.type === 'in'); assert.ok(ev.distance_m >= 148);
   });
@@ -72,7 +72,7 @@ describe('check-in at the hotel only', () => {
     is(await mgr.post(`/api/staff/${S.manager}/punch`, { type: 'in', location: AT_LIBERTY }), 403, 'manager elsewhere');
     ok(await mgr.post(`/api/staff/${S.manager}/punch`, { type: 'in', location: AT_SEASIDE }), 'manager at the hotel');
     ok(await mgr.post(`/api/staff/${S.manager}/punch`, { type: 'out', location: AT_SEASIDE }), 'and out');
-    is(await owner.get('/api/me/today'), 403, 'owners do not check in');
+    is(await owner.get('/api/me/today'), 403, 'owners do not punch in');
   });
   it('needs the hotel position, which only the owner sets', async () => {
     const p = (await owner.get('/api/properties')).data.find((x) => x.id === S.hotel);
@@ -91,7 +91,7 @@ describe('check-in at the hotel only', () => {
   });
 });
 
-describe('check-in during the allotted shift only', () => {
+describe('punch-in during the allotted shift only', () => {
   before(async () => {
     ida = await person('Ida Moss', shift(60, 420)); S.ida = ida.staffId;
   });
@@ -99,7 +99,7 @@ describe('check-in during the allotted shift only', () => {
   const set = async (v) => ok(await mgr.put(`/api/staff/${S.ida}/schedule`, v), 'set');
   const clock = async () => (await mgr.get('/api/staff')).data.find((s) => s.id === S.ida).clock;
   it('opens 15 minutes before the start, or as the owner chooses', async () => {
-    const r = await punch(); is(r, 409, 'an hour early'); assert.match(r.data.error, /^You have no shift right now\. The next one is .*check-in opens at/);
+    const r = await punch(); is(r, 409, 'an hour early'); assert.match(r.data.error, /^You have no shift right now\. The next one is .*punch-in opens at/);
     const c = await clock(); assert.equal(c.open, null); assert.ok(c.next.text && Date.parse(c.next.opens) > Date.now());
     const cur = (await owner.get('/api/owner/settings')).data; const st = { ...cur.rules };
     const save = async (v) => ok(await owner.put('/api/owner/settings', { ...st, ...v }), 'settings');
@@ -110,7 +110,7 @@ describe('check-in during the allotted shift only', () => {
     assert.ok(x.data.late_minutes >= 29 && x.data.late_minutes <= 32, `late ${x.data.late_minutes}`);
     await save({ require_location: true }); ok(await punch('out'), 'out');
   });
-  it('is closed after the shift, on days off and on approved leave; a late check-out still works', async () => {
+  it('is closed after the shift, on days off and on approved leave; a late punch-out still works', async () => {
     let k = 0; const add = (v) => person(`Temp${'abcdef'[k++]} Porter`, v);
     const go = (c, type = 'in') => c.post('/api/me/punch', { type, location: AT_SEASIDE });
     is(await go(await add(shift(-300, -10))), 409, 'the shift is over');
@@ -119,7 +119,7 @@ describe('check-in during the allotted shift only', () => {
     const onLeave = await add(shift(-30, 300)); const d = localNow(TZ, 24 * 60).date;
     ok(await mgr.post('/api/leave', { staff_id: onLeave.staffId, type: 'Sick', start_date: d, end_date: new Date(Date.parse(d) + 3 * 864e5).toISOString().slice(0, 10) }), 'leave');
     const r = await go(onLeave); is(r, 400, 'on leave'); assert.match(r.data.error, /approved leave/);
-    const late = await add(shift(-60, 60)); ok(await go(late), 'in'); ok(await mgr.put(`/api/staff/${late.staffId}/schedule`, shift(-60, -2)), 'shift over'); ok(await go(late, 'out'), 'late check-out');
+    const late = await add(shift(-60, 60)); ok(await go(late), 'in'); ok(await mgr.put(`/api/staff/${late.staffId}/schedule`, shift(-60, -2)), 'shift over'); ok(await go(late, 'out'), 'late punch-out');
   });
 });
 
@@ -128,7 +128,7 @@ describe('shift messages', () => {
     is(await emp.post('/api/shifts/notify', {}), 403, 'employee'); is(await owner.post('/api/shifts/notify', {}), 403, 'owner'); is(await mgr.post(`/api/owner/managers/${S.manager}/notify-shift`, {}), 403, 'manager');
     const one = await mgr.post('/api/shifts/notify', { staff_ids: [S.id], note: 'Bring your badge' }); ok(one, 'one person'); assert.deepEqual(one.data, { sent: 1, skipped: [] });
     const n = (await emp.get('/api/notifications')).data; const note = (n.items ?? n).find((x) => x.type === 'shift_notice' && /badge/.test(x.message));
-    assert.ok(note); assert.match(note.title, /from Olivia/); assert.match(note.message, /Check-in opens 15 min before/);
+    assert.ok(note); assert.match(note.title, /from Olivia/); assert.match(note.message, /Punch-in opens 15 min before/);
     const all = await mgr.post('/api/shifts/notify', {}); ok(all, 'team'); assert.ok(all.data.sent >= 1); assert.ok(all.data.skipped.length > 3, 'people without a sign-in are named');
     is(await mgr.post('/api/shifts/notify', { staff_ids: [S.manager] }), 400, 'not for themselves');
     is(await otherOwner.post(`/api/owner/managers/${S.manager}/notify-shift`, {}), 403, 'another owner');

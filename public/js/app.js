@@ -129,8 +129,8 @@ function daysLabel(str) {
 
 const STATUS = { on_duty: 'On duty', on_break: 'On break', off: 'Off duty' };
 const EVENT = {
-  in: { label: 'Checked in', icon: 'login', title: 'Check in', btn: 'btn-in' },
-  out: { label: 'Checked out', icon: 'logout', title: 'Check out', btn: 'btn-out' },
+  in: { label: 'Punched in', icon: 'login', title: 'Punch in', btn: 'btn-in' },
+  out: { label: 'Punched out', icon: 'logout', title: 'Punch out', btn: 'btn-out' },
   break_start: { label: 'Break started', icon: 'coffee', title: 'Start a break', btn: 'btn-break' },
   break_end: { label: 'Break ended', icon: 'play', title: 'End break', btn: 'btn-primary' },
 };
@@ -428,7 +428,7 @@ function renderBell() {
   b.dataset.count = urgent ? String(urgent > 99 ? '99+' : urgent) : list.length ? '•' : '';
   b.setAttribute('aria-label', `Notifications${urgent ? `, ${urgent} need attention` : ''}`);
   const panel = $('#note-dropdown .note-list');
-  if (panel) panel.innerHTML = list.length ? list.map(noteItem).join('') : `<li>${emptyState("You're all caught up", 'check', isEmployee() ? 'Messages about your leave, documents and shifts appear here.' : 'Alerts about breaks, late arrivals and missed check-outs appear here.')}</li>`;
+  if (panel) panel.innerHTML = list.length ? list.map(noteItem).join('') : `<li>${emptyState("You're all caught up", 'check', isEmployee() ? 'Messages about your leave, documents and shifts appear here.' : 'Alerts about breaks, late arrivals and missed punch-outs appear here.')}</li>`;
 }
 function renderNotePanels() {
   $$('[data-note-panel]').forEach((p) => {
@@ -437,7 +437,7 @@ function renderNotePanels() {
     const count = $(`[data-note-count="${p.dataset.notePanel}"]`);
     if (count) count.innerHTML = list.length ? pill(list.some((n) => n.severity === 'critical') ? 'late' : list.some((n) => n.severity === 'warning') ? 'on_break' : 'brand', `${list.length} active`) : pill('on_duty', 'All clear');
     p.innerHTML = list.length ? `<ul class="note-list">${list.slice(0, limit).map(noteItem).join('')}</ul>${list.length > limit ? `<button class="btn btn-ghost btn-sm more-notes" data-open-bell>View all ${list.length} alerts</button>` : ''}`
-      : emptyState('All clear', 'check', isEmployee() ? 'Nothing needs your attention.' : 'No breaks running over, no missed check-ins.');
+      : emptyState('All clear', 'check', isEmployee() ? 'Nothing needs your attention.' : 'No breaks running over, no missed punch-ins.');
   });
 }
 document.addEventListener('click', (e) => {
@@ -659,19 +659,19 @@ function renderShell(active) {
   every(30000, () => { if (!document.hidden) pollNotifications(); });
 }
 
-/** Shown instead of "Check in" once today's shift has been checked in and out. */
-/** Check in button, or why check-in is closed. The server applies the same rules (s.clock). */
+/** Shown instead of "Punch in" once today's shift has been punched in and out. */
+/** Punch in button, or why punch-in is closed. The server applies the same rules (s.clock). */
 function checkInAction(s, button) {
   const c = s.clock; const closed = (why, more) => `<span class="pill inactive shift-done">${icon('lock', 'pill-ic')}${why}</span><span class="hint">${more}</span>`;
-  if (c && c.need_location && !c.location_set) return closed('Check-in not possible yet', 'The owner must set the location of this hotel first');
+  if (c && c.need_location && !c.location_set) return closed('Punch-in not possible yet', 'The owner must set the location of this hotel first');
   if (!c || c.open) return button;
-  const next = c.next ? `Next shift: ${esc(c.next.text)}. Check-in opens at ${esc(fTime(c.next.opens, s.timezone))}` : 'No shift in the next two weeks';
+  const next = c.next ? `Next shift: ${esc(c.next.text)}. Punch-in opens at ${esc(fTime(c.next.opens, s.timezone))}` : 'No shift in the next two weeks';
   if (c.on_leave) return closed('On approved leave', next);
-  return s.shift_done ? `${shiftDoneNote()}` : closed('Check-in is closed', next);
+  return s.shift_done ? `${shiftDoneNote()}` : closed('Punch-in is closed', next);
 }
 
-/* ---------- location for check-in and check-out ---------- */
-/** The most precise position the device gives within a few seconds. Asked for once, only when someone checks in or out. */
+/* ---------- location for punch-in and punch-out ---------- */
+/** The most precise position the device gives within a few seconds. Asked for once, only when someone punches in or out. */
 function getLocation() {
   return new Promise((resolve, reject) => {
     if (!navigator.geolocation || !window.isSecureContext) { reject(new Error('This browser cannot share its location. Open ShiftDesk in Chrome, Safari, Edge or Firefox over https.')); return; }
@@ -710,7 +710,7 @@ function locationCheck(form, place) {
   return { get: () => pending, again: start };
 }
 const within = (s, name) => `within ${s.clock?.radius ?? 200} m of ${name}`;
-const shiftDoneNote = () => `<span class="pill brand shift-done">${icon('check', 'pill-ic')}Shift completed today</span><span class="hint">Next check-in at the next scheduled shift</span>`;
+const shiftDoneNote = () => `<span class="pill brand shift-done">${icon('check', 'pill-ic')}Shift completed today</span><span class="hint">Next punch-in at the next scheduled shift</span>`;
 
 function myProfileModal(done = () => router()) {
   const needPhone = S.me.role === 'manager';
@@ -883,7 +883,7 @@ function breakInfo(s) {
   if (left <= 5) return { cls: 'on_break', text: `${Math.ceil(left)} min left`, limit };
   return { cls: 'brand', text: `${Math.ceil(left)} min left`, limit };
 }
-function notesCard(key, pid, title = 'Notifications', sub = 'Breaks, late arrivals and missed check-ins') {
+function notesCard(key, pid, title = 'Notifications', sub = 'Breaks, late arrivals and missed punch-ins') {
   return `<div class="card"><div class="card-head"><div class="grow"><h3>${icon('bell', 'h-ic')}${esc(title)}</h3><div class="sub">${esc(sub)}</div></div><span data-note-count="${key}"></span></div>
     <div data-note-panel="${key}" data-property="${pid || ''}" data-limit="6"></div></div>`;
 }
@@ -967,8 +967,8 @@ async function viewOverview(el) {
       ${tile('Working right now', t.onDuty + t.onBreak, `${t.onBreak} on break · ${d.platform.signIns24h} sign-ins in 24h`, 'good')}
     </div>
     <div class="tiles">
-      ${tile('Attendance today', t.attendance == null ? '—' : `${t.attendance}%`, t.scheduled ? `${t.present} of ${t.scheduled} scheduled have checked in` : 'No shifts have started yet', null, 'check')}
-      ${tile('Late arrivals today', t.lateToday, t.notIn ? `${t.notIn} still not checked in` : 'Everyone scheduled is in', 'critical')}
+      ${tile('Attendance today', t.attendance == null ? '—' : `${t.attendance}%`, t.scheduled ? `${t.present} of ${t.scheduled} scheduled have punched in` : 'No shifts have started yet', null, 'check')}
+      ${tile('Late arrivals today', t.lateToday, t.notIn ? `${t.notIn} still not punched in` : 'Everyone scheduled is in', 'critical')}
       ${tile('Hours today', fHours(t.hoursToday || 0), `Worked so far today across ${t.properties} propert${t.properties === 1 ? 'y' : 'ies'}`, null, 'clock')}
       ${tile('Hours this week', fHours(t.hoursWeek), `${d.platform.pendingLeave} leave application${d.platform.pendingLeave === 1 ? '' : 's'} waiting at your hotels`, null, 'timer')}
     </div>
@@ -1010,10 +1010,10 @@ const ACTION_LABEL = { 'auth.login': 'signed in', 'auth.login_failed': 'failed s
   'system.backup': 'made a backup', 'system.backup_auto': 'automatic backup', 'system.initialized': 'platform set up', 'system.backup_downloaded': 'downloaded a backup',
   'settings.owner_updated': 'changed hotel rules', 'announcement.archived': 'archived an announcement', 'announcement.restored': 'restored an announcement', 'announcement.deleted': 'deleted an announcement',
   'billing.plan_updated': 'changed a plan price', 'billing.invoice_void': 'voided an invoice', 'break.request_cancelled': 'cancelled a break request', 'auth.logout': 'signed out',
-  'punch.in': 'recorded a check-in', 'punch.out': 'recorded a check-out', 'punch.break_start': 'recorded a break', 'punch.break_end': 'recorded a break end',
-  'punch.refused': 'tried to record attendance away from the hotel', 'self.refused': 'tried to check in or out away from the hotel', 'shift.notified': 'sent shift messages', 'property.location_updated': 'changed a hotel\'s check-in location',
+  'punch.in': 'recorded a punch-in', 'punch.out': 'recorded a punch-out', 'punch.break_start': 'recorded a break', 'punch.break_end': 'recorded a break end',
+  'punch.refused': 'tried to record attendance away from the hotel', 'self.refused': 'tried to punch in or out away from the hotel', 'shift.notified': 'sent shift messages', 'property.location_updated': 'changed a hotel\'s punch-in location',
   'task.assigned': 'assigned a task', 'task.updated': 'changed a task', 'task.deleted': 'deleted a task', 'task.done': 'finished a task', 'task.reopened': 'opened a task again', 'staff.department_changed': 'changed a department',
-  'self.in': 'checked in', 'self.out': 'checked out', 'self.break_start': 'started a break', 'self.break_end': 'ended a break',
+  'self.in': 'punched in', 'self.out': 'punched out', 'self.break_start': 'started a break', 'self.break_end': 'ended a break',
   'break.reviewed': 'reviewed an emergency/medical break', 'correction.requested': 'asked the owner to correct an entry', 'correction.approved': 'approved a correction request',
   'correction.rejected': 'rejected a correction request', 'correction.cancelled': 'cancelled a correction request', 'designation.created': 'added a job title', 'designation.deleted': 'removed a job title',
   'document.uploaded': 'uploaded a document', 'document.deleted': 'deleted a document', 'document.opened': 'opened a staff document', 'document.approved': 'approved a document', 'document.rejected': 'rejected a document',
@@ -1065,22 +1065,22 @@ async function viewPropertyDashboard(el, pid) {
       ${d.pending.breaks ? `<a class="btn btn-sm" href="#/breaks">Breaks</a>` : ''}${d.pending.leave ? `<a class="btn btn-sm" href="#/leave">Leave</a>` : ''}</div>` : ''}
     <div class="tiles">
       ${tile('Working right now', k.onDuty + k.onBreak, `${k.onBreak} on break · ${k.staff} active staff`, 'good')}
-      ${tile('Checked in today', k.scheduled ? `${k.present}/${k.scheduled}` : '—', k.scheduled ? 'Scheduled shifts that have started' : 'No shifts have started yet', null, 'check')}
-      ${tile('Not checked in yet', k.notIn, k.notIn ? d.missing.slice(0, 2).map((m) => firstName(m.name)).join(', ') + (k.notIn > 2 ? ` +${k.notIn - 2}` : '') : 'Everyone scheduled is in', 'warning')}
+      ${tile('Punched in today', k.scheduled ? `${k.present}/${k.scheduled}` : '—', k.scheduled ? 'Scheduled shifts that have started' : 'No shifts have started yet', null, 'check')}
+      ${tile('Not punched in yet', k.notIn, k.notIn ? d.missing.slice(0, 2).map((m) => firstName(m.name)).join(', ') + (k.notIn > 2 ? ` +${k.notIn - 2}` : '') : 'Everyone scheduled is in', 'warning')}
       ${tile('Late arrivals today', k.lateToday, `Grace period ${S.settings.grace_minutes} min · ${fHours(k.hoursToday)} worked`, 'critical')}
     </div>
     <div class="grid-2">
       <div class="card"><div class="card-head"><div class="grow"><h3>Working right now</h3><div class="sub">Live status · break time counts down against its allowance</div></div>${isMulti() ? '' : `<a class="btn btn-ghost btn-sm" href="#/clock">Live attendance</a>`}</div>
         <ul class="people">${d.working.map((s) => workingRow(s, tz)).join('') || `<li>${emptyState('Nobody is on shift right now', 'users')}</li>`}</ul>
-        ${d.missing.length ? `<div class="subhead">Not checked in yet</div><ul class="people">${d.missing.map((m) => `<li><a class="person" href="#/staff/${m.id}">${avatar(m.name, 'sm')}<span class="grow"><span class="n">${esc(m.name)}</span><span class="s">${esc(m.position)}</span></span>
+        ${d.missing.length ? `<div class="subhead">Not punched in yet</div><ul class="people">${d.missing.map((m) => `<li><a class="person" href="#/staff/${m.id}">${avatar(m.name, 'sm')}<span class="grow"><span class="n">${esc(m.name)}</span><span class="s">${esc(m.position)}</span></span>
           ${pill('late', `Due ${fTime(m.start, tz)}`)}</a></li>`).join('')}</ul>` : ''}
         ${d.onLeaveToday.length ? `<div class="subhead">On leave today</div><ul class="people">${d.onLeaveToday.map((m) => `<li><a class="person" href="#/staff/${m.id}">${avatar(m.name, 'sm')}<span class="grow"><span class="n">${esc(m.name)}</span><span class="s">${esc(m.position)}</span></span>
           <span class="pill brand">${icon('plane', 'pill-ic')}${esc(m.type)} · until ${esc(fYmd(m.end_date, { month: 'short', day: 'numeric' }))}</span></a></li>`).join('')}</ul>` : ''}</div>
-      ${notesCard('pd', pid, 'Notifications', 'Breaks ending, overdue breaks, missed check-ins')}
+      ${notesCard('pd', pid, 'Notifications', 'Breaks ending, overdue breaks, missed punch-ins')}
     </div>
     <div class="grid-2">
       <div class="card"><div class="card-head"><div class="grow"><h3>Hours worked</h3><div class="sub">Last 7 days</div></div>${viewToggle('pd-toggle')}</div><div class="chart-box" id="pd-chart"></div></div>
-      <div class="card"><div class="card-head"><div class="grow"><h3>Recent activity</h3><div class="sub">Latest check-ins, breaks and check-outs</div></div><a class="btn btn-ghost btn-sm" href="#/logs">View all</a></div>
+      <div class="card"><div class="card-head"><div class="grow"><h3>Recent activity</h3><div class="sub">Latest punch-ins, breaks and punch-outs</div></div><a class="btn btn-ghost btn-sm" href="#/logs">View all</a></div>
         ${d.recent.length ? `<ul class="feed">${d.recent.slice(0, 8).map(feedItem).join('')}</ul>` : emptyState('No activity yet', 'clock')}</div>
     </div>`;
   chartWithTable(el, '#pd-chart', '#pd-toggle', weekChartData(d.chart), { format: fHours, noun: 'hours worked', legend: weekLegend }, ['Day', 'Hours worked']);
@@ -1091,17 +1091,17 @@ async function viewPropertyDashboard(el, pid) {
 function workingRow(s, tz) {
   let right;
   if (s.status === 'on_break') { const b = breakInfo(s); right = `<span class="row-right"><span class="s">${esc(s.last_reason || 'Break')} since ${esc(fTime(s.last_at, tz))}</span>${pill(b.cls, b.text)}</span>`; }
-  else right = `<span class="row-right"><span class="s">In since ${esc(fTime(s.in_at, tz))} · ${esc(fDur(s.shift?.workedMs || 0))}</span>${s.shift?.stale ? pill('late', 'No check-out') : pill('on_duty')}</span>`;
+  else right = `<span class="row-right"><span class="s">In since ${esc(fTime(s.in_at, tz))} · ${esc(fDur(s.shift?.workedMs || 0))}</span>${s.shift?.stale ? pill('late', 'No punch-out') : pill('on_duty')}</span>`;
   return `<li><a class="person" href="#/staff/${s.id}">${avatar(s.name, 'sm')}<span class="grow"><span class="n">${esc(s.name)}</span><span class="s">${esc(s.position)}</span></span>${right}</a></li>`;
 }
 
-/* ============================================================ live attendance (managers): own check-in, and the team to look at */
+/* ============================================================ live attendance (managers): own punch-in, and the team to look at */
 async function viewClock(el) {
   const pid = S.me.property_id;
   const tz = S.me.timezone;
   let board = []; let filter = 'all'; let search = ''; let fetchedAt = new Date();
   el.innerHTML = `
-    ${pageHead({ title: 'Live attendance', sub: 'Check yourself in and out, and see who on your team is working now. Employees check in and out on their own dashboard.' })}
+    ${pageHead({ title: 'Live attendance', sub: 'Punch yourself in and out, and see who on your team is working now. Employees punch in and out on their own dashboard.' })}
     <div class="clock-hero">
       <div class="card hero-time">
         <div class="day" id="hc-day"></div>
@@ -1129,22 +1129,22 @@ async function viewClock(el) {
   const load = async () => { board = await api('GET', `/api/staff${qs({ property_id: pid })}`); fetchedAt = new Date(); draw(); };
   const actionsFor = (s, big = false) => {
     const b = (type, text) => `<button class="btn ${EVENT[type].btn} ${big ? 'btn-lg' : ''}" data-punch="${type}" data-id="${s.id}">${icon(EVENT[type].icon)}${text}</button>`;
-    // shared with another hotel and checked in there: that hotel records their break and check-out
+    // shared with another hotel and punched in there: that hotel records their break and punch-out
     if (s.busy_elsewhere) return `<span class="pill brand">${icon('building', 'pill-ic')}Working at ${esc(s.busy_elsewhere)}</span>`;
-    if (s.status === 'off') return checkInAction(s, b('in', 'Check in'));
-    if (s.status === 'on_duty') return b('break_start', 'Break') + b('out', 'Check out');
-    return b('break_end', 'End break') + b('out', 'Check out');
+    if (s.status === 'off') return checkInAction(s, b('in', 'Punch in'));
+    if (s.status === 'on_duty') return b('break_start', 'Break') + b('out', 'Punch out');
+    return b('break_end', 'End break') + b('out', 'Punch out');
   };
   const infoFor = (s) => {
     if (s.status === 'off' || s.busy_elsewhere) return `<div><div class="k">Last activity</div><div class="v">${s.last_at ? `${esc(fDate(s.last_at, tz))}, ${esc(fTime(s.last_at, tz))}` : '-'}</div></div>
         <div><div class="k">Shift</div><div class="v">${esc(fSchedule(s, false))}</div></div>`;
-    return `<div><div class="k">Checked in</div><div class="v">${esc(fTime(s.in_at, tz))}${s.in_late ? ` ${pill('late', `${s.in_late}m late`)}` : ''}</div></div>
+    return `<div><div class="k">Punched in</div><div class="v">${esc(fTime(s.in_at, tz))}${s.in_late ? ` ${pill('late', `${s.in_late}m late`)}` : ''}</div></div>
       <div><div class="k">Worked so far</div><div class="v">${esc(fDur(s.shift?.workedMs || 0))}</div></div>
       <div><div class="k">Breaks</div><div class="v">${s.shift?.breaks || 0} · ${esc(fDur(s.shift?.breakMs || 0))}</div></div>
       <div><div class="k">Shift</div><div class="v">${esc(fSchedule(s, false))}</div></div>`;
   };
   const noteFor = (s) => {
-    if (s.shift?.stale) return `<div class="note warn">${icon('alert')} <b>Missing check-out?</b> Checked in ${esc(fDur(Date.now() - Date.parse(s.in_at)))} ago.</div>`;
+    if (s.shift?.stale) return `<div class="note warn">${icon('alert')} <b>Missing punch-out?</b> Punched in ${esc(fDur(Date.now() - Date.parse(s.in_at)))} ago.</div>`;
     if (s.status === 'on_break') {
       const b = breakInfo(s);
       return `<div class="note ${b.cls === 'late' ? 'danger' : ''}"><div class="row"><b>${esc(s.last_reason || 'Break')}</b><span class="grow faint">since ${esc(fTime(s.last_at, tz))} · ${b.limit} min allowed</span>${pill(b.cls, b.text)}</div>${s.last_note ? `<div>“${esc(s.last_note)}”</div>` : ''}</div>`;
@@ -1153,7 +1153,7 @@ async function viewClock(el) {
   };
   const card = (s) => `<div class="card staff-card ${s.busy_elsewhere ? 'off' : s.status}">
       <div class="top"><a href="#/staff/${s.id}" class="who-link">${staffAvatar(s)}<span class="who"><span class="n">${esc(s.name)}</span><span class="p">${esc(s.position || 'Staff')}${s.assigned_from ? ` · from ${esc(s.assigned_from)}` : ''}</span></span></a>${s.busy_elsewhere ? pill('off', 'Elsewhere') : pill(s.status)}</div>
-      <div class="info">${infoFor(s)}</div>${noteFor(s)}${s.user_id || s.status !== 'off' ? '' : `<div class="note">${icon('key')} No sign-in yet, so they cannot check in. Create one on their page.</div>`}</div>`;
+      <div class="info">${infoFor(s)}</div>${noteFor(s)}${s.user_id || s.status !== 'off' ? '' : `<div class="note">${icon('key')} No sign-in yet, so they cannot punch in. Create one on their page.</div>`}</div>`;
   const draw = () => {
     const mine = board.find((s) => s.id === S.me.staff_id);
     $('#my-card').innerHTML = mine ? `<div class="row">${staffAvatar(mine, 'lg')}<div class="grow"><div class="eyebrow">My attendance</div><h3>${esc(mine.name)}</h3><div class="hint">${esc(mine.position)} · ${esc(fSchedule(mine, false))}</div></div>${pill(mine.status)}</div>
@@ -1337,7 +1337,7 @@ async function staffModal(s, pid, done) {
       <div class="field"><label for="sf-dept">Department</label><select class="select" id="sf-dept" name="department_id">${depOpts}</select></div>
       <div class="field"><label for="sf-pos">Job title</label><input class="input" id="sf-pos" name="position" list="positions" value="${esc(s?.position)}" maxlength="60" placeholder="e.g. Front Desk Agent"><datalist id="positions">${titlesFor(s?.department_id).map((p) => `<option value="${esc(p)}">`).join('')}</datalist>
         <span class="hint">Titles listed for the department; add more on the Departments page.</span></div>
-      ${linked ? '' : `<div class="field"><label for="sf-status">Employment status</label><select class="select" id="sf-status" name="employment_status">${statusOpts}</select><span class="hint">Suspended and inactive people cannot be checked in.</span></div>`}
+      ${linked ? '' : `<div class="field"><label for="sf-status">Employment status</label><select class="select" id="sf-status" name="employment_status">${statusOpts}</select><span class="hint">Suspended and inactive people cannot be punched in.</span></div>`}
       <div class="field"><label for="sf-hire">Hire date</label><input class="input" id="sf-hire" name="hire_date" type="date" value="${esc(s?.hire_date || '')}"></div>
       <div class="field"><label for="sf-start">Shift starts *</label><input class="input" id="sf-start" name="shift_start" type="time" value="${esc(s?.shift_start || '09:00')}" required></div>
       <div class="field"><label for="sf-end">Shift ends *</label><input class="input" id="sf-end" name="shift_end" type="time" value="${esc(s?.shift_end || '17:00')}" required></div>
@@ -1346,7 +1346,7 @@ async function staffModal(s, pid, done) {
       <div class="field split-f ${s?.split_start ? '' : 'hidden'}"><label for="sf-e2">Second part ends</label><input class="input" id="sf-e2" name="split_end" type="time" value="${esc(s?.split_end || '20:00')}"></div>
       <div class="field full"><span class="label">Working days *</span><div class="day-picker" role="group" aria-label="Working days">
         ${ORDER.map((d) => `<label><input type="checkbox" name="wd" value="${d}" ${days.has(String(d)) ? 'checked' : ''}><span>${DAY_SHORT[d]}</span></label>`).join('')}</div>
-        <span class="hint">Used for "not checked in" alerts and absence tracking. Overnight shifts (e.g. 11 PM – 7 AM) are fine.</span></div>
+        <span class="hint">Used for "not punched in" alerts and absence tracking. Overnight shifts (e.g. 11 PM – 7 AM) are fine.</span></div>
       </div>
       <div class="form-section">Contact</div>
       <div class="form-grid">
@@ -1398,15 +1398,15 @@ async function viewProfile(el, id) {
     const mine = !isMulti() && s.id === S.me.staff_id;
     setCrumbs(isOwner() ? [['Managers', '#/managers'], [s.name]] : mine ? [[S.me.property_name], ['My attendance']] : [[S.me.property_name], ['Staff', '#/staff'], [s.name]]);
     const tel = (n) => (n ? `tel:${n.replace(/[^\d+]/g, '')}` : '');
-    const canPunch = mine && s.active; // employees check themselves in and out
+    const canPunch = mine && s.active; // employees punch themselves in and out
     const actionsFor = () => {
       if (!canPunch) return '';
       if (s.busy_elsewhere) return `<span class="pill brand">${icon('building', 'pill-ic')}Working at ${esc(s.busy_elsewhere)}</span>`;
       const b = (type, text) => `<button class="btn ${EVENT[type].btn}" data-punch="${type}">${icon(EVENT[type].icon)}${text}</button>`;
-      return s.status === 'off' ? checkInAction(s, b('in', 'Check in')) : s.status === 'on_duty' ? b('break_start', 'Break') + b('out', 'Check out') : b('break_end', 'End break') + b('out', 'Check out');
+      return s.status === 'off' ? checkInAction(s, b('in', 'Punch in')) : s.status === 'on_duty' ? b('break_start', 'Break') + b('out', 'Punch out') : b('break_end', 'End break') + b('out', 'Punch out');
     };
     const live = s.status === 'on_break' ? (() => { const b = breakInfo(s); return `${esc(s.last_reason || 'Break')} since ${esc(fTime(s.last_at, tz))} ${pill(b.cls, b.text)}`; })()
-      : s.status === 'on_duty' ? `Checked in at ${esc(fTime(s.in_at, tz))} · worked ${esc(fDur(s.shift?.workedMs || 0))}`
+      : s.status === 'on_duty' ? `Punched in at ${esc(fTime(s.in_at, tz))} · worked ${esc(fDur(s.shift?.workedMs || 0))}`
         : s.last_at ? `Last seen ${esc(fDate(s.last_at, tz))}, ${esc(fTime(s.last_at, tz))}` : 'No attendance recorded yet';
     const dl = (ic, k, v) => `<div class="dl-row"><span class="dl-ic">${icon(ic)}</span><div><dt>${k}</dt><dd>${v}</dd></div></div>`;
     const isMgrAccount = s.account_role === 'manager';
@@ -1469,7 +1469,7 @@ async function viewProfile(el, id) {
             ${tile('Breaks', st.breaks, `${fHours(st.breakHours)} in total`, null, 'coffee')}
           </div>
           <div class="card"><div class="card-head"><div class="grow"><h3>Hours per day</h3><div class="sub">Scheduled days with no hours are absences</div></div></div><div class="chart-box" id="pf-chart"></div></div>
-          <div class="card"><div class="card-head"><div class="grow"><h3>Attendance history</h3><div class="sub">Every shift in this period with check-in, check-out and breaks</div></div></div>
+          <div class="card"><div class="card-head"><div class="grow"><h3>Attendance history</h3><div class="sub">Every shift in this period with punch-in, punch-out and breaks</div></div></div>
             <div class="table-wrap">${historyTable(d, s, tz)}</div></div>
         </section>
       </div>`;
@@ -1504,17 +1504,17 @@ const leavePill = (st) => ({ pending: pill('on_break', 'Waiting'), approved: pil
 function historyTable(d, s, tz) {
   if (!d.history.length) return emptyState('No shifts in this period', 'calendar');
   const missingOut = (h) => h.open && Date.now() - Date.parse(h.start) > (shiftMins(s) + S.settings.missing_checkout_minutes) * 60000;
-  const histStatus = (h) => (h.leave ? `<span class="pill brand">${icon('plane', 'pill-ic')}On leave</span>` : h.absent ? pill('late', 'Absent') : missingOut(h) ? pill('late', 'No check-out') : h.open ? pill('on_duty', 'In progress')
+  const histStatus = (h) => (h.leave ? `<span class="pill brand">${icon('plane', 'pill-ic')}On leave</span>` : h.absent ? pill('late', 'Absent') : missingOut(h) ? pill('late', 'No punch-out') : h.open ? pill('on_duty', 'In progress')
     : h.late ? pill('on_break', `Late ${h.late}m`) : pill('on_duty', 'On time'));
   const off = (h) => h.absent || h.leave;
-  return `<table class="table"><thead><tr><th>Date</th><th>Check in</th><th>Check out</th><th class="right">Worked</th><th class="right">Breaks</th><th>Status</th><th>Notes</th></tr></thead><tbody>
+  return `<table class="table"><thead><tr><th>Date</th><th>Punch in</th><th>Punch out</th><th class="right">Worked</th><th class="right">Breaks</th><th>Status</th><th>Notes</th></tr></thead><tbody>
     ${d.history.map((h) => `<tr><td><span class="n2">${esc(fYmd(h.date))}</span></td>
       <td class="num">${off(h) ? '<span class="faint">-</span>' : esc(fTime(h.start, tz))}</td>
       <td class="num">${off(h) || !h.end ? '<span class="faint">-</span>' : esc(fTime(h.end, tz))}</td>
       <td class="right num">${off(h) ? '-' : esc(fDur(h.workedMs))}</td>
       <td class="right num">${off(h) ? '-' : `${h.breaks} · ${esc(fDur(h.breakMs))}`}</td>
       <td>${histStatus(h)}</td>
-      <td class="notes-cell">${h.leave ? esc(`${h.leave} leave`) : h.absent ? '<span class="faint">Scheduled, no check-in</span>' : esc([h.property_name ? `At ${h.property_name}` : '', h.inNote, ...(h.reasons || []), h.outNote].filter(Boolean).join(' · ')) || '<span class="faint">-</span>'}</td></tr>`).join('')}
+      <td class="notes-cell">${h.leave ? esc(`${h.leave} leave`) : h.absent ? '<span class="faint">Scheduled, no punch-in</span>' : esc([h.property_name ? `At ${h.property_name}` : '', h.inNote, ...(h.reasons || []), h.outNote].filter(Boolean).join(' · ')) || '<span class="faint">-</span>'}</td></tr>`).join('')}
     </tbody></table>`;
 }
 function profileChart(box, d, days) {
@@ -1523,12 +1523,12 @@ function profileChart(box, d, days) {
 }
 function historyExport(name, d, tz) {
   return { name: `${name.replace(/\W+/g, '_')}_${d.from}_to_${d.to}`, title: `${name} - attendance`, sub: `${d.from} to ${d.to}`,
-    headers: ['Date', 'Check in', 'Check out', 'Worked (h)', 'Breaks', 'Break time (h)', 'Late (min)', 'Status', 'Notes'],
+    headers: ['Date', 'Punch in', 'Punch out', 'Worked (h)', 'Breaks', 'Break time (h)', 'Late (min)', 'Status', 'Notes'],
     rows: d.history.map((h) => [h.date, h.absent || h.leave ? '' : fTime(h.start, tz), h.end ? fTime(h.end, tz) : '', h.absent || h.leave ? 0 : Math.round(h.workedMs / 360000) / 10,
       h.breaks || 0, h.absent || h.leave ? 0 : Math.round(h.breakMs / 360000) / 10, h.late || '', h.leave ? `Leave (${h.leave})` : h.absent ? 'Absent' : h.open ? 'Open' : h.late ? 'Late' : 'On time',
       [h.property_name ? `At ${h.property_name}` : '', h.inNote, ...(h.reasons || []), h.outNote].filter(Boolean).join(' | ')]) };
 }
-const EVENT_SHORT = { in: 'Check-in', out: 'Check-out', break_start: 'Break start', break_end: 'Break end' };
+const EVENT_SHORT = { in: 'Punch-in', out: 'Punch-out', break_start: 'Break start', break_end: 'Break end' };
 const corrPill = (st) => ({ pending: pill('on_break', 'Waiting for owner'), approved: pill('on_duty', 'Approved'), rejected: pill('late', 'Rejected'), cancelled: '<span class="pill inactive">Cancelled</span>' }[st] || esc(st));
 /** A manager cannot fix their own entries: they ask their owner (SRS 3.4). */
 async function correctionRequestModal(s, done) {
@@ -1619,7 +1619,7 @@ function correctModal(r, done) {
       <div class="field"><label for="cf-date">Date</label><input class="input" type="date" id="cf-date" name="date" value="${ymdIn(d, r.timezone)}" required></div>
       <div class="field"><label for="cf-time">Time (${esc(tzShort(r.timezone))})</label><input class="input" type="time" id="cf-time" name="time" value="${hmIn(d, r.timezone)}" required></div>
       <div class="field full"><label for="cf-note">Note</label><input class="input" id="cf-note" name="note" value="${esc(r.note)}" maxlength="300"></div>
-      <div class="field full"><label for="cf-reason">Reason for correction (required)</label><input class="input" id="cf-reason" name="edit_reason" maxlength="200" placeholder="e.g. Forgot to check out - confirmed with the shift supervisor" required></div>
+      <div class="field full"><label for="cf-reason">Reason for correction (required)</label><input class="input" id="cf-reason" name="edit_reason" maxlength="200" placeholder="e.g. Forgot to punch out - confirmed with the shift supervisor" required></div>
       <p class="hint full">${icon('lock')} The original time is kept, and this change is written to the audit log with your name.</p></div>`,
     submit: 'Save correction',
     onSubmit: async (f, close) => {
@@ -1765,7 +1765,7 @@ async function propertyModal(p, done, ownerId = null) {
       <div class="field"><label for="pf-phone">Front desk phone</label><input class="input" id="pf-phone" name="phone" value="${esc(p?.phone)}" maxlength="40"></div>
       ${isAdmin() ? `<div class="field full"><label for="pf-owner">Owner</label><select class="select" id="pf-owner" name="owner_id"><option value="">No owner yet</option>${owners.map((o) => `<option value="${o.id}" ${o.id === (p ? p.owner_id : ownerId) ? 'selected' : ''}>${esc(o.name)} · ${esc(o.company)}${o.active ? '' : ' (disabled)'}</option>`).join('')}</select>
         <span class="hint">The owner sees this hotel and creates its managers. You see the hotel only.</span></div>` : ''}
-      <div class="field full form-part"><span class="label">${icon('pin')} Check-in location</span><span class="hint">Staff can only check in and out near this point. Stand at the hotel and use your current location, or copy the position from a map (right-click the hotel in Google Maps and paste it under Latitude).</span></div>
+      <div class="field full form-part"><span class="label">${icon('pin')} Punch-in location</span><span class="hint">Staff can only punch in and out near this point. Stand at the hotel and use your current location, or copy the position from a map (right-click the hotel in Google Maps and paste it under Latitude).</span></div>
       <div class="field"><label for="pf-lat">Latitude</label><input class="input" id="pf-lat" name="latitude" inputmode="text" maxlength="60" value="${p?.latitude ?? ''}" placeholder="25.7826"></div>
       <div class="field"><label for="pf-lng">Longitude</label><input class="input" id="pf-lng" name="longitude" inputmode="text" maxlength="30" value="${p?.longitude ?? ''}" placeholder="-80.1307"></div>
       <div class="field"><label for="pf-radius">Permitted distance</label><div class="input-suffix"><input class="input" id="pf-radius" name="geo_radius" type="number" min="50" max="2000" value="${p?.geo_radius ?? 200}" required><span>metres</span></div></div>
@@ -2132,12 +2132,12 @@ async function viewOwnerHotel(el, pid) {
     ${pageHead({ eyebrow: `${esc(fDateLong(new Date(), tz))} · ${esc(fTime(new Date(), tz))} ${esc(tzShort(tz))}`, title: esc(h.name),
     sub: `${esc(h.type)} · ${esc(h.city || '-')}${h.address ? ` · ${esc(h.address)}` : ''}${h.active ? '' : ' · <b>deactivated</b>'}`,
     actions: `<button class="btn" id="oh-edit">${icon('edit')}<span>Edit hotel</span></button><button class="btn btn-primary" id="oh-mgr">${icon('plus')}<span>Add manager</span></button>` })}
-    ${h.latitude == null && S.settings.require_location !== false ? `<div class="banner warn">${icon('pin')}<span class="grow"><b>The location of this hotel is not set.</b> Nobody can check in or out here until you set it under Edit hotel.</span></div>` : ''}
+    ${h.latitude == null && S.settings.require_location !== false ? `<div class="banner warn">${icon('pin')}<span class="grow"><b>The location of this hotel is not set.</b> Nobody can punch in or out here until you set it under Edit hotel.</span></div>` : ''}
     ${d.managers.length ? '' : `<div class="banner warn">${icon('alert')}<span class="grow"><b>This hotel has no manager yet.</b> Create one so attendance can be recorded here.</span></div>`}
     <div class="tiles">
       ${tile('Working right now', k.working, `${k.onBreak} on break · ${k.employees} employees`, 'good')}
       ${tile('Attendance today', k.attendance == null ? '—' : `${k.attendance}%`, k.scheduled ? `${k.present} of ${k.scheduled} scheduled are in` : 'No shifts have started yet', null, 'check')}
-      ${tile('Late today', k.lateToday, k.notIn ? `${k.notIn} not checked in yet` : 'Everyone scheduled is in', k.lateToday ? 'critical' : null, k.lateToday ? null : 'clock')}
+      ${tile('Late today', k.lateToday, k.notIn ? `${k.notIn} not punched in yet` : 'Everyone scheduled is in', k.lateToday ? 'critical' : null, k.lateToday ? null : 'clock')}
       ${tile('Hours this week', fHours(k.hoursWeek), `${k.onLeave} on leave today`, null, 'timer')}
     </div>
     <div class="section-title"><h3>Who manages ${esc(h.name)}</h3><a class="link" href="#/managers">All managers ${icon('chevron')}</a></div>
@@ -2151,7 +2151,7 @@ async function viewOwnerHotel(el, pid) {
     <div class="grid-2">
       <div class="card"><div class="card-head"><div class="grow"><h3>Hours worked</h3><div class="sub">Everyone at this hotel · last 7 days</div></div>${viewToggle('oh-toggle')}</div><div class="chart-box" id="oh-chart"></div></div>
       <div class="card"><div class="card-head"><div class="grow"><h3>${icon('bell', 'h-ic')}Alerts</h3><div class="sub">About the manager on duty</div></div></div>
-        ${d.alerts.length ? `<ul class="note-list">${d.alerts.map(noteItem).join('')}</ul>` : emptyState('All clear', 'check', 'No late or missing check-ins for the manager.')}</div>
+        ${d.alerts.length ? `<ul class="note-list">${d.alerts.map(noteItem).join('')}</ul>` : emptyState('All clear', 'check', 'No late or missing punch-ins for the manager.')}</div>
     </div>
     <div class="grid-2 even">
       <div class="card"><div class="card-head"><div class="grow"><h3>Departments</h3><div class="sub">People in each department, and how many are working now</div></div></div>
@@ -2177,14 +2177,14 @@ async function viewOwnerManagers(el) {
     const initial = users.filter((u) => u.default_password && u.active).length;
     const working = list.filter((m) => m.status !== 'off').length;
     el.innerHTML = `
-      ${pageHead({ title: 'Managers', sub: 'The managers of your hotels. Select a manager to see their check-ins, check-outs, hours and full history.',
+      ${pageHead({ title: 'Managers', sub: 'The managers of your hotels. Select a manager to see their punch-ins, punch-outs, hours and full history.',
     actions: `<button class="btn btn-primary" id="add-user">${icon('plus')}<span>Create manager</span></button>` })}
       ${initial ? `<div class="banner warn">${icon('lock')}<span><b>${initial} manager${initial > 1 ? 's are' : ' is'} still using the initial password.</b> Use "Reset password" to give each person their own temporary password.</span></div>` : ''}
       <div class="tiles">
         ${tile('Managers', list.length, `${list.filter((m) => m.account_active).length} with active sign-in`, null, 'shield')}
         ${tile('Working right now', working, `${list.length - working} off duty`, 'good')}
         ${tile('Hours this week', fHours(list.reduce((a, m) => a + (m.hoursWeek || 0), 0)), 'All managers, last 7 days', null, 'timer')}
-        ${tile('Late this month', list.reduce((a, m) => a + (m.lateMonth || 0), 0), 'Late check-ins in the last 30 days', null, 'clock')}
+        ${tile('Late this month', list.reduce((a, m) => a + (m.lateMonth || 0), 0), 'Late punch-ins in the last 30 days', null, 'clock')}
       </div>
       <div class="filters"><div class="field"><label for="om-prop">Hotel</label><select class="select select-sm" id="om-prop">${propertyOptions(prop, { allLabel: 'All my hotels' })}</select></div></div>
       <div class="card"><div class="table-wrap"><table class="table clickable-rows"><thead><tr><th>Manager &amp; hotel</th><th>Right now</th><th class="right">Today</th><th class="right">This week</th><th class="right">30 days</th><th class="right">On time</th><th>Last sign-in</th><th></th></tr></thead><tbody>
@@ -2263,7 +2263,7 @@ async function viewOwnerEmployees(el) {
   async function shareModal(x) {
     const others = S.props.filter((p) => p.id !== x.property_id);
     openModal({
-      title: `Share ${x.name} with another hotel`, sub: `${esc(x.name)} stays an employee of ${esc(x.property_name)}. They can also check in there, and that hotel's manager sees their attendance. Only their own manager can edit their details.`,
+      title: `Share ${x.name} with another hotel`, sub: `${esc(x.name)} stays an employee of ${esc(x.property_name)}. They can also punch in there, and that hotel's manager sees their attendance. Only their own manager can edit their details.`,
       body: `<div class="field"><label for="sh-prop">Also works at</label><select class="select" id="sh-prop" name="property_id">${others.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select></div>
         <div class="form-grid"><div class="field"><label for="sh-dep">Department there</label><select class="select" id="sh-dep" name="department_id"></select></div>
         <div class="field"><label for="sh-pos">Job title there</label><input class="input" id="sh-pos" name="position" maxlength="60" value="${esc(x.position || '')}"></div></div>`,
@@ -2297,7 +2297,7 @@ async function viewOwnerManagerLogs(el) {
   const st = { property_id: '', from: addDays(today, -6), to: today };
   let data = null;
   el.innerHTML = `
-    ${pageHead({ title: 'Manager attendance', sub: 'When each of your managers checked in and out, and how long they worked. Employee attendance is kept by the managers.',
+    ${pageHead({ title: 'Manager attendance', sub: 'When each of your managers punched in and out, and how long they worked. Employee attendance is kept by the managers.',
     actions: exportButtons('ml-exp') })}
     <div class="card mb" id="ml-corr"></div>
     <div class="card"><div class="card-head"><div class="grow"><h3>Right now</h3><div class="sub">Which manager is working at each hotel</div></div></div><div class="card-pad row wrap" id="ml-now"></div></div>
@@ -2331,31 +2331,31 @@ async function viewOwnerManagerLogs(el) {
     $('#ml-now').innerHTML = now.map((m) => `<a class="chip-sm" href="#/managers/${m.staff_id}">${avatar(m.name, 'xs')}<b>${esc(m.name)}</b> · ${esc(m.property_name)} · ${m.status === 'off' ? 'off duty' : m.status === 'on_break' ? 'on break' : `working since ${esc(fTime(m.in_at, m.timezone))}`}</a>`).join('') || '<span class="faint">No managers yet</span>';
     $('#ml-tiles').innerHTML = `${tile('Shifts worked', t.shifts, `${t.managers} manager${t.managers === 1 ? '' : 's'} in this period`, null, 'calendar')}
       ${tile('Hours worked', fHours(t.hours), t.shifts ? `${fHours(t.hours / t.shifts)} per shift` : 'No shifts yet', null, 'timer')}
-      ${tile('Late check-ins', t.late, t.shifts ? `${Math.round((t.late / t.shifts) * 100)}% of shifts` : '-', t.late ? 'critical' : null, t.late ? null : 'check')}
-      ${tile('Still checked in', t.open, 'Shifts without a check-out yet', t.open ? 'warning' : null, 'clock')}`;
+      ${tile('Late punch-ins', t.late, t.shifts ? `${Math.round((t.late / t.shifts) * 100)}% of shifts` : '-', t.late ? 'critical' : null, t.late ? null : 'check')}
+      ${tile('Still punched in', t.open, 'Shifts without a punch-out yet', t.open ? 'warning' : null, 'clock')}`;
     $('#ml-count').textContent = `${d.shifts.length} shift${d.shifts.length === 1 ? '' : 's'}`;
-    $('#ml-table').innerHTML = d.shifts.length ? `<table class="table"><thead><tr><th>Date</th><th>Manager</th><th>Hotel</th><th>Scheduled</th><th>Checked in</th><th>Checked out</th><th class="right">Breaks</th><th class="right">Worked</th></tr></thead><tbody>
+    $('#ml-table').innerHTML = d.shifts.length ? `<table class="table"><thead><tr><th>Date</th><th>Manager</th><th>Hotel</th><th>Scheduled</th><th>Punched in</th><th>Punched out</th><th class="right">Breaks</th><th class="right">Worked</th></tr></thead><tbody>
       ${d.shifts.map((x) => `<tr><td class="num">${esc(fYmd(x.date))}</td><td><a class="n2" href="#/managers/${x.staff_id}">${esc(x.name)}</a></td><td>${esc(x.property_name)}</td>
         <td class="muted num">${esc(fShiftShort(...x.scheduled.split('-')))}</td>
         <td class="num">${esc(fTime(x.start, x.timezone))}${x.late ? ` ${pill('late', `${x.late}m late`)}` : ''}</td>
-        <td class="num">${x.end ? esc(fTime(x.end, x.timezone)) : x.stale ? pill('late', 'No check-out') : pill('on_duty', 'Still working')}</td>
+        <td class="num">${x.end ? esc(fTime(x.end, x.timezone)) : x.stale ? pill('late', 'No punch-out') : pill('on_duty', 'Still working')}</td>
         <td class="right num">${x.breaks ? `${x.breaks} · ${esc(fDur(x.breakMs))}` : '<span class="faint">0</span>'}</td><td class="right num"><b>${esc(fDur(x.workedMs))}</b></td></tr>`).join('')}</tbody></table>`
       : emptyState('No manager shifts in this period', 'calendar');
     setMeters(el);
   };
   $$('[data-k]', el).forEach((i) => i.addEventListener('change', () => { st[i.dataset.k] = i.value; load().catch((e) => toast(e.message, 'error')); }));
   bindExport('ml-exp', () => ({ name: `manager_attendance_${st.from}_${st.to}`, title: 'Manager attendance', sub: `${fYmd(st.from)} – ${fYmd(st.to)}`,
-    headers: ['Date', 'Manager', 'Hotel', 'Scheduled', 'Check-in', 'Check-out', 'Late minutes', 'Breaks', 'Break minutes', 'Worked hours'],
+    headers: ['Date', 'Manager', 'Hotel', 'Scheduled', 'Punch-in', 'Punch-out', 'Late minutes', 'Breaks', 'Break minutes', 'Worked hours'],
     rows: (data?.shifts || []).map((x) => [x.date, x.name, x.property_name, x.scheduled, fTime(x.start, x.timezone), x.end ? fTime(x.end, x.timezone) : '', x.late || 0, x.breaks, Math.round(x.breakMs / 60000), Math.round((x.workedMs / 3600000) * 100) / 100]) }));
   await Promise.all([load(), loadCorrections()]);
 }
 
 /* ============================================================ owner settings / manager's read-only hotel settings */
 const ruleFields = (s, num) => `
-  ${num('grace_minutes', 'Late grace period', s.grace_minutes, 0, 120, 'Check-ins later than this after shift start are marked late.')}
+  ${num('grace_minutes', 'Late grace period', s.grace_minutes, 0, 120, 'Punch-ins later than this after shift start are marked late.')}
   ${num('overtime_hours', 'Overtime alert after', s.overtime_hours, 4, 16, 'Alert when a single shift runs longer than this.', 'hours')}
-  ${num('no_show_minutes', '"Not checked in" alert after', s.no_show_minutes, 5, 240, 'Minutes after a scheduled shift starts. Not sent for people on approved leave.')}
-  ${num('missing_checkout_minutes', '"No check-out" alert after', s.missing_checkout_minutes, 5, 480, 'Minutes after a scheduled shift ends.')}`;
+  ${num('no_show_minutes', '"Not punched in" alert after', s.no_show_minutes, 5, 240, 'Minutes after a scheduled shift starts. Not sent for people on approved leave.')}
+  ${num('missing_checkout_minutes', '"No punch-out" alert after', s.missing_checkout_minutes, 5, 480, 'Minutes after a scheduled shift ends.')}`;
 const numField = (name, label, value, min, max, hint, suffix = 'min') => `<div class="field"><label for="s-${name.replace(/\W/g, '')}">${esc(label)}</label><div class="input-suffix"><input class="input" id="s-${name.replace(/\W/g, '')}" name="${esc(name)}" type="number" min="${min}" max="${max}" value="${value}" required><span>${suffix}</span></div>${hint ? `<span class="hint">${hint}</span>` : ''}</div>`;
 
 /** Owner: the rules and permissions for all of their hotels. */
@@ -2369,9 +2369,9 @@ async function viewOwnerSettings(el) {
     <form id="os-form" novalidate>
       <div class="settings-grid">
         <div class="card"><div class="card-head"><div class="grow"><h3>${icon('check', 'h-ic')}Attendance rules</h3><div class="sub">When people count as late, and when managers are alerted</div></div></div><div class="card-pad form-grid">${ruleFields(s, numField)}</div></div>
-        <div class="card"><div class="card-head"><div class="grow"><h3>${icon('pin', 'h-ic')}When and where people can check in</h3><div class="sub">For employees and managers</div></div></div><div class="card-pad sec-stack">
-          ${numField('early_checkin_minutes', 'Check-in opens before the shift', s.early_checkin_minutes, 0, 120, 'Check-in is closed outside the allotted shift, on days off and on approved leave.')}
-          <div class="switch-row"><div class="grow"><b>Only at the hotel</b><p class="hint">Check-in and check-out need the device's location, within the permitted distance of the hotel. Set each hotel's location and distance under My Hotels &gt; Edit hotel.</p></div>${toggle('require_location', s.require_location, 'Check in and out only at the hotel')}</div></div></div>
+        <div class="card"><div class="card-head"><div class="grow"><h3>${icon('pin', 'h-ic')}When and where people can punch in</h3><div class="sub">For employees and managers</div></div></div><div class="card-pad sec-stack">
+          ${numField('early_checkin_minutes', 'Punch-in opens before the shift', s.early_checkin_minutes, 0, 120, 'Punch-in is closed outside the allotted shift, on days off and on approved leave.')}
+          <div class="switch-row"><div class="grow"><b>Only at the hotel</b><p class="hint">Punch-in and punch-out need the device's location, within the permitted distance of the hotel. Set each hotel's location and distance under My Hotels &gt; Edit hotel.</p></div>${toggle('require_location', s.require_location, 'Punch in and out only at the hotel')}</div></div></div>
         <div class="card"><div class="card-head"><div class="grow"><h3>${icon('coffee', 'h-ic')}Break allowances</h3><div class="sub">Alerts fire 5 minutes before a break ends and when it runs over</div></div></div><div class="card-pad form-grid">
           ${S.meta.breakReasons.map((r) => numField(`break_${r}`, r, s.break_limits[r] ?? 15, 5, 120, '')).join('')}</div></div>
         <div class="card"><div class="card-head"><div class="grow"><h3>${icon('clock', 'h-ic')}Breaks counted as work time</h3><div class="sub">Used for pay and reports at all your hotels. Each hotel's Payroll &gt; Pay rules show the same setting and can differ from the others.</div></div></div>
@@ -2416,12 +2416,12 @@ async function viewHotelSettings(el) {
         ${row('briefcase', 'Owner', esc(S.me.owner_name || '-'))}
       </dl></div>
       <div class="card"><div class="card-head"><div class="grow"><h3>${icon('check', 'h-ic')}Attendance rules</h3><div class="sub">Set by the owner</div></div></div><dl class="dl">
-        ${row('calendar', 'Check-in opens', `${esc(s.early_checkin_minutes)} min before the shift, until it ends`)}
-        ${row('pin', 'Where', s.require_location ? (p.latitude == null ? '<span class="warn-text">The location is not set yet. Ask the owner to set it.</span>' : `Within ${esc(p.geo_radius)} m of the hotel, for check-in and check-out`) : 'Anywhere (location check is off)')}
+        ${row('calendar', 'Punch-in opens', `${esc(s.early_checkin_minutes)} min before the shift, until it ends`)}
+        ${row('pin', 'Where', s.require_location ? (p.latitude == null ? '<span class="warn-text">The location is not set yet. Ask the owner to set it.</span>' : `Within ${esc(p.geo_radius)} m of the hotel, for punch-in and punch-out`) : 'Anywhere (location check is off)')}
         ${row('clock', 'Late grace period', `${esc(s.grace_minutes)} min after shift start`)}
         ${row('timer', 'Overtime alert', `After ${esc(s.overtime_hours)} hours in one shift`)}
-        ${row('alert', '"Not checked in" alert', `${esc(s.no_show_minutes)} min after a shift starts`)}
-        ${row('logout', '"No check-out" alert', `${esc(s.missing_checkout_minutes)} min after a shift ends`)}
+        ${row('alert', '"Not punched in" alert', `${esc(s.no_show_minutes)} min after a shift starts`)}
+        ${row('logout', '"No punch-out" alert', `${esc(s.missing_checkout_minutes)} min after a shift ends`)}
       </dl></div>
       <div class="card"><div class="card-head"><div class="grow"><h3>${icon('coffee', 'h-ic')}Break allowances</h3></div></div><dl class="dl">
         ${S.meta.breakReasons.map((r) => row('coffee', esc(r), `${esc(s.break_limits?.[r] ?? 15)} min`)).join('')}
@@ -2514,7 +2514,7 @@ async function viewAudit(el) {
   el.innerHTML = `
     ${pageHead({ title: isManager() ? 'My audit log' : 'Audit Logs', sub: isAdmin() ? 'What owners did: sign-ins, hotel changes, announcements and account changes. Newest first, up to 1,000 entries.'
     : isOwner() ? 'What you and the managers at your hotels did: attendance, leave, breaks, corrections, sign-ins and changes. Newest first, up to 1,000 entries.'
-      : 'Everything you did in ShiftDesk: sign-ins, check-ins you recorded, leave and break decisions and changes. Newest first.',
+      : 'Everything you did in ShiftDesk: sign-ins, punch-ins you recorded, leave and break decisions and changes. Newest first.',
     actions: exportButtons('au-exp') })}
     <div class="filters">${isOwner() && S.props.length > 1 ? `<div class="field"><label for="au-prop">Hotel</label><select class="select select-sm" id="au-prop">${propertyOptions('', { allLabel: 'All my hotels' })}</select></div>` : ''}<div class="chips" role="group" aria-label="Category">${auditCats().map(([k, l]) => `<button class="chip" data-cat="${k}" aria-pressed="${k === cat}">${l}</button>`).join('')}</div>
       <div class="field grow"><label for="au-q">Search</label><input class="input input-sm" id="au-q" placeholder="Person, username, action or detail"></div></div>
@@ -2874,7 +2874,7 @@ async function viewShifts(el) {
 /** A message with their shift: the manager to the team (or one person), the owner to a manager. */
 function notifyShiftModal({ team = null, manager = null }) {
   openModal({
-    title: manager ? `Notify ${manager.name}` : 'Notify your team', sub: 'Everyone gets their own shift times, next working day and when check-in opens, in their ShiftDesk notifications.',
+    title: manager ? `Notify ${manager.name}` : 'Notify your team', sub: 'Everyone gets their own shift times, next working day and when punch-in opens, in their ShiftDesk notifications.',
     body: `${team ? `<div class="field"><label for="ns-who">Who</label><select class="select" id="ns-who" name="who"><option value="">Everyone on the team (${team.length})</option>${team.map((r) => `<option value="${r.id}">${esc(r.name)}</option>`).join('')}</select></div>` : ''}
       <div class="field"><label for="ns-note">Message (optional)</label><textarea class="textarea" id="ns-note" name="note" maxlength="200" placeholder="e.g. Busy weekend, please be on time"></textarea></div>`,
     submit: `${icon('bell')}Send`,
@@ -2899,7 +2899,7 @@ async function scheduleModal(r, done, by = 'manager') {
       <div class="field split-f ${r.split_start ? '' : 'hidden'}"><label for="sc-e2">Second part ends</label><input class="input" type="time" id="sc-e2" name="split_end" value="${esc(r.split_end || '20:00')}"></div>
       ${deps ? `<div class="field full"><label for="sc-dep">Department</label><select class="select" id="sc-dep" name="department_id">${deps}</select></div>` : ''}
       <div class="field full"><span class="label">Working days</span><div class="day-picker" role="group" aria-label="Working days">${ORDER.map((d) => `<label><input type="checkbox" name="wd" value="${d}" ${days.has(String(d)) ? 'checked' : ''}><span>${DAY_SHORT[d]}</span></label>`).join('')}</div>
-      <span class="hint">Applies from today onwards. Overnight shifts (e.g. 11 PM – 7 AM) are fine. Each part of a split shift is checked in and out on its own. Check-in only works during this shift, and ${esc(firstName(r.name))} is notified when you change it.</span></div></div>`,
+      <span class="hint">Applies from today onwards. Overnight shifts (e.g. 11 PM – 7 AM) are fine. Each part of a split shift is punched in and out on its own. Punch-in only works during this shift, and ${esc(firstName(r.name))} is notified when you change it.</span></div></div>`,
     submit: 'Save shift',
     onOpen: (f) => $('#sc-split', f).addEventListener('change', (e) => $$('.split-f', f).forEach((x) => x.classList.toggle('hidden', !e.target.checked))),
     onSubmit: async (f, close) => {
@@ -3095,7 +3095,7 @@ async function viewAnalytics(el) {
       </div>
       <div class="tiles">
         ${tile('Sign-ins', u.signIns.toLocaleString(), `${u.failedSignIns} failed attempts`, u.failedSignIns > 20 ? 'warning' : null, 'lock')}
-        ${tile('Attendance punches', u.punches.toLocaleString(), 'Check-ins, check-outs and breaks recorded', null, 'clock')}
+        ${tile('Attendance punches', u.punches.toLocaleString(), 'Punch-ins, punch-outs and breaks recorded', null, 'clock')}
         ${tile('Corrections', u.corrections, 'Attendance entries fixed (incl. approved requests)', null, 'edit')}
         ${tile('Managers with 2-step', `${mgrs + admins ? Math.round((u.twoFactor / (mgrs + admins)) * 100) : 0}%`, `${u.twoFactor} of ${mgrs + admins} manager accounts`, null, 'shield')}
       </div>
@@ -3278,7 +3278,7 @@ async function viewSystem(el) {
           ${d.errors.length ? `<ul class="feed">${d.errors.map((e) => `<li><span class="ic out">${icon('alert')}</span><div class="grow"><div class="what"><code>${esc(e.where)}</code></div><div class="when">${esc(fDateTime(e.at, tz))} · ${esc(e.message)}</div></div></li>`).join('')}</ul>` : emptyState('No errors', 'check', 'The server has not reported any errors.')}
           <div class="card-head"><h3>Security measures</h3></div>
           <ul class="sec-list pad">${[['lock', 'Passwords hashed with scrypt and a per-user salt'], ['key', `Sign-in sessions expire after ${S.settings.session_hours} hours`], ['shield', 'Managers see only their own property; employees only their own records'],
-    ['alert', 'Sign-in locks for 15 minutes after 5 failed attempts for a username, or 40 from one address'], ['clock', 'Punch times come from the server clock, not the device'], ['pin', 'Check-in and check-out only during the shift and at the hotel; the position itself is not stored'], ['history', 'Every change and correction is recorded in the audit logs']]
+    ['alert', 'Sign-in locks for 15 minutes after 5 failed attempts for a username, or 40 from one address'], ['clock', 'Punch times come from the server clock, not the device'], ['pin', 'Punch-in and punch-out only during the shift and at the hotel; the position itself is not stored'], ['history', 'Every change and correction is recorded in the audit logs']]
     .map(([i, t]) => `<li>${icon(i)}<span>${esc(t)}</span></li>`).join('')}</ul></div>
       </div>`;
     $('#sy-refresh').onclick = () => draw().then(() => toast('Health refreshed'));
@@ -3313,13 +3313,13 @@ async function viewEmployeeHome(el) {
     const s = d.staff;
     const btn = (type, text) => `<button class="btn btn-lg ${EVENT[type].btn}" data-self="${type}">${icon(EVENT[type].icon)}${text}</button>`;
     if (s.status === 'off' && d.onLeaveToday) return `<div class="banner info">${icon('plane')}<span>You're on approved <b>${esc(d.onLeaveToday.type.toLowerCase())} leave</b> today. Enjoy your time off.</span></div>`;
-    if (s.status === 'off') return checkInAction(s, btn('in', 'Check in'));
-    return (s.status === 'on_duty' ? btn('break_start', 'Take a break') : btn('break_end', 'End break')) + btn('out', 'Check out');
+    if (s.status === 'off') return checkInAction(s, btn('in', 'Punch in'));
+    return (s.status === 'on_duty' ? btn('break_start', 'Take a break') : btn('break_end', 'End break')) + btn('out', 'Punch out');
   };
   const statusLine = () => {
     const s = d.staff;
     if (s.status === 'off') return s.last_at ? `Last activity ${esc(fDate(s.last_at, tz))}, ${esc(fTime(s.last_at, tz))}` : 'Nothing recorded yet';
-    return `Checked in at ${esc(fTime(s.in_at, tz))}${s.in_property_id && s.in_property_id !== s.property_id ? ` at ${esc(s.in_property_name)}` : ''} · worked <b class="num" id="eh-worked"></b>`;
+    return `Punched in at ${esc(fTime(s.in_at, tz))}${s.in_property_id && s.in_property_id !== s.property_id ? ` at ${esc(s.in_property_name)}` : ''} · worked <b class="num" id="eh-worked"></b>`;
   };
   const docNote = () => {
     const x = d.documents; if (!x.missing && !x.rejected) return '';
@@ -3374,7 +3374,7 @@ function selfPunchModal(type, d, done) {
   const ev = EVENT[type]; const tz = S.me.timezone; const isBreak = type === 'break_start';
   const reasons = S.meta.breakReasons; const limits = S.settings.break_limits || {};
   let reason = reasons[0]; let loc;
-  const worked = type === 'out' ? `<p class="hint">After checking out you can check in again at your next shift.</p>` : '';
+  const worked = type === 'out' ? `<p class="hint">After punching out you can punch in again at your next shift.</p>` : '';
   openModal({
     title: ev.title, sub: `${esc(S.me.position || 'Team member')} · ${esc(S.me.property_name)}`,
     body: `<div class="stamp">${meAvatar('lg')}<div><div class="t" id="sp-time"></div><div class="d">${esc(fDateLong(new Date(), tz))} · ${esc(tzShort(tz))}</div></div></div>
@@ -3490,7 +3490,7 @@ async function viewMyAttendance(el) {
         ${tile('Breaks', st.breaks, `${fHours(st.breakHours)} in total`, null, 'coffee')}
       </div>
       <div class="card"><div class="card-head"><div class="grow"><h3>Hours per day</h3><div class="sub">Scheduled days with no hours are absences</div></div></div><div class="chart-box" id="ma-chart"></div></div>
-      <div class="card card-gap"><div class="card-head"><div class="grow"><h3>Shift history</h3><div class="sub">Check-in, check-out and breaks for every shift</div></div></div><div class="table-wrap">${historyTable(d, s, tz)}</div></div>`;
+      <div class="card card-gap"><div class="card-head"><div class="grow"><h3>Shift history</h3><div class="sub">Punch-in, punch-out and breaks for every shift</div></div></div><div class="table-wrap">${historyTable(d, s, tz)}</div></div>`;
     profileChart($('#ma-chart', el), d, days);
     bindExport('ma-exp', () => historyExport(s.name, d, tz));
     $$('[data-days]', el).forEach((b) => b.addEventListener('click', () => { days = Number(b.dataset.days); S.observers.forEach((o) => o.disconnect()); S.observers = []; draw().catch((e) => toast(e.message, 'error')); }));
@@ -3720,7 +3720,7 @@ function accountCard(s) {
     <div class="card-pad sec-stack">${has ? `<div><code class="mono-sm">${esc(s.username)}</code><p class="hint">Last signed in: ${esc(timeAgo(s.account_last_login).toLowerCase())} · 2-step verification ${s.account_2fa ? 'on' : 'off'}</p></div>
       <div class="row wrap"><button class="btn btn-sm" data-acc="reset">${icon('key')}Reset password</button>${s.account_2fa ? `<button class="btn btn-sm" data-acc="2fa">${icon('phone')}Reset 2-step</button>` : ''}
         <button class="btn btn-sm ${s.account_active ? 'btn-ghost' : ''}" data-acc="toggle">${s.account_active ? 'Turn access off' : 'Turn access on'}</button></div>`
-    : s.active ? `<p class="hint">With a sign-in, ${esc(firstName(s.name))} can check in and out, see their hours, apply for leave and hand in documents.</p><div><button class="btn btn-primary btn-sm" data-acc="create">${icon('plus')}Create sign-in</button></div>` : '<p class="hint">Make this person active first.</p>'}</div></div>`;
+    : s.active ? `<p class="hint">With a sign-in, ${esc(firstName(s.name))} can punch in and out, see their hours, apply for leave and hand in documents.</p><div><button class="btn btn-primary btn-sm" data-acc="create">${icon('plus')}Create sign-in</button></div>` : '<p class="hint">Make this person active first.</p>'}</div></div>`;
 }
 function bindAccountCard(root, s, done) {
   const url = `/api/staff/${s.id}/account`;
@@ -4054,7 +4054,7 @@ async function slipModal(id, { onAnswer } = {}) {
         <div class="row">${x.can_add_file ? `<label class="btn btn-sm">${icon('plus')}<span>Add file</span><input type="file" class="sr-only" accept="application/pdf,image/jpeg,image/png" data-add-file="${x.id}"></label>` : ''}${x.status === 'open' ? pill('late', 'Open') : pill(x.status === 'resolved' ? 'on_duty' : '', x.status === 'resolved' ? 'Fixed' : 'Not changed')}</div></li>`).join('')}</ul>` : ''}
     ${s.versions.length > 1 ? `<p class="hint">Versions: ${s.versions.map((v) => `${v.current ? '<b>' : ''}v${v.version} ${money(v.net)}${v.current ? '</b>' : ''}`).join(' · ')}</p>` : ''}
     ${s.can_ask ? `<h4>${s.can_request ? 'Payroll review request' : 'Ask a question'}</h4><p class="hint">${s.can_request ? `Checked everything? Send the request and ${isManager() ? 'the owner' : 'your manager'} reviews your pay.` : 'Found something after you sent your request? Ask here and it is looked at again.'}${s.request_until ? ` Possible until ${esc(fYmd(s.request_until))}, the day before pay day.` : ''}</p>
-      <div class="field full"><label for="sl-msg">Question or something wrong${s.can_request ? ' (optional)' : ''}</label><textarea class="textarea" id="sl-msg" name="message" maxlength="1000" placeholder="e.g. I worked on Dec 20 until 6 PM but forgot to check out"></textarea></div>
+      <div class="field full"><label for="sl-msg">Question or something wrong${s.can_request ? ' (optional)' : ''}</label><textarea class="textarea" id="sl-msg" name="message" maxlength="1000" placeholder="e.g. I worked on Dec 20 until 6 PM but forgot to punch out"></textarea></div>
       <div class="field full"><label for="sl-file">Attach a file (optional)</label><input class="input" type="file" id="sl-file" name="file" accept="application/pdf,image/jpeg,image/png"><span class="hint">E.g. your schedule or a timesheet. PDF, JPEG or PNG, up to 3 MB. You can add more files later.</span></div>` : ''}
     ${s.request_closed && !s.can_review && s.review === 'none' ? '<p class="hint">Review requests for this pay are closed because pay day is near. Talk to your payer directly if something is wrong.</p>' : ''}
     ${s.can_review ? `<h4>Your review</h4><p class="hint">Check the hours, overtime, breaks, leave, gross pay, taxes and net pay. ${s.disputes.some((x) => x.status === 'open') ? 'Your note answers the open question.' : 'A note is needed only when you return it.'}</p>

@@ -40,7 +40,7 @@
 <script id="source" type="text/markdown"># ShiftDesk: how the system works
 
 ShiftDesk records staff attendance for hotels and motels and turns it into payroll. Four kinds of people sign in, each with their own panel.
-Employees check themselves in and out on their own dashboard. Managers follow attendance, assign tasks and set shifts and departments, but can't check anyone else in or out.
+Employees punch themselves in and out on their own dashboard. Managers follow attendance, assign tasks and set shifts and departments, but can't punch anyone else in or out.
 
 This document shows the system as simple flowcharts: who uses it, what each module does, and how the main tasks
 flow from start to finish. The diagrams display on GitHub. To see them locally, open this file in a browser.
@@ -54,7 +54,7 @@ flow from start to finish. The diagrams display on GitHub. To see them locally, 
 | **Super Admin** | Yes | Runs the ShiftDesk platform: creates owners, bills them, keeps the system healthy. Never sees staff records or attendance; payroll is view only. |
 | **Owner** | Yes | Owns one or more hotels: follows their managers, sets the attendance rules, approves corrections to a manager's own times, runs the managers' payroll. |
 | **Hotel Manager** | Yes | Runs one hotel day to day: follows attendance, assigns tasks, sets shifts and departments, decides leave, keeps staff records, runs the employees' payroll. |
-| **Employee** | Yes, once their manager creates a sign-in | Works the shifts: checks in and out, takes breaks, completes tasks, follows their hours, applies for leave, uploads documents, checks their pay. |
+| **Employee** | Yes, once their manager creates a sign-in | Works the shifts: punches in and out, takes breaks, completes tasks, follows their hours, applies for leave, uploads documents, checks their pay. |
 
 Each level only sees the level directly below it (payroll is the exception: the owner and, view only, the Super Admin can see it too):
 
@@ -82,7 +82,7 @@ flowchart LR
     SV --> DB[("Database<br/>hotels, people, attendance,<br/>leave, payroll, billing, audit log")]
     SV --> DOC[("Employee documents<br/>encrypted, private storage")]
     SV --> BK[("Automatic backups<br/>one a day kept for 30 days")]
-    SV --> AL["Live alerts<br/>breaks, no-shows,<br/>missed check-outs, overtime"]
+    SV --> AL["Live alerts<br/>breaks, no-shows,<br/>missed punch-outs, overtime"]
     AL --> UI
     SV --> PP["Payment provider<br/>simulated for now"]
     PP -->|payment status| SV
@@ -167,7 +167,7 @@ flowchart TB
     end
     subgraph EMP["Employee panel"]
         direction TB
-        EM1[Dashboard: check in, breaks, check out]
+        EM1[Dashboard: punch in, breaks, punch out]
         EM2[My attendance]
         EM7[My tasks]
         EM3[My shifts]
@@ -194,12 +194,12 @@ typed in by hand.
 ```mermaid
 flowchart TD
     A([Employee arrives]) --> B{On approved leave today?}
-    B -->|Yes| B1[No check-in expected,<br/>no absence alert]
-    B -->|No| C{Already checked in and out<br/>for this shift?}
-    C -->|Yes| C1[Refused: shift completed,<br/>next check-in at the next shift]
+    B -->|Yes| B1[No punch-in expected,<br/>no absence alert]
+    B -->|No| C{Already punched in and out<br/>for this shift?}
+    C -->|Yes| C1[Refused: shift completed,<br/>next punch-in at the next shift]
     C -->|No| S{Inside their allotted shift?<br/>Opens 15 min before the start}
-    S -->|No| S1[Check-in is closed,<br/>the next shift is shown]
-    S -->|Yes| D[The person taps Check in]
+    S -->|No| S1[Punch-in is closed,<br/>the next shift is shown]
+    S -->|Yes| D[The person taps Punch in]
     D --> G1{GPS: within the hotel's<br/>permitted radius?}
     G1 -->|No| G2[Refused, with the distance<br/>and noted in the audit log]
     G1 -->|Yes| E{Later than the grace period?}
@@ -213,20 +213,20 @@ flowchart TD
     I -->|No| J[The person taps End break]
     I1 --> J
     J --> F
-    G -->|No| K[The person taps Check out]
+    G -->|No| K[The person taps Punch out]
     K --> K1{GPS: within the hotel's<br/>permitted radius?}
-    K1 -->|No| K2[Refused: check out at the hotel]
+    K1 -->|No| K2[Refused: punch out at the hotel]
     K1 -->|Yes| L[Hours worked = time on duty minus unpaid breaks]
     L --> M([Shift complete])
-    F -.->|still checked in long after the shift ends| N[Alert: missed check-out]
-    A -.->|not checked in after the shift starts| O[Alert: no-show]
+    F -.->|still punched in long after the shift ends| N[Alert: missed punch-out]
+    A -.->|not punched in after the shift starts| O[Alert: no-show]
     F -.->|close to or past the overtime limit| P[Alert: overtime]
 ```
 
 Emergency and medical breaks are also listed for the manager to mark as reviewed.
 
-**About the location check.** The device that checks in must be at the hotel: the person's own phone, or a computer at the hotel. Breaks need no
-location. ShiftDesk stores only the distance in metres, not the position. The browser reports the position, so the check stops ordinary remote check-ins but not
+**About the location check.** The device that punches in must be at the hotel: the person's own phone, or a computer at the hotel. Breaks need no
+location. ShiftDesk stores only the distance in metres, not the position. The browser reports the position, so the check stops ordinary remote punch-ins but not
 someone who deliberately fakes their GPS.
 
 ---
@@ -235,7 +235,7 @@ someone who deliberately fakes their GPS.
 
 ```mermaid
 flowchart TD
-    A([A check-in or check-out time is wrong]) --> B{Whose entry is it?}
+    A([A punch-in or punch-out time is wrong]) --> B{Whose entry is it?}
     B -->|A staff member's| C[Manager corrects it and gives a reason]
     C --> D[New time saved, original time kept,<br/>written to the audit log]
     B -->|The manager's own| E[Manager sends a correction request to the owner]
@@ -357,7 +357,7 @@ ShiftDesk keeps the billing records; it does not charge cards.
 | Let an employee also work at another of their hotels | All Employees → Share |
 | Set a manager's shift and notify them of it | Managers → calendar and bell buttons |
 | Set each hotel's location and permitted distance | My Hotels → Edit hotel |
-| Choose how early check-in opens, and whether the location is checked | Settings |
+| Choose how early punch-in opens, and whether the location is checked | Settings |
 | Set attendance rules, break allowances, paid breaks and manager permissions | Settings |
 | Send announcements to their managers | Notifications & Announcements |
 | Compare hotels: hours, punctuality, workforce | Reports & Analytics |
@@ -370,11 +370,11 @@ ShiftDesk keeps the billing records; it does not charge cards.
 |---|---|
 | See who is working, on break or off | Live attendance |
 | Assign tasks and see when they are done | Tasks |
-| Act on live alerts: overdue breaks, no-shows, missed check-outs, overtime | Dashboard, bell |
+| Act on live alerts: overdue breaks, no-shows, missed punch-outs, overtime | Dashboard, bell |
 | Review emergency and medical breaks | Breaks |
 | Set shift times, working days and department, including split shifts | Shifts |
 | Notify the team, or one person, of their shift | Shifts → Notify team |
-| Check themselves in and out, at the hotel and during their own shift | Live attendance, My attendance |
+| Punch themselves in and out, at the hotel and during their own shift | Live attendance, My attendance |
 | Record leave, approve or reject it, cancel it | Leave |
 | Create departments and job titles | Departments |
 | Add and edit staff, photo, employment status | Staff |
@@ -394,7 +394,7 @@ ShiftDesk keeps the billing records; it does not charge cards.
 ### Employee
 | Use case | Where |
 |---|---|
-| Check in and out, start and end a break | Dashboard |
+| Punch in and out, start and end a break | Dashboard |
 | Follow their hours, lateness and past shifts, and export them | My attendance |
 | Complete tasks from the manager | My tasks, Dashboard |
 | See their schedule | My shifts |
@@ -411,17 +411,17 @@ ShiftDesk keeps the billing records; it does not charge cards.
 
 | Rule | What happens |
 |---|---|
-| One check-in per shift | After checking in and out, no new check-in until the next scheduled shift. Overnight shifts count as the day they started. |
-| Everyone checks in for themselves | A manager can't check an employee in or out. If a recorded time is wrong, the manager corrects it with a reason. |
-| Check-in only during the allotted shift | It opens 15 minutes before the start (the owner can change this) and closes when the shift ends. It stays closed on days off and approved leave. A late check-out is always possible. |
-| Check-in and check-out only at the hotel | The device's location must be within the hotel's permitted radius (200 m unless the owner changes it). A hotel without a location can't record either until the owner sets it. |
+| One punch-in per shift | After punching in and out, no new punch-in until the next scheduled shift. Overnight shifts count as the day they started. |
+| Everyone punches in for themselves | A manager can't punch an employee in or out. If a recorded time is wrong, the manager corrects it with a reason. |
+| Punch-in only during the allotted shift | It opens 15 minutes before the start (the owner can change this) and closes when the shift ends. It stays closed on days off and approved leave. A late punch-out is always possible. |
+| Punch-in and punch-out only at the hotel | The device's location must be within the hotel's permitted radius (200 m unless the owner changes it). A hotel without a location can't record either until the owner sets it. |
 | Shifts are set one level up | The manager sets the employees' shifts; the owner sets the managers'. Each change notifies the person. |
-| Server clock only | Check-in and check-out times come from the server, never from a typed time. |
+| Server clock only | Punch-in and punch-out times come from the server, never from a typed time. |
 | Corrections keep a trail | Every changed time keeps the original and needs a reason. |
 | Managers can't correct their own times | They send a request; the owner decides. |
 | Each role sees only its own level | Super Admin: owners. Owner: their own hotels and managers. Manager: their own hotel. Employee: their own record. |
 | Employees can't change times | Only a manager can correct an entry, with a reason. The employee is told. |
-| The owner decides what employees may do | Self check-in, leave applications and attendance history can each be switched off under Settings. |
+| The owner decides what employees may do | Self punch-in, leave applications and attendance history can each be switched off under Settings. |
 | Pay is private | Only the person, their hotel's manager (employees only), the owner and the Super Admin (view only) can see it. |
 | Nobody runs their own payroll | The manager pays the employees; the owner pays the managers. |
 | No payment without a full review | Authorize Payroll needs every statement approved and the payer's password. Someone with an open question is held back and paid after the answer; the others don't wait. |
